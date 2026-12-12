@@ -1325,10 +1325,11 @@ CASE-selected strings remain ordinary string values. Admitted direct JSON_OBJECT
 arguments contribute raw JSON alongside scalar elements, including in nested constructors.
 For `id = 1`, `JSON_ARRAY(JSON_OBJECT('id' VALUE id), '[]')` produces `[{"id":1},"[]"]`.
 
-On Flink 2.2, a final `JSON_ARRAY(JSON(s))` projection over a direct character column
-can parse and normalize ASCII documents of at most 4,000 characters in Rust.
-The array constructor keeps
-JSON null as an element and applies its NULL policy to SQL NULL and blank input.
+On Flink 2.2, final `JSON_ARRAY(JSON(s))` and
+`JSON_OBJECT('key' VALUE JSON(s))` projections over a direct character column can
+parse and normalize ASCII documents of at most 4,000 characters in Rust.
+The object key is a non-NULL literal. Both constructors keep JSON null and
+apply their NULL policy to SQL NULL and blank input.
 Batches containing invalid, longer or unverified represented documents use the
 generated evaluator with the original input. Other JSON(value) contexts retain
 generated evaluation. [Remaining JSON kernel coverage](https://github.com/datafusion-contrib/StreamFusion/issues/506).

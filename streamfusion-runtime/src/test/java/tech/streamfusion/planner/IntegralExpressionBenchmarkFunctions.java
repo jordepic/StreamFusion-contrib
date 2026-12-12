@@ -194,7 +194,8 @@ public final class IntegralExpressionBenchmarkFunctions {
     boolean rawJson = !previous && "json-raw".equals(System.getenv("SF_INTEGRAL_CORPUS"));
     String hybridBuiltin = null;
     if (!previous) {
-      if (rawJson) hybridBuiltin = "JSON_ARRAY";
+      if (rawJson) hybridBuiltin = System.getProperty("sf.integral.expression").startsWith("JSON_OBJECT")
+          ? "JSON_OBJECT" : "JSON_ARRAY";
       else if (runtimeJsonPath) hybridBuiltin = "JSON_VALUE";
       else if (runtimeJsonQuery || runtimeNumericFilter || runtimeTerminalSelector) hybridBuiltin = "JSON_QUERY";
       else if (runtimeFloatingRound) hybridBuiltin = "ROUND";

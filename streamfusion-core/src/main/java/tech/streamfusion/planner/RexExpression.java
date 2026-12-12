@@ -3510,6 +3510,7 @@ final class RexExpression implements EncodedExpression {
     }
     List<RexNode> values = new java.util.ArrayList<>(args.size() / 2);
     for (int index = 2; index < args.size(); index += 2) values.add(args.get(index));
+    if (directRawJsonObjectInput(call) != null) return emitHostExpression(call, true);
     String format = jsonConstructorPolicy(policy, values);
     if (format == null) return reject("JSON_OBJECT requires verified JSON values");
     add(KIND_CALL, ScalarOp.JSON_OBJECT, args.size());
@@ -3550,17 +3551,33 @@ final class RexExpression implements EncodedExpression {
     return input instanceof RexInputRef && isCharacter(input) ? (RexInputRef) input : null;
   }
 
-  private int certifiedRawJsonArray(RexCall call, List<RexNode> arguments) {
+  private RexInputRef directRawJsonObjectInput(RexCall call) {
+    var args = call.getOperands();
     if (!tech.streamfusion.compat.JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE
         || call != projectionRoot || !calcProjection
-        || !"JSON_ARRAY".equals(call.getOperator().getName())
-        || call.getOperands().size() != 2 || arguments.size() != 1) return 0;
-    RexInputRef document = directRawJsonInput(call.getOperands().subList(1, 2));
-    if (document == null || !document.equals(arguments.get(0))) return 0;
-    if (!tech.streamfusion.operator.NativeJsonRuntime.available()) return 0;
-    String policy = jsonSymbol(call.getOperands().get(0));
-    if ("ABSENT_ON_NULL".equals(policy)) return CertifiedOp.JSON_RAW_ARRAY_ABSENT;
-    if ("NULL_ON_NULL".equals(policy)) return CertifiedOp.JSON_RAW_ARRAY_NULL;
+        || !"JSON_OBJECT".equals(call.getOperator().getName())
+        || args.size() != 3 || !(args.get(1) instanceof RexLiteral)
+        || !JsonStringIdentity.isNonNullCharacterLiteral(args.get(1))) return null;
+    String key = ((RexLiteral) args.get(1)).getValueAs(String.class);
+    if (key == null || key.codePoints().anyMatch(c -> c >= 0xd800 && c <= 0xdfff)) return null;
+    return directRawJsonInput(args.subList(2, 3));
+  }
+
+  private int certifiedRawJsonConstructor(RexCall call, List<RexNode> arguments) {
+    if (!tech.streamfusion.compat.JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE
+        || call != projectionRoot || !calcProjection) return 0;
+    var operands = call.getOperands();
+    RexInputRef objectDocument = directRawJsonObjectInput(call);
+    boolean object = objectDocument != null && arguments.equals(List.of(operands.get(1), objectDocument));
+    boolean array = "JSON_ARRAY".equals(call.getOperator().getName())
+        && operands.size() == 2 && arguments.size() == 1
+        && arguments.get(0).equals(directRawJsonInput(operands.subList(1, 2)));
+    if ((!object && !array) || !tech.streamfusion.operator.NativeJsonRuntime.available()) return 0;
+    String policy = jsonSymbol(operands.get(0));
+    if ("ABSENT_ON_NULL".equals(policy))
+      return object ? CertifiedOp.JSON_RAW_OBJECT_ABSENT : CertifiedOp.JSON_RAW_ARRAY_ABSENT;
+    if ("NULL_ON_NULL".equals(policy))
+      return object ? CertifiedOp.JSON_RAW_OBJECT_NULL : CertifiedOp.JSON_RAW_ARRAY_NULL;
     return 0;
   }
 
@@ -5410,7 +5427,7 @@ final class RexExpression implements EncodedExpression {
       types.add(new org.apache.flink.table.types.logical.IntType());
       codes.add(tech.streamfusion.operator.NativeUdf.TYPE_INT);
     }
-    int rawJson = certifiedRawJsonArray(call, arguments);
+    int rawJson = certifiedRawJsonConstructor(call, arguments);
     boolean originalStrings =
         fuseConsumers
             && (rawJson != 0 || containsCacheSensitiveString(call)
@@ -5961,11 +5978,23 @@ final class RexExpression implements EncodedExpression {
       RexCall call = ((RexCall) node);
 
       List<RexNode> operands = new ArrayList<>();
-      for (RexNode operand : call.getOperands()) {
-        operands.add(hostExpressionArguments(operand, arguments, types, codes, fuseConsumers));
+      boolean rawObject = directRawJsonObjectInput(call) != null;
+      for (int index = 0; index < call.getOperands().size(); index++) {
+        RexNode operand = call.getOperands().get(index);
+        operands.add(rawObject && index == 1
+            ? hostExpressionInput(operand, arguments, types, codes)
+            : hostExpressionArguments(operand, arguments, types, codes, fuseConsumers));
       }
       return call.clone(call.getType(), operands);
     }
+    return hostExpressionInput(node, arguments, types, codes);
+  }
+
+  private RexInputRef hostExpressionInput(
+      RexNode node,
+      List<RexNode> arguments,
+      List<org.apache.flink.table.types.logical.LogicalType> types,
+      List<Integer> codes) {
     int code = hostCastTypeCode(node.getType());
     if (code < 0 && serializedJsonJoin && node instanceof RexInputRef) {
       code = rowCalcTypeCode(node.getType());

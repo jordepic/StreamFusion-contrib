@@ -53,4 +53,6 @@ public final class CertifiedOp {
   public static final int ROUND_FLOATING = 47;
   public static final int TRUNCATE_FLOATING_JDK11 = 48;
   public static final int TRUNCATE_FLOATING_JDK17 = 49;
+  public static final int JSON_RAW_OBJECT_ABSENT = 50;
+  public static final int JSON_RAW_OBJECT_NULL = 51;
 }

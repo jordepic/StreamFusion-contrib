@@ -1678,6 +1678,14 @@
     {
       "name": "TRUNCATE_FLOATING_JDK17",
       "code": 49
+    },
+    {
+      "name": "JSON_RAW_OBJECT_ABSENT",
+      "code": 50
+    },
+    {
+      "name": "JSON_RAW_OBJECT_NULL",
+      "code": 51
     }
   ]
 }

@@ -40,14 +40,14 @@ pub(crate) enum RuntimeJsonProjection {
     Query,
 }
 
-struct RuntimeStringColumn<'a> {
+pub(super) struct RuntimeStringColumn<'a> {
     text: &'a StringArray,
     represented: Option<&'a StructArray>,
     original: Option<streamfusion_bridge::JavaStringCacheColumn<'a>>,
 }
 
 impl<'a> RuntimeStringColumn<'a> {
-    fn new(array: &'a ArrayRef, cache: Option<&'a ArrayRef>) -> Option<Self> {
+    pub(super) fn new(array: &'a ArrayRef, cache: Option<&'a ArrayRef>) -> Option<Self> {
         let represented = array.as_any().downcast_ref::<StructArray>();
         let text = match represented {
             Some(array) => array.columns().first()?,
@@ -63,12 +63,20 @@ impl<'a> RuntimeStringColumn<'a> {
         })
     }
 
-    fn value(&self, row: usize) -> Option<&'a str> {
+    pub(super) fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    pub(super) fn byte_len(&self) -> usize {
+        self.text.values().len()
+    }
+
+    pub(super) fn value(&self, row: usize) -> Option<&'a str> {
         (!self.represented.is_some_and(|array| array.is_null(row)) && self.text.is_valid(row))
             .then(|| self.text.value(row))
     }
 
-    fn is_supported(&self, row: usize, text: &str) -> bool {
+    pub(super) fn is_supported(&self, row: usize, text: &str) -> bool {
         short_ascii_json(
             text,
             self.original.as_ref().and_then(|cache| cache.value(row)),
@@ -97,7 +105,7 @@ pub(crate) fn runtime_json_path(
     };
     let legacy = matches!(projection, RuntimeJsonProjection::LegacyValue);
     let mut reader = Reader::new(INITIAL_TOKEN_BUFFER).with_legacy_semantics(legacy);
-    let rows = documents.text.len();
+    let rows = documents.len();
     let mut output = StringBuilder::with_capacity(rows, rows * 8);
     for row in 0..rows {
         let (Some(document), Some(path)) = (documents.value(row), paths.value(row)) else {

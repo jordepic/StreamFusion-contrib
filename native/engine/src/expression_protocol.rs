@@ -215,6 +215,8 @@ pub(crate) mod certified_op {
     pub(crate) const ROUND_FLOATING: i64 = 47;
     pub(crate) const TRUNCATE_FLOATING_JDK11: i64 = 48;
     pub(crate) const TRUNCATE_FLOATING_JDK17: i64 = 49;
+    pub(crate) const JSON_RAW_OBJECT_ABSENT: i64 = 50;
+    pub(crate) const JSON_RAW_OBJECT_NULL: i64 = 51;
 }
 
 #[allow(dead_code)]
