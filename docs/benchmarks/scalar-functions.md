@@ -136,6 +136,33 @@ and `SF_INTEGRAL_EXPRESSION='EXP(v),TAN(v),POWER(v,n),LOG10(v),LOG(v,n)'`.
 Select `SF_INTEGRAL_PREVIOUS=1` with the preceding build or
 `SF_INTEGRAL_WORKER_ARM_MATH=1` with the certified build.
 
+### Exact numeric inputs
+
+The `arm_decimal_math` fixture evaluates EXP, TAN, POWER, LOG10 and two-argument
+LOG on runtime DECIMAL(18,3) and DOUBLE columns. It uses the same Apple M4,
+Temurin 17.0.17+10, Flink 2.2.1, UTC and release+mimalloc configuration. The
+`938a46c434` build evaluates these calls through Flink's generated code
+inside NativeCalc. The `4e7e43d488` build coerces the DECIMAL column and
+evaluates the math in Rust. The prepared driver verifies every intended
+projection and the absence of a registered math evaluator, then compares
+output checksums with stock and preceding execution.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 0.700 | 0.619 | 0.686 | 0.530 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 0.510 | 33.641 | 0.382 | 1.179 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 3.184 | 11.208 | 3.595 | 3.336 |
+
+The conversion-inclusive job uses one warmup and three measured trials.
+Prepared runs use seven warmups and seven measured trials. Both stock
+controls were faster at 16 rows per batch, and the median of the preceding
+cohort's stock control was faster at 1,024 rows. All stock controls and
+measured trials are retained. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=arm_decimal_math` for the complete job.
+Use the same prepared Arm driver with primary type `DECIMAL(18,3)`
+and `SF_INTEGRAL_CORPUS=arm-decimal-math`.
+
 ## Raw JSON input to JSON_ARRAY
 
 The `raw_json` workload uses Flink 2.2.1 with Temurin 17.0.17+10, Apple M4,
