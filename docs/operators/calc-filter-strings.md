@@ -1382,8 +1382,18 @@ a literal newline selects a newline in the member name. The decoded name must st
 well-formed Unicode; the existing canonical encoding carries control characters safely to Rust.
 Recursive descent, filters, slices, member-name unions, invalid/incomplete Unicode
 escapes, unescaped ASCII controls inside bracket-quoted names,
-unpaired surrogates and dynamic paths fall back. Quoted `'*'` is an ordinary member name,
+and unpaired surrogates fall back. Quoted `'*'` is an ordinary member name,
 not a wildcard.
+
+A final VARCHAR projection of `JSON_VALUE(s, p)` with direct character columns
+and NULL policies can evaluate runtime paths in Rust. It accepts root, ordinary
+ASCII dot members, signed array indexes of up to nine digits and lowercase strict/lax
+mode prefixes.
+The batch uses the same lookup and scalar conversion as the literal-path kernel.
+It retains Flink's evaluator for unverified path syntax and documents outside
+the short ASCII subset. A compatible runtime-path projection can share its Calc
+with projections that do not consume the Jackson token buffer. Multiple readers
+with a generated evaluator use Flink's row-major schedule on Flink 2.2.
 
 **Wildcards** (`$.*`, `$[*]`, `$.a[-1][*]`) compose with native member/index selectors,
 including continuations such as `$.a[*].b[-1]` and repeated wildcards such as `$[*][*].b`.

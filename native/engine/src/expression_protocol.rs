@@ -207,6 +207,8 @@ pub(crate) mod certified_op {
     pub(crate) const ARM_COT: i64 = 39;
     pub(crate) const JSON_RAW_ARRAY_ABSENT: i64 = 40;
     pub(crate) const JSON_RAW_ARRAY_NULL: i64 = 41;
+    pub(crate) const JSON_VALUE_RUNTIME_PATH: i64 = 42;
+    pub(crate) const JSON_VALUE_RUNTIME_PATH_LEGACY: i64 = 43;
 }
 
 #[allow(dead_code)]

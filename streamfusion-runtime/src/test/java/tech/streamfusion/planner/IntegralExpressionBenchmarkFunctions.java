@@ -16,6 +16,7 @@ import org.apache.flink.table.api.internal.TableImpl;
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory;
@@ -158,10 +159,18 @@ public final class IntegralExpressionBenchmarkFunctions {
       throw new IllegalStateException("Expected an admitted integer expression");
     var serializer = new RowDataSerializer(RowType.of(inputTypes));
     rows = new RowData[count];
+    boolean runtimeJsonPath = "json-runtime-path".equals(System.getenv("SF_INTEGRAL_CORPUS"));
     for (int i = 0; i < count; i++) {
       Object primary = nullable && i % 7 == 0 ? null : value(type, i);
-      RowData row = secondary.isEmpty() ? GenericRowData.of(primary)
-          : GenericRowData.of(primary, nullable && i % 11 == 0 ? null : value(secondary, i + 3));
+      RowData row;
+      if (secondary.isEmpty()) {
+        row = GenericRowData.of(primary);
+      } else {
+        Object second = nullable && i % 11 == 0 ? null
+            : runtimeJsonPath ? StringData.fromString(runtimeJsonPath(i + 3))
+            : value(secondary, i + 3);
+        row = GenericRowData.of(primary, second);
+      }
       rows[i] = binary ? serializer.toBinaryRow(row).copy() : row;
     }
     if (fallbackControl) {
@@ -172,7 +181,8 @@ public final class IntegralExpressionBenchmarkFunctions {
     boolean previousNative = Boolean.getBoolean("sf.integral.previousNative");
     boolean workerArmMath = Boolean.getBoolean("sf.integral.workerArmMath");
     boolean rawJson = !previous && "json-raw".equals(System.getenv("SF_INTEGRAL_CORPUS"));
-    if (!workerArmMath && !rawJson
+    String hybridJson = previous ? null : rawJson ? "JSON_ARRAY" : runtimeJsonPath ? "JSON_VALUE" : null;
+    if (!workerArmMath && hybridJson == null
         && (previous && !previousNative) == encoded.jvmFunctionCalls().isEmpty())
       throw new IllegalStateException("Unexpected encoder route: " + encoded.jvmFunctionCalls());
     if (!previous && encoded.nativeFunctionCalls().isEmpty())
@@ -182,9 +192,9 @@ public final class IntegralExpressionBenchmarkFunctions {
         : encoded.nativeFunctionCalls()).contains(requiredFunction))
       throw new IllegalStateException("Missing intended function " + requiredFunction
           + ": native=" + encoded.nativeFunctionCalls() + ", jvm=" + encoded.jvmFunctionCalls());
-    if (rawJson && (!encoded.nativeFunctionCalls().contains("JSON_ARRAY")
-        || !encoded.jvmFunctionCalls().contains("JSON_ARRAY"))) {
-      throw new IllegalStateException("Expected the native raw JSON array and its Flink fallback");
+    if (hybridJson != null && (!encoded.nativeFunctionCalls().contains(hybridJson)
+        || !encoded.jvmFunctionCalls().contains(hybridJson))) {
+      throw new IllegalStateException("Expected native " + hybridJson + " and its Flink fallback");
     }
     binding = encoded.udfBinding();
     long[] constants = binding.bind(encoded.longs(), context);
@@ -378,6 +388,8 @@ public final class IntegralExpressionBenchmarkFunctions {
     String corpus = System.getenv("SF_INTEGRAL_CORPUS");
     if ("json-raw".equals(corpus))
       return "{\"z\":" + row + ",\"a\":[true,1.2300,null],\"p\":\"text\"}";
+    if ("json-runtime-path".equals(corpus))
+      return "{\"n\":" + row + ",\"b\":[false,\"text\"],\"u\":{\"z\":12.30}}";
     if ("cast-text".equals(corpus)) {
       switch (row % 7) {
         case 0: return "-1.005";
@@ -413,6 +425,14 @@ public final class IntegralExpressionBenchmarkFunctions {
       default: return "{\"a\":{\"long\":\"" + JSON_SCALAR_LONG_TEXT + "\"}}";
     }
   }
+
+  private static String runtimeJsonPath(int row) {
+    return RUNTIME_JSON_PATHS[row % RUNTIME_JSON_PATHS.length];
+  }
+
+  private static final String[] RUNTIME_JSON_PATHS = {
+      "strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]"
+  };
 
   public static long temporalMillis(long row) {
     int index = (int) (row % TIMESTAMP_EPOCHS.length);

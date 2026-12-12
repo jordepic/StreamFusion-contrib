@@ -1,6 +1,7 @@
 //! SQL/JSON paths and first-document parsing for Flink's Jackson/Jayway runtime.
 
-use arrow::array::{Array, StringArray};
+use arrow::array::{Array, ArrayRef, StringArray};
+use arrow::datatypes::DataType;
 use datafusion::common::{cast::as_string_array, DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::ColumnarValue;
 use std::borrow::Cow;
@@ -14,8 +15,25 @@ pub(super) use runtime::with_reader;
 mod query;
 pub(super) use query::{write_container, write_scalar, write_selection, Selection};
 
-/// Path columns are emitted only for expressions with a finite, verified set of literals.
-/// Parse each selected literal once per batch and retain its borrowed path text.
+pub(super) const INITIAL_TOKEN_BUFFER: usize = 4000;
+
+pub(super) fn java_cache(
+    array: Option<&ArrayRef>,
+) -> Option<streamfusion_bridge::JavaStringCacheColumn<'_>> {
+    array
+        .filter(|array| array.data_type() != &DataType::Null)
+        .map(streamfusion_bridge::JavaStringCacheColumn::new)
+}
+
+pub(super) fn short_ascii_json(text: &str, original: Option<&[u16]>) -> bool {
+    text.len() <= INITIAL_TOKEN_BUFFER
+        && text.is_ascii()
+        && !text.contains("\\u")
+        && original.is_none_or(|units| units.iter().copied().eq(text.encode_utf16()))
+}
+
+/// Parse each selected path once per batch and retain its borrowed text. The
+/// parser either accepts a planned literal or validates the runtime path.
 pub(super) struct PathInputs<'a, P, F> {
     literal: Option<P>,
     values: Option<&'a StringArray>,

@@ -3192,6 +3192,19 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
         if let Some((operation, count)) = self.certified_builtin {
             if matches!(
                 operation,
+                certified_op::JSON_VALUE_RUNTIME_PATH
+                    | certified_op::JSON_VALUE_RUNTIME_PATH_LEGACY
+            ) {
+                if let Some(output) = crate::flink_functions::json_value::runtime_path(
+                    &arrays[..count],
+                    &arrays[count..],
+                    operation == certified_op::JSON_VALUE_RUNTIME_PATH_LEGACY,
+                ) {
+                    return Ok(ColumnarValue::Array(output));
+                }
+            }
+            if matches!(
+                operation,
                 certified_op::JSON_RAW_ARRAY_ABSENT | certified_op::JSON_RAW_ARRAY_NULL
             ) {
                 if let Some(output) = crate::flink_functions::json_raw_array::evaluate(
@@ -4207,6 +4220,56 @@ mod certified_builtin_tests {
             result.column(0).as_ref(),
             &StringArray::from(vec![r#"[{"a":null,"z":[true,1.2300]}]"#, "[]"])
         );
+    }
+
+    #[test]
+    fn compiled_runtime_json_path_uses_rust_without_a_registered_evaluator() {
+        let input = RecordBatch::try_from_iter([
+            (
+                "s",
+                Arc::new(StringArray::from(vec![
+                    Some(r#"{"a":[1,"last"],"b":true}"#),
+                    Some(r#"{"a":[1,"last"],"b":true}"#),
+                    Some("malformed"),
+                    None,
+                ])) as ArrayRef,
+            ),
+            (
+                "p",
+                Arc::new(StringArray::from(vec![
+                    "strict $.a[-1]",
+                    "$.b",
+                    "lax $.a",
+                    "$",
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        for operation in [
+            certified_op::JSON_VALUE_RUNTIME_PATH,
+            certified_op::JSON_VALUE_RUNTIME_PATH_LEGACY,
+        ] {
+            let mut calc = CalcExpression {
+                kinds: vec![
+                    ExpressionKind::CertifiedBuiltin as i64,
+                    ExpressionKind::InputRef as i64,
+                    ExpressionKind::InputRef as i64,
+                ],
+                payload: vec![0, 0, 1],
+                child_counts: vec![2, 0, 0],
+                longs: vec![i64::from(i32::MAX), 0, operation],
+                doubles: vec![],
+                strings: vec![],
+                projection_roots: vec![0],
+                condition_root: -1,
+                output_names: vec!["v".into()],
+                compiled: None,
+            };
+            assert_eq!(
+                calc.evaluate(input.clone()).column(0).as_ref(),
+                &StringArray::from(vec![Some("last"), Some("true"), None, None])
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,7 @@
-use super::json_path::{with_reader, Path, Value};
+use super::json_path::{
+    java_cache, short_ascii_json, with_reader, Path, PathInputs, Reader, Value,
+    INITIAL_TOKEN_BUFFER,
+};
 use arrow::array::{
     Array, ArrayRef, BooleanBuilder, Float64Builder, Int32Builder, StringBuilder, StructArray,
 };
@@ -46,6 +49,60 @@ pub(super) fn java_input_function() -> ScalarUDF {
         java_input: true,
         signature: Signature::any(7, Volatility::Immutable),
     })
+}
+
+/// Both NULL policies are identical for each failed lookup. The bounded input
+/// subset can be evaluated without borrowing or growing Jackson's token buffer.
+pub(crate) fn runtime_path(
+    inputs: &[ArrayRef],
+    caches: &[ArrayRef],
+    legacy: bool,
+) -> Option<ArrayRef> {
+    static DEFINITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\A(?:(?:strict|lax) )?\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[-?(?:0|[1-9][0-9]{0,8})\])*\z",
+        )
+        .unwrap()
+    });
+    let [document, path] = inputs else {
+        return None;
+    };
+    let documents = as_string_array(document).ok()?;
+    let paths = as_string_array(path).ok()?;
+    let original_document = java_cache(caches.first());
+    let original_path = java_cache(caches.get(1));
+    let path_column = ColumnarValue::Array(path.clone());
+    let mut resolved = PathInputs::new(&path_column, |path| {
+        DEFINITE
+            .is_match(path)
+            .then(|| Path::parse(path, "13.0"))
+            .flatten()
+    })
+    .ok()?;
+    let mut reader = Reader::new(INITIAL_TOKEN_BUFFER).with_legacy_semantics(legacy);
+    let mut output = StringBuilder::with_capacity(documents.len(), documents.len() * 8);
+    for (row, (document, path)) in documents.iter().zip(paths.iter()).enumerate() {
+        let (Some(document), Some(path)) = (document, path) else {
+            output.append_null();
+            continue;
+        };
+        if !short_ascii_json(
+            document,
+            original_document
+                .as_ref()
+                .and_then(|cache| cache.value(row)),
+        ) || !short_ascii_json(
+            path,
+            original_path.as_ref().and_then(|cache| cache.value(row)),
+        ) {
+            return None;
+        }
+        let path = resolved.path(row).ok()??;
+        let value = reader.read(path, document).ok();
+        output.append_option(value.as_ref().and_then(Value::text).as_deref());
+        super::check_string_capacity(output.values_slice().len(), 0).ok()?;
+    }
+    Some(Arc::new(output.finish()))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

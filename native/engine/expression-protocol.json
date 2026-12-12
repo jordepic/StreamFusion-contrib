@@ -1646,6 +1646,14 @@
     {
       "name": "JSON_RAW_ARRAY_NULL",
       "code": 41
+    },
+    {
+      "name": "JSON_VALUE_RUNTIME_PATH",
+      "code": 42
+    },
+    {
+      "name": "JSON_VALUE_RUNTIME_PATH_LEGACY",
+      "code": 43
     }
   ]
 }

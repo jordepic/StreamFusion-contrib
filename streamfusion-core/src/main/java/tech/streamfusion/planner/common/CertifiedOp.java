@@ -45,4 +45,6 @@ public final class CertifiedOp {
   public static final int ARM_COT = 39;
   public static final int JSON_RAW_ARRAY_ABSENT = 40;
   public static final int JSON_RAW_ARRAY_NULL = 41;
+  public static final int JSON_VALUE_RUNTIME_PATH = 42;
+  public static final int JSON_VALUE_RUNTIME_PATH_LEGACY = 43;
 }

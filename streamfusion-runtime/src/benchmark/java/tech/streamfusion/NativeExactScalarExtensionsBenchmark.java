@@ -21,12 +21,15 @@ class NativeExactScalarExtensionsBenchmark {
         new String[] {"json_constructor", "JSON_ARRAY(JSON_OBJECT('x' VALUE d),JSON_ARRAY(id))"},
         new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"},
         new String[] {"arm_math", "EXP(x),TAN(x),POWER(x,y),LOG10(x),LOG(x,y)"},
-        new String[] {"raw_json", "JSON_ARRAY(JSON(document))"});
+        new String[] {"raw_json", "JSON_ARRAY(JSON(document))"},
+        new String[] {"runtime_json_path", "JSON_VALUE(document,s)"});
     String selection = System.getProperty("native.scalar.cases");
+    List<String> runtimePaths = List.of("strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]");
     for (String[] entry : cases) {
       if (selection != null && !List.of(selection.split(",")).contains(entry[0])) continue;
       boolean rawJson = entry[0].equals("raw_json");
-      if (rawJson && selection == null) continue;
+      boolean runtimePath = entry[0].equals("runtime_json_path");
+      if ((rawJson || runtimePath) && selection == null) continue;
       BasicTypeBenchmark.run(entry[0], "SELECT " + entry[1] + " FROM src",
           false, false, "NativeCalc", type, index -> {
             double x = (index % 2001 - 1000) / 1000.0;
@@ -37,11 +40,22 @@ class NativeExactScalarExtensionsBenchmark {
             else if (index % 11 == 2) text = Double.toHexString(y);
             else if (index % 11 == 3) text = "00.00999e+2";
             else text = index % 50000 + ".005";
-            String object = index % 13 == 0 ? null : rawJson
-                ? "{\"z\":" + index + ",\"a\":[true,1.2300,null],\"p\":\"text\"}"
-                : index % 13 == 1 ? "bad"
-                : "{\"a\":[" + index + ",null,\"中\",{\"color\":\"blue\"}],\"padding\":\""
+            if (runtimePath && index % 11 != 0) {
+              text = runtimePaths.get((int) (index % runtimePaths.size()));
+            }
+            String object = null;
+            if (index % 13 != 0) {
+              if (rawJson) {
+                object = "{\"z\":" + index + ",\"a\":[true,1.2300,null],\"p\":\"text\"}";
+              } else if (runtimePath) {
+                object = "{\"n\":" + index + ",\"b\":[false,\"text\"],\"u\":{\"z\":12.30}}";
+              } else if (index % 13 == 1) {
+                object = "bad";
+              } else {
+                object = "{\"a\":[" + index + ",null,\"中\",{\"color\":\"blue\"}],\"padding\":\""
                     + "abc".repeat(32) + "\"}";
+              }
+            }
             return Row.of(index.intValue(), text, object, BigDecimal.valueOf(index % 99999, 3), x, y);
           });
     }

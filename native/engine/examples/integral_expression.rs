@@ -401,7 +401,15 @@ fn main() {
             "VARCHAR(4096)" => {
                 let corpus = std::env::var("SF_INTEGRAL_CORPUS").unwrap_or_default();
                 Arc::new(StringArray::from_iter((0..rows).map(|row| {
-                    (!nullable || row % 11 != 0).then(|| json_text(row + 3, &corpus))
+                    (!nullable || row % 11 != 0).then(|| {
+                        if corpus == "json-runtime-path" {
+                            ["strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]"]
+                                [(row + 3) % 5]
+                                .into()
+                        } else {
+                            json_text(row + 3, &corpus)
+                        }
+                    })
                 })))
             }
             _ => panic!("Unsupported secondary exact-numeric input {secondary}"),
@@ -628,6 +636,7 @@ fn json_text(row: usize, corpus: &str) -> String {
 
     match corpus {
         "json-raw" => format!(r#"{{"z":{row},"a":[true,1.2300,null],"p":"text"}}"#),
+        "json-runtime-path" => format!(r#"{{"n":{row},"b":[false,"text"],"u":{{"z":12.30}}}}"#),
         "cast-text" => match row % 7 {
             0 => "-1.005".into(),
             1 => "bad".into(),

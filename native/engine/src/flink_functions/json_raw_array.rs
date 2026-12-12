@@ -1,17 +1,16 @@
-use super::json_path::{write_container, write_scalar, Path, Reader, Value};
+use super::json_path::{
+    java_cache, short_ascii_json, write_container, write_scalar, Path, Reader, Value,
+    INITIAL_TOKEN_BUFFER,
+};
 use arrow::array::{Array, ArrayRef, StringArray, StringBuilder};
-use arrow::datatypes::DataType;
 use std::fmt::Write;
 use std::sync::Arc;
 
 pub(crate) fn evaluate(array: &ArrayRef, caches: &[ArrayRef], absent: bool) -> Option<ArrayRef> {
     let documents = array.as_any().downcast_ref::<StringArray>()?;
-    let cache = caches
-        .first()
-        .filter(|cache| cache.data_type() != &DataType::Null)
-        .map(streamfusion_bridge::JavaStringCacheColumn::new);
+    let cache = java_cache(caches.first());
     let root = Path::parse("$", "13.0")?;
-    let mut reader = Reader::new(4000);
+    let mut reader = Reader::new(INITIAL_TOKEN_BUFFER);
     let mut output = StringBuilder::with_capacity(documents.len(), documents.values().len());
     for (row, document) in documents.iter().enumerate() {
         let Some(document) = document else {
@@ -20,14 +19,7 @@ pub(crate) fn evaluate(array: &ArrayRef, caches: &[ArrayRef], absent: bool) -> O
         };
         // Short ASCII documents cannot grow Jackson's recycled token buffer.
         // Replay the whole batch through the generated evaluator for other inputs or parse errors.
-        if document.len() > 4000
-            || !document.is_ascii()
-            || document.contains("\\u")
-            || cache
-                .as_ref()
-                .and_then(|cache| cache.value(row))
-                .is_some_and(|original| !original.iter().copied().eq(document.encode_utf16()))
-        {
+        if !short_ascii_json(document, cache.as_ref().and_then(|cache| cache.value(row))) {
             return None;
         }
         let document = document.trim_matches(|c| c <= '\u{20}');

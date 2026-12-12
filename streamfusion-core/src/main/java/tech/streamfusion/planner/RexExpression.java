@@ -214,6 +214,7 @@ final class RexExpression implements EncodedExpression {
   private boolean rowFusion;
   private boolean byteBackedRowResult;
   private boolean calcProjection;
+  private boolean runtimeJsonValue;
   private boolean unnestOperand;
   private boolean preserveCollections;
   private boolean serializedJsonJoin;
@@ -604,15 +605,16 @@ final class RexExpression implements EncodedExpression {
               "JSON_QUERY retains generated evaluation for unverified container boundaries");
     }
     if (supported && !encoder.rowFusion
-        && !tech.streamfusion.compat.JsonRuntimeCompat.LEGACY_SQL_JSON
-        && bufferedJsonCalls(calc.getProgram()) > 0
-        && (!encoder.udfs.isEmpty()
-            || bufferedJsonCalls(calc.getProgram()) > 1
-                && !scheduledJsonReaders(calc.getProgram()))) {
-      encoder = forCalc(calc);
-      encoder.jvmExecutionReason =
-          "multiple JSON readers require row-major evaluation of shared token-buffer limits";
-      supported = encoder.emitRowCalc(calc);
+        && !tech.streamfusion.compat.JsonRuntimeCompat.LEGACY_SQL_JSON) {
+      int readers = bufferedJsonCalls(calc.getProgram());
+      boolean isolatedRuntimePath = readers == 1 && encoder.runtimeJsonValue && encoder.udfs.size() == 1;
+      if (!isolatedRuntimePath && readers > 0
+          && (!encoder.udfs.isEmpty() || readers > 1 && !scheduledJsonReaders(calc.getProgram()))) {
+        encoder = forCalc(calc);
+        encoder.jvmExecutionReason =
+            "multiple JSON readers require row-major evaluation of shared token-buffer limits";
+        supported = encoder.emitRowCalc(calc);
+      }
     }
     boolean metadataTypeMismatch = false;
     boolean representation =
@@ -3889,6 +3891,7 @@ final class RexExpression implements EncodedExpression {
       return reject("JSON_VALUE requires verified JDK 11, 17, 21, 24 or 25 token rules");
     }
     List<RexNode> args = call.getOperands();
+    if (directRuntimeJsonValue(call)) return emitHostExpression(call, true);
     SqlTypeName returnType = call.getType().getSqlTypeName();
     int op;
     switch (returnType) {
@@ -3968,6 +3971,21 @@ final class RexExpression implements EncodedExpression {
       emitString(value);
     }
     emitString(JsonPathSpec.unicodeVersion());
+    return true;
+  }
+
+  private boolean directRuntimeJsonValue(RexCall call) {
+    List<RexNode> args = call.getOperands();
+    if (call != projectionRoot || !calcProjection || !"JSON_VALUE".equals(call.getOperator().getName())
+        || call.getType().getSqlTypeName() != SqlTypeName.VARCHAR || args.size() < 2
+        || args.size() % 2 != 0 || !(args.get(0) instanceof RexInputRef)
+        || !(args.get(1) instanceof RexInputRef) || !isCharacter(args.get(0))
+        || !isCharacter(args.get(1))) return false;
+    for (int i = 2; i < args.size(); i += 2) {
+      String mode = jsonSymbol(args.get(i + 1));
+      if (!"NULL".equals(jsonSymbol(args.get(i)))
+          || !("EMPTY".equals(mode) || "ERROR".equals(mode))) return false;
+    }
     return true;
   }
 
@@ -5401,6 +5419,12 @@ final class RexExpression implements EncodedExpression {
     }
     int armMath = certifiedArmMath(call, arguments);
     int certified = armMath != 0 ? armMath : rawJson;
+    if (directRuntimeJsonValue(call) && arguments.equals(call.getOperands().subList(0, 2))
+        && tech.streamfusion.operator.NativeJsonRuntime.available()) {
+      runtimeJsonValue = true;
+      certified = tech.streamfusion.compat.JsonRuntimeCompat.LEGACY_SQL_JSON
+          ? CertifiedOp.JSON_VALUE_RUNTIME_PATH_LEGACY : CertifiedOp.JSON_VALUE_RUNTIME_PATH;
+    }
     if (certified != 0) nativeFunctionCalls.add(call.getOperator().getName());
     int[] inputCodes = codes.stream().mapToInt(Integer::intValue).toArray();
     var descriptor = armMath == 0

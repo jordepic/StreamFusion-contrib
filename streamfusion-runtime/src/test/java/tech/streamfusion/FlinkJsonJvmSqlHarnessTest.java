@@ -30,6 +30,7 @@ class FlinkJsonJvmSqlHarnessTest {
   @ValueSource(
       strings = {
         "JSON_VALUE(s, p DEFAULT 'empty' ON EMPTY DEFAULT 'error' ON ERROR)",
+        "JSON_VALUE(s, p)",
         "JSON_QUERY(s, p)",
         "JSON_QUERY(s, p WITH CONDITIONAL ARRAY WRAPPER EMPTY ARRAY ON EMPTY NULL ON ERROR)",
         "JSON_QUERY(s, p WITH UNCONDITIONAL ARRAY WRAPPER EMPTY OBJECT ON EMPTY EMPTY ARRAY ON"
@@ -49,6 +50,26 @@ class FlinkJsonJvmSqlHarnessTest {
     }
     NativeParity.assertParity(
         FlinkJsonJvmSqlHarnessTest::dynamicPaths, "SELECT id, " + expression + " FROM inputs");
+  }
+
+  @Test
+  void definiteRuntimeValuePathsUseNativeCalcWithAGeneratedFallback() throws Exception {
+    String sql = "SELECT id, JSON_VALUE(s, p NULL ON EMPTY NULL ON ERROR) FROM inputs";
+    var plan = tech.streamfusion.planner.NativePlanner.explain(definiteRuntimePaths(), sql);
+    assertTrue(plan.contains("nativeFunctions=[JSON_VALUE]"), plan);
+    assertTrue(plan.contains("jvmFunctions=[JSON_VALUE]"), plan);
+    NativeFailureParity.run(FlinkJsonJvmSqlHarnessTest::definiteRuntimePaths, sql)
+        .assertSuccess(NativeFailureParity.Route.NATIVE);
+  }
+
+  @Test
+  void runtimeAndStaticReadersKeepTheirSharedEvaluationSchedule() throws Exception {
+    String sql = "SELECT id, JSON_VALUE(s,p), JSON_VALUE(s,'$.b') FROM inputs";
+    if (!tech.streamfusion.compat.JsonRuntimeCompat.LEGACY_SQL_JSON) {
+      var plan = tech.streamfusion.planner.NativePlanner.explain(definiteRuntimePaths(), sql);
+      assertTrue(plan.contains("jsonEvaluation=[JVM]"), plan);
+    }
+    NativeParity.assertParity(FlinkJsonJvmSqlHarnessTest::definiteRuntimePaths, sql);
   }
 
   @Test
@@ -265,28 +286,23 @@ class FlinkJsonJvmSqlHarnessTest {
     }
   }
 
+  private static TableEnvironment definiteRuntimePaths() {
+    return dynamicPaths(null, "$", "$.a", "$.a[0]", "$.a[-1]", "$.a[0].x", "$.b", "$[2]");
+  }
+
   private static TableEnvironment dynamicPaths() {
+    return dynamicPaths(
+        null, "$", "$.a", "$.a[0,2,-1]", "$.a[0,0]", "$.a[:2]", "$.a[-2:]", "$..a",
+        "$['a','b']", "$.a[?(@.x > 0)].x", "$.a.length()", "$.a[0:2:3]", "$['\\uGGGG']",
+        "invalid");
+  }
+
+  private static TableEnvironment dynamicPaths(String... paths) {
     var env = StreamExecutionEnvironment.getExecutionEnvironment();
     env.setParallelism(1);
     var table = StreamTableEnvironment.create(env);
     var rows = new ArrayList<Row>();
-    for (String path :
-        new String[] {
-          null,
-          "$",
-          "$.a",
-          "$.a[0,2,-1]",
-          "$.a[0,0]",
-          "$.a[:2]",
-          "$.a[-2:]",
-          "$..a",
-          "$['a','b']",
-          "$.a[?(@.x > 0)].x",
-          "$.a.length()",
-          "$.a[0:2:3]",
-          "$['\\uGGGG']",
-          "invalid"
-        }) {
+    for (String path : paths) {
       for (String mode : new String[] {"strict ", "lax "}) {
         for (String document :
             new String[] {
