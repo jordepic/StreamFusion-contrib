@@ -97,7 +97,10 @@ final class NumericExpressionSemantics {
     return nativeBooleanFormattingOperand(
         operand,
         producer -> nativeNumericBooleanTextProducer(producer)
-            || nativeDirectFloatingPredicate(producer));
+            || nativeFloatingPredicate(producer)
+            || nativeDecimalPredicate(producer,
+                value -> nativeDirectDecimalOperand(value)
+                    || value.getType().isNullable() && nativeDecimalFormattingArithmetic(value, true)));
   }
 
   static boolean nativeBooleanTextOperand(RexNode operand) {
@@ -110,7 +113,7 @@ final class NumericExpressionSemantics {
         || nativeDirectDecimalPredicate(producer);
   }
 
-  private static boolean nativeDirectFloatingPredicate(RexCall call) {
+  private static boolean nativeFloatingPredicate(RexCall call) {
     switch (call.getKind()) {
       case IS_NULL:
       case IS_NOT_NULL:
@@ -127,9 +130,30 @@ final class NumericExpressionSemantics {
       default:
         return false;
     }
-    return call.getOperands().stream().allMatch(operand ->
-        (operand instanceof RexInputRef || operand instanceof RexLiteral)
-            && SqlTypeFamily.APPROXIMATE_NUMERIC.contains(operand.getType()));
+    return call.getOperands().stream().allMatch(NumericExpressionSemantics::nativeFloatingPredicateOperand);
+  }
+
+  private static boolean nativeFloatingPredicateOperand(RexNode operand) {
+    if (!SqlTypeFamily.APPROXIMATE_NUMERIC.contains(operand.getType())) return false;
+    if (operand instanceof RexInputRef || operand instanceof RexLiteral) return true;
+    if (!(operand instanceof RexCall)) return false;
+    RexCall call = (RexCall) operand;
+    switch (call.getKind()) {
+      case PLUS:
+      case MINUS:
+      case TIMES:
+      case DIVIDE:
+        return call.getOperands().size() == 2
+            && call.getOperands().stream().allMatch(arg ->
+                arg.getType().getSqlTypeName() == operand.getType().getSqlTypeName()
+                    && nativeFloatingPredicateOperand(arg));
+      case CAST:
+        return operand.getType().getSqlTypeName() == SqlTypeName.DOUBLE
+            && call.getOperands().size() == 1
+            && nativeFloatingPredicateOperand(call.getOperands().get(0));
+      default:
+        return false;
+    }
   }
 
   static int nativePrintf(RexCall call) {

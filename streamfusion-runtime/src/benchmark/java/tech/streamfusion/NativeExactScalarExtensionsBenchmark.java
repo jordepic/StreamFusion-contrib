@@ -17,6 +17,10 @@ class NativeExactScalarExtensionsBenchmark {
     List<String[]> cases = List.of(
         new String[] {"text_decimal", "TRY_CAST(s AS DECIMAL(18,3)),TRY_CAST(s AS DECIMAL(38,9))"},
         new String[] {"float_cast", "TRY_CAST(s AS DOUBLE),CAST(x AS CHAR(18)),TRY_CAST(y AS DECIMAL(18,6))"},
+        new String[] {"floating_predicate_cast",
+            "CAST((x+y)/y > x AS STRING),TRY_CAST((x-y) <= (x*y) AS VARCHAR(4))"},
+        new String[] {"decimal_predicate_cast",
+            "CAST((d+d) <= (d-d) AS STRING),TRY_CAST(((d*d)*d) IS NULL AS VARCHAR(4))"},
         new String[] {"json_selection", "JSON_QUERY(document,'$.a[0,3,1]' WITH UNCONDITIONAL ARRAY WRAPPER)"},
         new String[] {"json_constructor", "JSON_ARRAY(JSON_OBJECT('x' VALUE d),JSON_ARRAY(id))"},
         new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"},
@@ -37,7 +41,8 @@ class NativeExactScalarExtensionsBenchmark {
       boolean runtimeQuery = entry[0].equals("runtime_json_query");
       boolean standardDeviation = entry[0].equals("arm_stddev");
       if (selection == null && (rawJson || runtimePath || runtimeQuery || standardDeviation
-          || entry[0].equals("arm_decimal_math") || entry[0].equals("arm_half_power"))) continue;
+          || entry[0].equals("arm_decimal_math") || entry[0].equals("arm_half_power")
+          || entry[0].endsWith("_predicate_cast"))) continue;
       String sql = standardDeviation
           ? "SELECT MOD(id,64) AS k," + entry[1] + " FROM src GROUP BY MOD(id,64)"
           : "SELECT " + entry[1] + " FROM src";

@@ -145,12 +145,17 @@ For character targets, the same proof additionally admits integer-to-BOOLEAN TRY
 over those verified integer operands and DECIMAL-to-BOOLEAN TRY_CAST over direct inputs
 or literals, including surrounding logical and NULL checks. Direct same-type DECIMAL
 comparisons and DECIMAL input/literal NULL checks also qualify for character consumers.
-Direct FLOAT/DOUBLE input and literal comparisons and their NULL checks also use the
-native BOOLEAN formatter. The comparisons retain Java's NaN and signed-zero behavior
-in both cast modes. The BOOLEAN-to-integer and PRINTF admission rules are separate.
+FLOAT/DOUBLE comparisons and NULL checks over inputs, literals and same-width
+addition, subtraction, multiplication and division also use the native BOOLEAN
+formatter. Widening those values to DOUBLE keeps that route. The arithmetic and
+comparisons retain Java's NaN and signed-zero behavior in both cast modes.
+Verified nullable DECIMAL arithmetic also composes with same-type comparisons
+and NULL checks, preserving the resolved decimal type and overflow NULLs.
+The BOOLEAN-to-integer and PRINTF admission rules are separate.
 The formatting operation is total for these BOOLEAN values; TRY_CAST still preserves
-failures while evaluating unverified operands. Computed/mixed-type DECIMAL comparisons, computed floating operands, character,
-temporal, division, remainder and stateful comparison operands keep their existing routes.
+failures while evaluating unverified operands. Unverified DECIMAL comparisons, character,
+temporal, fallible integer division or remainder, and stateful comparison operands keep
+their existing routes.
 Modern mode emits uppercase `TRUE`/`FALSE`, truncates VARCHAR/CHAR
 and pads bounded CHAR with spaces. Legacy mode emits lowercase `true`/`false` and ignores
 the target's length and padding. NULL remains NULL in both modes. BOOLEAN formatting cannot
