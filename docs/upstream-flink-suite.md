@@ -701,7 +701,7 @@ fixtures require `native` for `changelog=false` and `full_fallback` for `changel
 exact witness is independently checked against the existing execution contract. No upstream test
 configuration is changed to force a preferred route.
 
-The bundled `runtime-route-scope-2.2.json` and `runtime-route-scope-1.18.json` require 209 and 183
+The bundled `runtime-route-scope-2.2.json` and `runtime-route-scope-1.18.json` require 214 and 187
 verified runtime variants respectively. Run them with:
 
 ```sh
@@ -709,8 +709,11 @@ FLINK_VERSION=2.2.1 FLINK_SUITE_RUNTIME_AUDIT=true bin/flink-suite.sh runtime
 FLINK_VERSION=1.18.1 FLINK_SUITE_RUNTIME_AUDIT=true bin/flink-suite.sh runtime
 ```
 
-The option selects the scope's 78 upstream methods on each line, enables fresh SQL inventory collection/reporting,
-and applies the appropriate scope automatically. Add `FLINK_SUITE_REUSE_BUILD=true` after a
+The option selects 83 upstream methods on 2.2 and 82 on 1.18 with fresh SQL inventory
+collection. The cast cases include batch CAST filters and TRY_CAST on both releases,
+a streaming numeric-to-BOOLEAN condition on both releases, and a 2.2 streaming ROW CAST.
+Those nine unchanged invocations recorded positive native work across all 13 linked jobs
+in local runs with both released test artifacts. The shard gate applies the same exact cases. Add `FLINK_SUITE_REUSE_BUILD=true` after a
 compatible suite build. A custom `FLINK_SUITE_TEST` selection must still satisfy every required
 variant; omitted variants fail. The audit option requires the runtime suite and cannot be combined
 with runtime sharding. The commands retain complete reports, inventory and the execution audit
