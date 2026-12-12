@@ -163,6 +163,36 @@ Select `-Dnative.scalar.cases=arm_decimal_math` for the complete job.
 Use the same prepared Arm driver with primary type `DECIMAL(18,3)`
 and `SF_INTEGRAL_CORPUS=arm-decimal-math`.
 
+### Computed half-power and standard deviation
+
+The `arm_half_power` workload evaluates `POWER(x+y,0.5)` and
+`POWER(x-y,0.5)` on runtime DOUBLE fields. The `arm_stddev` workload
+evaluates STDDEV, STDDEV_POP and STDDEV_SAMP over runtime DOUBLE fields
+and 64 groups, with mini-batching disabled. The preceding `9de0fbd910` build
+uses Flink's generated half-power evaluator for these expressions. The
+`0b8ca2dbed` build runs half-power in Rust on the same verified Arm worker.
+Both use the Apple M4, Flink 2.2.1, Temurin 17.0.17+10 and release+mimalloc
+configuration above.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete half-power job, 1,000,000 rows (s) | 0.638 | 0.519 | 0.631 | 0.483 |
+| Complete grouped standard deviation job, 1,000,000 rows (s) | 0.738 | 0.479 | 0.747 | 0.487 |
+| Prepared half-power, 16 rows per batch, 8,192 rows (ms) | 0.130 | 13.240 | 0.394 | 0.743 |
+| Prepared half-power, 1,024 rows per batch, 65,536 rows (ms) | 1.086 | 4.582 | 1.008 | 0.234 |
+
+Complete jobs include both transposes, one warmup and three measured trials.
+The grouped job requires consumed native group-aggregate work. Its measured
+native range was 0.472–0.487 s with the new path and 0.475–0.482 s in the
+preceding build. The candidate median was 0.008 s higher. The prepared driver
+verifies both worker kernels with an empty evaluator registry and compares output checksums.
+They use seven warmups and seven measured trials. Stock Flink remains faster
+at 16 rows per batch. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=arm_half_power,arm_stddev -Dbasic.miniBatch=false`
+for the complete jobs. For the prepared half-power comparison, use the same
+Arm DOUBLE fixture with `SF_INTEGRAL_EXPRESSION='POWER(v+n,0.5),POWER(v-n,0.5)'`.
+
 ## Raw JSON input to JSON_ARRAY
 
 The `raw_json` workload uses Flink 2.2.1 with Temurin 17.0.17+10, Apple M4,
