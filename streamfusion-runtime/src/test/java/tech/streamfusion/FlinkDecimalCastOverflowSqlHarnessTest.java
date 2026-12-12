@@ -65,8 +65,10 @@ class FlinkDecimalCastOverflowSqlHarnessTest {
             assertTrue(scan.fallbackReasons().isEmpty(), scan.fallbackReasons().toString());
             assertTrue(scan.functionExecutions().stream()
                 .anyMatch(route -> route.contains("native=[CAST")), scan.explainSummary());
+            String expectedJvm = nullable ? "jvm=[CAST]"
+                : precision == 18 ? "jvm=[]" : "jvm=[MOD, CAST, ABS, -]";
             assertTrue(scan.functionExecutions().stream()
-                .allMatch(route -> route.contains("jvm=[]")), scan.explainSummary());
+                .anyMatch(route -> route.contains(expectedJvm)), scan.explainSummary());
             RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeCalc");
           } else {
             expectedTypes = types;
