@@ -281,6 +281,9 @@ class ExecutionAuditTest(unittest.TestCase):
             self.assertEqual(1, status)
             self.assertEqual('unclassified', audit['testcases'][0]['runtime_route'])
             self.assertEqual({}, audit['testcases'][0]['runtime_fallback_reasons'])
+            self.assertEqual('streaming_plan_route_unverified', audit['testcases'][0]['runtime_route_gap'])
+            self.assertEqual({'batch-job': 'streaming_plan_route_unverified'},
+                             audit['testcases'][0]['runtime_job_route_gaps'])
 
     def test_mixed_job_retains_only_fallback_reasons_from_its_linked_translation(self):
         self.cases(("Mixed#query", "passed"))
@@ -418,6 +421,8 @@ class ExecutionAuditTest(unittest.TestCase):
         self.assertEqual(0, status)
         case = audit['testcases'][0]
         self.assertEqual('unclassified', case['runtime_route'])
+        self.assertEqual('job_result_unmatched', case['runtime_route_gap'])
+        self.assertEqual({'job_result_unmatched': 1}, audit['summary']['testcases_by_runtime_route_gap'])
         self.assertEqual(record['unmatched_job_results'], case['unmatched_job_results'])
         path = next((self.root / 'inventory').glob('*.json'))
         raw = json.loads(path.read_text())

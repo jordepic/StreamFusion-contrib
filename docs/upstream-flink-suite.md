@@ -509,14 +509,10 @@ eight contracted executions and 24 unclassified executions, not 32 accelerated t
 
 The unchanged Table API UDF fixtures also have explicit contracts. Job-parameter lifecycle,
 multiple rich functions, and the code-generation split case require native Calc/filter work.
-Constructor-state, inline and non-static object projection fixtures currently require full host
-fallback with `Calc: unsupported function/operator: AS`, because their retained alias wrappers
-are not admitted. Both heap and RocksDB fixture variants are checked; passing host results are
-not reported as native execution. These contracts measure native operator work, not JNI-call
-frequency or throughput.
-The complete Table API Calc class passes 56 of 57 reported cases, with one upstream skip;
-12 executed cases have contracts (6 native, 6 explicit fallback), leaving 44 executed cases
-unclassified. This is the audit denominator, not an overall acceleration percentage.
+The current Flink 2.2 contracts also require native Calc work for inline and non-static object
+scalar functions. Both heap and RocksDB fixture variants are checked. These contracts measure
+native operator input rows. The earlier Table API Calc audit passed 56 of 57 reported cases,
+with one upstream skip and 12 contracts under the rules of that run.
 
 Validated evidence retains the fixture selector, per-operator native input counts, expected
 contract and recorded fallback reasons. Routes distinguish native work, mixed native work plus
@@ -543,8 +539,8 @@ contract lookup while each invocation retains its full identity. Every executed 
 case needs exactly one matching test/fixture witness; duplicate, missing, stale or unmatched
 links fail the summary. Witness row counts cannot exceed the enclosing invocation's observed
 work. Skipped cases need no fabricated identity. The join publishes exact associations only
-when all links validate, and retains uncontracted row observations without yet assigning them
-a route.
+when all links validate. Uncontracted invocations can also receive a route when their job
+outcomes, graphs and work observations meet the same classifier's requirements.
 
 The observer also records streaming-environment `executeAsync` jobs under the invocation
 that entered submission. Repeated overload callbacks deduplicate by job ID, and a submission
@@ -660,6 +656,11 @@ verified native roots may coexist with those reasons. `runtime_job_routes` prese
 job's classification even when the invocation contains jobs with different routes. Native
 and full-fallback jobs in the same invocation produce `mixed`; a
 full-fallback job alongside a scan-only job remains full fallback.
+An unclassified invocation includes a `runtime_route_gap` with the first missing or
+inconsistent observation. `runtime_job_route_gaps` identifies contributing jobs and
+retains their specific gaps, such as a missing terminal outcome or unrecognized operator
+class. The summary counts each invocation gap once. These diagnostics preserve the
+unclassified route and do not satisfy a required route contract.
 
 `unmodified_plan` requires a successful host-only streaming job whose linked translations all
 come from planners explicitly created with preservation enabled. The observer binds that choice

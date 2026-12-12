@@ -436,7 +436,9 @@ def main() -> int:
             execution_problems.append(f"No testcases match required runtime route prefix {prefix!r}")
         for case in selected:
             if case.get("runtime_route", "unclassified") == "unclassified":
-                execution_problems.append(f"{case['test']}: required runtime route is unclassified")
+                gap = case.get("runtime_route_gap")
+                detail = f" ({gap})" if gap else ""
+                execution_problems.append(f"{case['test']}: required runtime route is unclassified{detail}")
     required = set(contracts) if args.require_all_contracts else set()
     if classes is not None:
         required.update(test for test in contracts if test.split("#", 1)[0] in classes)
@@ -543,6 +545,9 @@ def main() -> int:
         "satisfied_evidence_records_by_route": dict(sorted(valid_routes.items())),
         "testcases_by_runtime_route": dict(sorted(Counter(
             case.get("runtime_route", "unclassified") for case in audit["testcases"]
+        ).items())),
+        "testcases_by_runtime_route_gap": dict(sorted(Counter(
+            case["runtime_route_gap"] for case in audit["testcases"] if case.get("runtime_route_gap")
         ).items())),
         "process_exit": args.process_exit,
         "result_exit": result,

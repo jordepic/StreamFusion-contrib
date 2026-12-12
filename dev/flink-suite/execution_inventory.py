@@ -71,8 +71,13 @@ def attach(audit: dict, reports: Path, inventory: Path, line: str) -> None:
         raise ValueError(f'{len(set(witnesses) - used)} execution witnesses lack exact invocation links')
     # Do not mark a partial join as exact when a later record fails validation.
     for case, row, work, bound, partition_valid in bindings:
-        job_routes = {job: execution_routes.job_route(result, row)
-                      for job, result in (row.get('jobs') or {}).items()} if partition_valid else {}
+        job_observations = {
+            job: execution_routes.observe_job_route(result, row)
+            for job, result in (row.get('jobs') or {}).items()
+        } if partition_valid else {}
+        job_routes = {job: route for job, (route, _) in job_observations.items()}
+        job_route_gaps = {job: reason for job, (_, reason) in job_observations.items() if reason}
+        invocation_route, route_gap = execution_routes.classify_invocation(row, partition_valid, job_routes)
         fallback_reasons = {}
         for job, route in job_routes.items():
             if route in ('full_fallback', 'mixed'):
@@ -91,7 +96,8 @@ def attach(audit: dict, reports: Path, inventory: Path, line: str) -> None:
                     unmatched_generated_calc_rows=row['unmatched_generated_calc_rows'],
                     unattributed_generated_calc_rows=row['unattributed_generated_calc_rows'],
                     runtime_job_routes=job_routes, runtime_fallback_reasons=fallback_reasons,
-                    runtime_route=execution_routes.classify(row, partition_valid))
+                    runtime_job_route_gaps=job_route_gaps, runtime_route_gap=route_gap,
+                    runtime_route=invocation_route)
         for witness in bound:
             witness.update(invocation_id=row['invocation_id'], report=row['report'],
                            case_index=row['case_index'])
