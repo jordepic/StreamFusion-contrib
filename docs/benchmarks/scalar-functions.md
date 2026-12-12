@@ -139,6 +139,34 @@ Use DECIMAL(18,3) without a secondary column for
 `CAST((v+v) <= (v-v) AS STRING),TRY_CAST(((v*v)*v) IS NULL AS VARCHAR(4))`.
 Use the nullable binary-row setup and trial sizes described above.
 
+## ASCII character width casts
+
+The prepared workload evaluates `TRY_CAST(CAST(v AS STRING) AS CHAR(8))`
+over nullable INT input. The complete job also evaluates bounded VARCHAR
+TRY_CAST alongside an ordinary CHAR CAST. The `9a1ff7e689` encoder rejects
+the character TRY_CAST and the complete Calc runs in Flink. The `d305c1eff5`
+change handles truncation and padding in Rust, using the same release
+native library for both builds. Both used Flink 2.2.1 and Temurin
+17.0.17+10 on Apple M4.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 0.833 | 0.818 | 0.887 | 0.573 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 0.805 | 0.804 | 1.101 | 0.456 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 3.617 | 3.686 | 4.820 | 1.180 |
+
+The preceding prepared control verifies the rejected signature, then runs
+both controls through the released Flink evaluator on the same prebuilt
+BinaryRowData. It alternates the labels and uses seven warmups and seven
+measured trials. The native cohort uses the same logical rows in Arrow,
+requires no registered evaluator and checks equal output checksums. The
+complete jobs retain both Arrow transposes and use one warmup and three
+alternating trials. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=ascii_character_width` for the complete jobs.
+The prepared runs use nullable binary INT input with
+`SF_INTEGRAL_EXPRESSION='TRY_CAST(CAST(v AS STRING) AS CHAR(8))'`.
+
 ## Verified Arm elementary math
 
 The five-projection workload evaluates EXP, TAN, POWER, LOG10 and two-argument LOG
