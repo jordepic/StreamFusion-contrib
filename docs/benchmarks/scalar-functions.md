@@ -99,12 +99,42 @@ both boundaries. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
 
 Reproduce the complete jobs with `SF_BENCHMARK=true`, Maven profiles `bench,benchmarks`,
 `-Dtest=NativeExactScalarExtensionsBenchmark -Dbasic.rows=1000000 -Dbasic.warmup=1 -Dbasic.runs=3`.
+Select `-Dnative.scalar.cases=text_decimal,float_cast,json_selection,json_constructor,fixed_math`.
 Use `-Dbasic.expectNative=auto` when running the fixture on the preceding source.
 For the prepared controls use the `integral_expression` release example with
 `SF_INTEGRAL_WHOLE_CALC=1`, `SF_INTEGRAL_CORPUS=cast-text` for casts and `json-query`
 for array selectors. The batch-size, loop, warmup and trial arguments are
 `16 512 7 7` or `1024 64 7 7`. Use the preceding release encoder and binary
 with `SF_INTEGRAL_PREVIOUS=1` for the preceding controls.
+
+## Verified Arm elementary math
+
+The five-projection workload evaluates EXP, TAN, POWER, LOG10 and two-argument LOG
+over runtime DOUBLE columns on Apple M4 with Temurin 17.0.17+10, Flink 2.2.1,
+UTC and release+mimalloc. It compares the preceding `beef74c56c` build, which
+evaluates these calls through Flink's generated code inside NativeCalc, with
+`851471dfeb`, which runs the certified Rust kernels. The prepared run checks
+the projected operations and absence of registered JNI evaluators, then
+compares all output checksums with stock and preceding behavior.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Certified stock | Certified StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 0.677 | 0.588 | 0.673 | 0.502 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 0.275 | 22.285 | 0.944 | 0.746 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 2.379 | 8.253 | 2.256 | 1.611 |
+
+The complete job includes both Arrow transposes. It uses one warmup and
+three measured trials. Prepared operations use seven warmups and seven
+measured trials. The two cohorts ran in separate JVMs. At 16 rows per
+batch, the certified engine was slower than the preceding cohort's stock
+control, whose times ranged from 0.256 to 0.396 ms. Each stock control and
+measured trial is retained. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=arm_math` for the complete jobs. For the prepared
+comparison, use the same release driver, with `SF_INTEGRAL_SECONDARY_TYPE=DOUBLE`
+and `SF_INTEGRAL_EXPRESSION='EXP(v),TAN(v),POWER(v,n),LOG10(v),LOG(v,n)'`.
+Select `SF_INTEGRAL_PREVIOUS=1` with the preceding build or
+`SF_INTEGRAL_WORKER_ARM_MATH=1` with the certified build.
 
 ## Published section links
 

@@ -1229,7 +1229,8 @@ The Arm comparison used 200,000 seeded pairs and 650,000 edge-biased pairs, incl
 zero, subnormals, inputs close to pi/2, overflow, and fractional or integer exponents.
 EXP, TAN, LN and LOG10 matched exactly. POWER matched after applying the unit-base special cases.
 LOG, LOG2 and COT use the released divisions over these qualified kernels.
-Linux and macOS used the same seeded corpus. Linux x86-64 reproduced the platform differences.
+Linux and macOS used the same seeded corpus. The Linux x86-64 probe on an
+emulated worker on Apple M4 reproduced the platform differences.
 
 Direct numeric DEGREES and RADIANS use the JDK's rounded constant and one double
 multiply. Direct ASIN, ACOS, ATAN and ATAN2 use fdlibm-derived Rust kernels with
