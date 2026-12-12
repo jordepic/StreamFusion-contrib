@@ -551,19 +551,13 @@ fn group_distinct_average_restores_sum_and_duplicate_retractions() {
         );
         let capture = agg.capture_snapshot(1).unwrap();
         let synchronous = agg.snapshot();
-        agg.update(&group_scalar_changelog(vec![high.clone()], vec![3]), 0).unwrap();
+        agg.update(&group_scalar_changelog(vec![high.clone()], vec![3]), 0)
+            .unwrap();
         drop(agg);
         let encoded = capture.encode(0).unwrap();
         assert_eq!(encoded, synchronous);
-        let mut restored = GroupAggregator::restore(
-            vec![17],
-            vec![code],
-            vec![1],
-            vec![0],
-            true,
-            &encoded,
-            0,
-        );
+        let mut restored =
+            GroupAggregator::restore(vec![17], vec![code], vec![1], vec![0], true, &encoded, 0);
         let retract = group_scalar_changelog(vec![low], vec![3]);
         assert_eq!(restored.update(&retract, 0).unwrap().num_rows(), 0);
         let result = restored.update(&retract, 0).unwrap();
@@ -7753,13 +7747,19 @@ fn updating_join_outer_degree_survives_snapshot_restore() {
         kv_schema(),
         None,
     );
-    joiner.push(&changelog_join_batch(vec![1], vec![10], vec![0]), true, 0).unwrap();
+    joiner
+        .push(&changelog_join_batch(vec![1], vec![10], vec![0]), true, 0)
+        .unwrap();
     let before = joiner.capture_snapshot(1);
     let expected_before = joiner.snapshot();
-    joiner.push(&changelog_join_batch(vec![1], vec![100], vec![0]), false, 1).unwrap();
+    joiner
+        .push(&changelog_join_batch(vec![1], vec![100], vec![0]), false, 1)
+        .unwrap();
     let after = joiner.capture_snapshot(1);
     let expected_after = joiner.snapshot();
-    joiner.push(&changelog_join_batch(vec![1], vec![10], vec![3]), true, 2).unwrap();
+    joiner
+        .push(&changelog_join_batch(vec![1], vec![10], vec![3]), true, 2)
+        .unwrap();
     drop(joiner);
     assert_eq!(after.encode(0).unwrap(), expected_after);
     let snapshot = before.encode(0).unwrap();

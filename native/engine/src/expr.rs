@@ -4298,7 +4298,10 @@ mod certified_builtin_tests {
             if key.is_some() {
                 kinds.push(ExpressionKind::LitString as i64);
             }
-            kinds.extend(std::iter::repeat_n(ExpressionKind::InputRef as i64, columns));
+            kinds.extend(std::iter::repeat_n(
+                ExpressionKind::InputRef as i64,
+                columns,
+            ));
             let mut child_counts = vec![0; kinds.len()];
             child_counts[0] = kinds.len() as i64 - 1;
             let mut calc = CalcExpression {
