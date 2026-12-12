@@ -252,6 +252,34 @@ prepared comparison, use `VARCHAR(4096)` with
 and `SF_INTEGRAL_EXPRESSION='JSON_VALUE(v,n)'`. Use the same nullable binary-row
 fixture, trial sizes and preceding-build options as the raw JSON case.
 
+### Runtime paths in JSON_QUERY
+
+The `runtime_json_query` workload uses separate document and path columns,
+the same prepared and complete-job boundaries, and Flink 2.2.1. The paths
+select arrays, nested objects and missing members. The preceding build
+`df3497e83e` evaluates the expression through Flink inside NativeCalc.
+The `f87502b307` build uses the native runtime-path parser and renderer.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 1.142 | 1.326 | 1.126 | 0.999 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 5.251 | 27.173 | 10.361 | 1.851 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 31.400 | 40.424 | 32.291 | 12.142 |
+
+The first build (`52f583e789`) took 1.386 s versus 1.146 s for its stock job.
+A task-thread sample showed that represented Arrow strings reached the
+plain-UTF-8 input check and triggered the JVM evaluator. The corrected kernel
+reads the represented text and original UTF-16 cache. A compiled-expression
+test uses the production column layout and an empty evaluator registry.
+The prepared timings compare equal output checksums across the plain Arrow
+inputs. Both release attempts and all controls are retained.
+[Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=runtime_json_query` for the complete job. For
+prepared runs use the same two character columns and batch sizes as
+JSON_VALUE with `SF_INTEGRAL_CORPUS=json-runtime-query` and
+`SF_INTEGRAL_EXPRESSION='JSON_QUERY(v,n)'`.
+
 ## Published section links
 
 Existing bookmarks remain valid. Follow a section to its topic page.
