@@ -278,6 +278,28 @@ Select `-Dnative.scalar.cases=arm_half_power,arm_stddev -Dbasic.miniBatch=false`
 for the complete jobs. For the prepared half-power comparison, use the same
 Arm DOUBLE fixture with `SF_INTEGRAL_EXPRESSION='POWER(v+n,0.5),POWER(v-n,0.5)'`.
 
+The computed DOUBLE operand extension uses the same Flink 2.2.1, Temurin 17.0.17
+and Apple M4 release+mimalloc setup. The SQL projects
+`EXP(x+y), TAN(x-y), POWER(x+y,x-y), LOG10(x+y), LOG(x-y,x+y)`.
+Both complete-job cohorts use 2 GiB Java heaps and four active processors, one million
+rows, two warmup trials and five timed trials per engine in each process. Four
+processes ran in previous/candidate/candidate/previous order, with Flink and
+StreamFusion alternating within each process. Each run observed NativeCalc.
+Candidate medians were **0.513 and 0.508 s**, preceding medians were **0.600 and
+0.601 s**, and stock medians were **0.676–0.688 s**. These measurements include
+JNI and the RowData/Arrow conversions. The first Maven-driven candidate runs were
+slower than the preceding job while their stock baselines also increased. All trials
+are retained, including those with the unstable stock baseline.
+
+Prepared medians for 1,024-row batches were **2.039 ms native**, **2.344 ms stock**
+and **8.939 ms preceding**, over 65,536 rows timed inside each engine. At 16 rows
+per batch, with 8,192 rows per trial, they were **2.492 ms**, **0.278 ms** and
+**23.805 ms**. Both batches matched checksums across all engines. The small-batch
+case remains slower than prepared stock. The Rust runtime SHA-256 prefixes were
+`b7a17ae7defb` for the candidate (`abff4e698a`) and `19a46853` for the
+preceding math path (`2fb239cc27`). The job fixtures use identical sources and
+resources. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
 ## Raw JSON input to JSON_ARRAY
 
 The `raw_json` workload uses Flink 2.2.1 with Temurin 17.0.17+10, Apple M4,
