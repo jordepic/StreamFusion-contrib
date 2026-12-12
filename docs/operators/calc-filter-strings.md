@@ -1226,8 +1226,9 @@ their types are checked during encoding, before physical-plan substitution.
 On Flink 2.2, `JSON_QUERY(s,p)` over direct character columns can use the same runtime
 path grammar as [JSON_VALUE](#json_value). The certified projection uses WITHOUT ARRAY
 WRAPPER and both NULL policies. It serializes selected arrays and objects and applies
-the NULL policies to missing paths and scalar results. Other batches retain the
-generated evaluator.
+the NULL policies to missing paths and scalar results. It reads ordinary and represented
+Arrow string columns, checking cached Java text before evaluation. Other batches retain
+the generated evaluator.
 
 Unrestricted runtime paths, literal NULL paths, unverified continuations after branching selectors,
 additional filter and function arguments, ERROR ON ERROR, computed document inputs, ARRAY return types,

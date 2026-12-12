@@ -1,6 +1,6 @@
 //! SQL/JSON paths and first-document parsing for Flink's Jackson/Jayway runtime.
 
-use arrow::array::{Array, ArrayRef, StringArray, StringBuilder};
+use arrow::array::{Array, ArrayRef, StringArray, StringBuilder, StructArray};
 use arrow::datatypes::DataType;
 use datafusion::common::{cast::as_string_array, DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::ColumnarValue;
@@ -40,6 +40,42 @@ pub(crate) enum RuntimeJsonProjection {
     Query,
 }
 
+struct RuntimeStringColumn<'a> {
+    text: &'a StringArray,
+    represented: Option<&'a StructArray>,
+    original: Option<streamfusion_bridge::JavaStringCacheColumn<'a>>,
+}
+
+impl<'a> RuntimeStringColumn<'a> {
+    fn new(array: &'a ArrayRef, cache: Option<&'a ArrayRef>) -> Option<Self> {
+        let represented = array.as_any().downcast_ref::<StructArray>();
+        let text = match represented {
+            Some(array) => array.columns().first()?,
+            None => array,
+        };
+        let original = represented
+            .and_then(|array| array.columns().get(1))
+            .or(cache);
+        Some(Self {
+            text: as_string_array(text).ok()?,
+            represented,
+            original: java_cache(original),
+        })
+    }
+
+    fn value(&self, row: usize) -> Option<&'a str> {
+        (!self.represented.is_some_and(|array| array.is_null(row)) && self.text.is_valid(row))
+            .then(|| self.text.value(row))
+    }
+
+    fn is_supported(&self, row: usize, text: &str) -> bool {
+        short_ascii_json(
+            text,
+            self.original.as_ref().and_then(|cache| cache.value(row)),
+        )
+    }
+}
+
 /// Runtime projections use NULL for failed or empty lookups. Admitted documents
 /// cannot grow Jackson's token buffer, so the caller may replay the batch on Flink.
 pub(crate) fn runtime_json_path(
@@ -47,44 +83,27 @@ pub(crate) fn runtime_json_path(
     caches: &[ArrayRef],
     projection: RuntimeJsonProjection,
 ) -> Option<ArrayRef> {
-    static DEFINITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"\A(?:(?:strict|lax) )?\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[-?(?:0|[1-9][0-9]{0,8})\])*\z",
-        )
-        .unwrap()
-    });
     let [document, path] = inputs else {
         return None;
     };
-    let documents = as_string_array(document).ok()?;
-    let paths = as_string_array(path).ok()?;
-    let original_document = java_cache(caches.first());
-    let original_path = java_cache(caches.get(1));
-    let path_column = ColumnarValue::Array(path.clone());
-    let mut resolved = PathInputs::new(&path_column, |path| {
-        DEFINITE
-            .is_match(path)
-            .then(|| Path::parse(path, "13.0"))
-            .flatten()
-    })
-    .ok()?;
+    let documents = RuntimeStringColumn::new(document, caches.first())?;
+    let paths = RuntimeStringColumn::new(path, caches.get(1))?;
+    let mut resolved = PathInputs {
+        literal: None,
+        values: Some(paths.text),
+        parsed: ahash::HashMap::default(),
+        parse: runtime_definite_path,
+    };
     let legacy = matches!(projection, RuntimeJsonProjection::LegacyValue);
     let mut reader = Reader::new(INITIAL_TOKEN_BUFFER).with_legacy_semantics(legacy);
-    let mut output = StringBuilder::with_capacity(documents.len(), documents.len() * 8);
-    for (row, (document, path)) in documents.iter().zip(paths.iter()).enumerate() {
-        let (Some(document), Some(path)) = (document, path) else {
+    let rows = documents.text.len();
+    let mut output = StringBuilder::with_capacity(rows, rows * 8);
+    for row in 0..rows {
+        let (Some(document), Some(path)) = (documents.value(row), paths.value(row)) else {
             output.append_null();
             continue;
         };
-        if !short_ascii_json(
-            document,
-            original_document
-                .as_ref()
-                .and_then(|cache| cache.value(row)),
-        ) || !short_ascii_json(
-            path,
-            original_path.as_ref().and_then(|cache| cache.value(row)),
-        ) {
+        if !documents.is_supported(row, document) || !paths.is_supported(row, path) {
             return None;
         }
         let path = resolved.path(row).ok()??;
@@ -102,6 +121,19 @@ pub(crate) fn runtime_json_path(
         }
     }
     Some(Arc::new(output.finish()))
+}
+
+fn runtime_definite_path(path: &str) -> Option<Path<'_>> {
+    static DEFINITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\A(?:(?:strict|lax) )?\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[-?(?:0|[1-9][0-9]{0,8})\])*\z",
+        )
+        .unwrap()
+    });
+    if !DEFINITE.is_match(path) {
+        return None;
+    }
+    Path::parse(path, "13.0")
 }
 
 fn append_runtime_query(

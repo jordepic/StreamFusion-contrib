@@ -4289,6 +4289,37 @@ mod certified_builtin_tests {
             ),
         ])
         .unwrap();
+        let represented =
+            RecordBatch::try_from_iter(input.schema().fields().iter().zip(input.columns()).map(
+                |(field, column)| {
+                    let strings = column.as_any().downcast_ref::<StringArray>().unwrap();
+                    let units = strings
+                        .iter()
+                        .map(|text| text.map(|text| text.encode_utf16().collect::<Vec<_>>()))
+                        .collect::<Vec<_>>();
+                    let java = streamfusion_bridge::string_cache::string_cache_array(
+                        units.iter().map(Option::as_deref),
+                    );
+                    let fields = vec![
+                        Field::new("utf8", DataType::Utf8, true).with_metadata(
+                            [("streamfusion.nested-string".into(), "1".into())].into(),
+                        ),
+                        Field::new("java", java.data_type().clone(), true),
+                        Field::new("array_copy_class", DataType::Int8, true),
+                    ];
+                    let array: ArrayRef = Arc::new(StructArray::new(
+                        fields.into(),
+                        vec![
+                            column.clone(),
+                            Arc::new(java),
+                            Arc::new(arrow::array::Int8Array::from(vec![0; strings.len()])),
+                        ],
+                        strings.nulls().cloned(),
+                    ));
+                    (field.name(), array)
+                },
+            ))
+            .unwrap();
         let expected_value = [Some("last"), Some("true"), None, None, None];
         let expected_query = [None, None, None, None, Some(r#"[1.2300,"last"]"#)];
         for (operation, expected) in [
@@ -4312,10 +4343,12 @@ mod certified_builtin_tests {
                 output_names: vec!["v".into()],
                 compiled: None,
             };
-            assert_eq!(
-                calc.evaluate(input.clone()).column(0).as_ref(),
-                &StringArray::from_iter(expected)
-            );
+            for batch in [&input, &represented] {
+                assert_eq!(
+                    calc.evaluate(batch.clone()).column(0).as_ref(),
+                    &StringArray::from_iter(expected)
+                );
+            }
         }
     }
 
