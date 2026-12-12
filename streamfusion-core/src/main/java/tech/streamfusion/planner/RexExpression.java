@@ -5418,6 +5418,7 @@ final class RexExpression implements EncodedExpression {
       if (!claimUdfEvaluation(dependency)) return false;
     }
     int armMath = certifiedArmMath(call, arguments);
+    int halfPower = exactHalfPower(call, arguments);
     int certified = armMath != 0 ? armMath : rawJson;
     if (directRuntimeJsonValue(call) && arguments.equals(call.getOperands().subList(0, 2))
         && tech.streamfusion.operator.NativeJsonRuntime.available()) {
@@ -5425,9 +5426,9 @@ final class RexExpression implements EncodedExpression {
       certified = tech.streamfusion.compat.JsonRuntimeCompat.LEGACY_SQL_JSON
           ? CertifiedOp.JSON_VALUE_RUNTIME_PATH_LEGACY : CertifiedOp.JSON_VALUE_RUNTIME_PATH;
     }
-    if (certified != 0) nativeFunctionCalls.add(call.getOperator().getName());
+    if (certified != 0 || halfPower != 0) nativeFunctionCalls.add(call.getOperator().getName());
     int[] inputCodes = codes.stream().mapToInt(Integer::intValue).toArray();
-    var descriptor = armMath == 0
+    var descriptor = armMath == 0 && halfPower == 0
         ? tech.streamfusion.operator.NativeUdf.Descriptor.forFunction(function, eval, inputCodes, returnCode)
         : tech.streamfusion.operator.NativeUdf.Descriptor.forArmMathFallback(function, eval, inputCodes, returnCode);
     int localIndex = addUdf(descriptor);
@@ -5444,9 +5445,7 @@ final class RexExpression implements EncodedExpression {
             && ((RexCall) expression).getOperands().get(0) instanceof RexInputRef
             && isLegacyNumericCast(
                 ((RexCall) expression).getOperands().get(0).getType(), call.getType());
-    boolean halfPower = directHalfPower(call);
-    if (halfPower) nativeFunctionCalls.add("POWER");
-    int kind = halfPower || certified != 0 || originalStrings ? KIND_CERTIFIED_BUILTIN : KIND_UDF;
+    int kind = halfPower != 0 || certified != 0 || originalStrings ? KIND_CERTIFIED_BUILTIN : KIND_UDF;
     if (decimalRoundText != null) {
       kind = KIND_DECIMAL_ROUND_TEXT;
     } else if (decimalRoundCast != null) {
@@ -5464,8 +5463,8 @@ final class RexExpression implements EncodedExpression {
                   == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.TRUNCATE
               ? 1L
               : 0L);
-    } else if (halfPower) {
-      writer.appendLong(CertifiedOp.HALF_POWER);
+    } else if (halfPower != 0) {
+      writer.appendLong(halfPower);
     } else if (certified != 0) {
       writer.appendLong(certified);
     } else if (!numericCast && originalStrings) {
@@ -6793,21 +6792,38 @@ final class RexExpression implements EncodedExpression {
         || call.getOperands().stream().anyMatch(RexExpression::containsCacheSensitiveString);
   }
 
-  private static BigDecimal directPowerExponent(RexCall call) {
+  private static BigDecimal powerExponent(RexCall call) {
     var args = call.getOperands();
     if (call.getOperator() != SqlStdOperatorTable.POWER
         || args.size() != 2
         || call.getType().getSqlTypeName() != SqlTypeName.DOUBLE
-        || args.get(0).getType().getSqlTypeName() != SqlTypeName.DOUBLE
-        || !(args.get(0) instanceof RexInputRef)
         || !(args.get(1) instanceof RexLiteral)) return null;
     return ((RexLiteral) args.get(1)).getValueAs(BigDecimal.class);
+  }
+
+  private static BigDecimal directPowerExponent(RexCall call) {
+    BigDecimal exponent = powerExponent(call);
+    if (exponent == null) return null;
+    RexNode base = call.getOperands().get(0);
+    return base instanceof RexInputRef && base.getType().getSqlTypeName() == SqlTypeName.DOUBLE
+        ? exponent : null;
   }
 
   private static boolean directHalfPower(RexCall call) {
     // Both Flink SQL convertlets lower SQRT to POWER with an exact half exponent.
     BigDecimal exponent = directPowerExponent(call);
     return exponent != null && exponent.compareTo(BigDecimal.valueOf(0.5)) == 0;
+  }
+
+  private static int exactHalfPower(RexCall call, List<RexNode> arguments) {
+    BigDecimal exponent = powerExponent(call);
+    // The generated evaluator and the certified kernel must receive the same, already resolved base.
+    if (exponent == null || exponent.compareTo(BigDecimal.valueOf(0.5)) != 0
+        || arguments.size() != 1 || !arguments.get(0).equals(call.getOperands().get(0))) return 0;
+    var base = arguments.get(0).getType();
+    if (base.getSqlTypeName() == SqlTypeName.DOUBLE) return CertifiedOp.HALF_POWER;
+    if (base.getSqlTypeName() == SqlTypeName.DECIMAL) return CertifiedOp.HALF_POWER_DECIMAL;
+    return SqlTypeFamily.INTEGER.contains(base) ? CertifiedOp.HALF_POWER_INTEGER : 0;
   }
 
   private static int directFixedPower(RexCall call) {

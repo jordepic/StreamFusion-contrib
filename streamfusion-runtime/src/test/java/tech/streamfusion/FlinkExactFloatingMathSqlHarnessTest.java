@@ -177,6 +177,42 @@ class FlinkExactFloatingMathSqlHarnessTest {
   }
 
   @Test
+  void computedHalfPowerKeepsTheReleasedDoubleOperand() throws Exception {
+    String sql = "SELECT id, POWER(x+y,0.5), POWER(x-y,0.5) FROM src";
+    assertNativePower(input(true), sql);
+    compare(() -> input(true), sql);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void standardDeviationUsesExactHalfPowerAfterNativeAggregation(boolean integral) throws Exception {
+    var type = ROW(FIELD("k", INT()), FIELD("v", integral ? INT() : DOUBLE()));
+    var rows = List.of(
+        Row.of(1, varianceInput(integral, -5)), Row.of(1, varianceInput(integral, 9)),
+        Row.of(1, (Object) null), Row.of(2, (Object) null),
+        Row.of(3, varianceInput(integral, 7)),
+        Row.of(4, varianceInput(integral, 1)), Row.of(4, varianceInput(integral, 1)));
+    Supplier<TableEnvironment> source = () -> BuiltinFunctionParity.environment(type, rows);
+    String expressions = "STDDEV(v), STDDEV_POP(v), STDDEV_SAMP(v)";
+    String grouped = "SELECT k, " + expressions + " FROM src GROUP BY k";
+    assertNativePower(source.get(), grouped);
+    compare(source, grouped);
+    compare(source, "SELECT " + expressions + " FROM src WHERE k < 0");
+  }
+
+  private static Object varianceInput(boolean integral, int value) {
+    return integral ? (Object) value : (double) value;
+  }
+
+  private static void assertNativePower(TableEnvironment table, String sql) {
+    var scan = NativePlanner.install(table);
+    assertTrue(table.explainSql(sql).contains("NativeCalc"));
+    assertTrue(scan.functionExecutions().stream().anyMatch(route ->
+        route.contains("native=[") && route.split("jvm=\\[", 2)[0].contains("POWER")),
+        scan.explainSummary());
+  }
+
+  @Test
   void qualifiedArmWorkersDoNotRegisterTheMathEvaluator() throws Exception {
     var function = new ArmMathFallback();
     var descriptor = NativeUdf.Descriptor.forArmMathFallback(function,

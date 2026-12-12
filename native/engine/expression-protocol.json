@@ -1654,6 +1654,14 @@
     {
       "name": "JSON_VALUE_RUNTIME_PATH_LEGACY",
       "code": 43
+    },
+    {
+      "name": "HALF_POWER_INTEGER",
+      "code": 44
+    },
+    {
+      "name": "HALF_POWER_DECIMAL",
+      "code": 45
     }
   ]
 }

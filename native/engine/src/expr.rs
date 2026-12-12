@@ -821,11 +821,30 @@ pub(crate) fn build_expr(
             }
             let mut function = JvmUdf::new(id, return_type, row_result);
             if kind == ExpressionKind::CertifiedBuiltin
-                && longs[arg + 2] == certified_op::HALF_POWER
+                && matches!(
+                    longs[arg + 2],
+                    certified_op::HALF_POWER
+                        | certified_op::HALF_POWER_INTEGER
+                        | certified_op::HALF_POWER_DECIMAL
+                )
             {
                 assert_eq!(count, 1, "certified half-power arity");
-                if crate::flink_functions::worker_has_verified_half_power() {
-                    return build_call(scalar_op::HALF_POWER, children);
+                let certificate = longs[arg + 2];
+                if id == -1
+                    || certificate == certified_op::HALF_POWER
+                        && crate::flink_functions::worker_has_verified_half_power()
+                {
+                    let input = children.pop().unwrap();
+                    let input = match certificate {
+                        certified_op::HALF_POWER_DECIMAL => {
+                            crate::flink_functions::decimal_float::function(false).call(vec![input])
+                        }
+                        certified_op::HALF_POWER_INTEGER => datafusion::prelude::Expr::Cast(
+                            datafusion::logical_expr::Cast::new(Box::new(input), DataType::Float64),
+                        ),
+                        _ => input,
+                    };
+                    return build_call(scalar_op::HALF_POWER, vec![input]);
                 }
                 // Retain Flink's generated Math.pow on workers with a different rounding path.
                 return datafusion::logical_expr::ScalarUDF::new_from_impl(function).call(children);

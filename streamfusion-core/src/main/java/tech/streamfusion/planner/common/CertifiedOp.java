@@ -47,4 +47,6 @@ public final class CertifiedOp {
   public static final int JSON_RAW_ARRAY_NULL = 41;
   public static final int JSON_VALUE_RUNTIME_PATH = 42;
   public static final int JSON_VALUE_RUNTIME_PATH_LEGACY = 43;
+  public static final int HALF_POWER_INTEGER = 44;
+  public static final int HALF_POWER_DECIMAL = 45;
 }

@@ -1204,12 +1204,14 @@ into one generated expression. The surrounding operator remains columnar; the po
 itself executes on the JVM. The Rust alternative remains available under
 `streamfusion.expression.POWER.allowIncompatible=true` or the blanket flag.
 
-Both released planners lower `SQRT(x)` to `POWER(x, 0.5)`. For a direct DOUBLE column,
-the Arrow kernel is enabled on Apple Silicon workers running Temurin 11 or 17. The worker
-selects the implementation when building the expression, so a plan created on another
-platform can carry the same Flink-generated evaluator. HotSpot's x86-64 optimized pow can
-differ from square root by one ULP, including for `DOUBLE.MAX_VALUE`. Those workers and
-other JVMs use Flink's evaluator. On the verified native route, negative finite values
+Both released planners lower `SQRT(x)` to `POWER(x, 0.5)`. On the verified Temurin Arm
+profiles below, the native kernel uses the resolved base for direct and computed DOUBLE,
+integer and DECIMAL operands. This covers the lowered power in the verified integer and
+DOUBLE standard-deviation aggregates. These workers skip JVM evaluator registration.
+Apple Silicon workers on other Temurin 11 or 17 builds can use the DOUBLE kernel.
+Plans carry Flink's evaluator for worker profiles that require it. HotSpot's x86-64 optimized
+pow can differ from square root by one ULP, including for `DOUBLE.MAX_VALUE`.
+On the verified native route, negative finite values
 produce NaN, negative zero produces positive zero, and negative infinity produces positive
 infinity. [OpenJDK x86 pow stub](https://github.com/openjdk/jdk17u/blob/master/src/hotspot/cpu/x86/stubGenerator_x86_64.cpp#L6953)
 

@@ -209,6 +209,8 @@ pub(crate) mod certified_op {
     pub(crate) const JSON_RAW_ARRAY_NULL: i64 = 41;
     pub(crate) const JSON_VALUE_RUNTIME_PATH: i64 = 42;
     pub(crate) const JSON_VALUE_RUNTIME_PATH_LEGACY: i64 = 43;
+    pub(crate) const HALF_POWER_INTEGER: i64 = 44;
+    pub(crate) const HALF_POWER_DECIMAL: i64 = 45;
 }
 
 #[allow(dead_code)]
