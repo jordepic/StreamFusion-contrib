@@ -339,6 +339,44 @@ case remains slower than prepared stock. The Rust runtime SHA-256 prefixes were
 preceding math path (`2fb239cc27`). The job fixtures use identical sources and
 resources. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
 
+## Verified Arm sine and cosine and runtime JSON_VALUE selectors
+
+The measured Arm cases use released Flink 2.2.1, Temurin 17.0.17 and Apple M4
+with release+mimalloc. The candidate runtime SHA-256 prefix is `b57ffe33f41b`
+and the preceding runtime prefix is `7a7fc1997dab`. Complete jobs process one
+million rows with a 2 GiB heap, four active processors, two warmups and three
+timed trials per engine. StreamFusion consumes the input in NativeCalc and includes
+JNI and both perimeter conversions.
+
+The trigonometry job projects `SIN(x), COS(x), SIN(x+y), COS(x-y)`.
+The new JSON_VALUE job varies container size functions, bracket-quoted
+members, wildcard and index-union paths across input rows. The two existing
+runtime-path workloads retain their original fixtures as controls.
+
+| Expression | Native job (s) | Stock job (s) | Preceding job (s) |
+| --- | ---: | ---: | ---: |
+| Arm sine and cosine | 0.493 | 0.655 | 0.551 |
+| Runtime JSON_VALUE size and branching paths | 0.904 | 1.500 | 1.705 |
+| Existing runtime JSON_VALUE control | 0.786 | 1.029 | 0.787 |
+| Existing runtime JSON_QUERY control | 0.964 | 1.068 | 0.974 |
+
+Prepared execution uses seven warmups and seven measured trials per engine.
+Each trial processes 8,192 rows at batch size 16 or 65,536 at batch size 1,024.
+The stock, preceding and candidate checksums match for each workload and size.
+
+| Expression | Batch rows | Native (ms) | Stock (ms) | Preceding (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Arm sine and cosine | 16 | 1.053 | 0.266 | 20.055 |
+| Arm sine and cosine | 1024 | 1.544 | 1.571 | 7.074 |
+| Runtime JSON_VALUE size and branching paths | 16 | 2.233 | 10.035 | 15.441 |
+| Runtime JSON_VALUE size and branching paths | 1024 | 13.532 | 43.697 | 47.550 |
+| Existing runtime JSON_VALUE control | 16 | 1.499 | 7.447 | 1.486 |
+| Existing runtime JSON_VALUE control | 1024 | 8.894 | 28.667 | 8.939 |
+| Existing runtime JSON_QUERY control | 16 | 1.870 | 12.242 | 1.873 |
+| Existing runtime JSON_QUERY control | 1024 | 12.005 | 31.891 | 11.919 |
+
+[Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
 ## Linux x86-64 half-power
 
 The pinned Temurin 17.0.17+10 Linux x86-64 worker ran on Apple M4 under emulation.
