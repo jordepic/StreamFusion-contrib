@@ -167,6 +167,31 @@ Select `-Dnative.scalar.cases=ascii_character_width` for the complete jobs.
 The prepared runs use nullable binary INT input with
 `SF_INTEGRAL_EXPRESSION='TRY_CAST(CAST(v AS STRING) AS CHAR(8))'`.
 
+## NOT NULL DECIMAL formatting
+
+The workload formats `-ABS(d*d)` over DECIMAL(18,3) NOT NULL input. The
+complete job also applies CHAR width handling and CHAR_LENGTH. The
+`9a1ff7e689` build uses generated Flink evaluation for the computed
+formatting. The `5e651acc27` Java encoder proves the product fits the
+resolved precision and scale and uses the native arithmetic and string
+kernels. Both cohorts use the same release native library.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 0.985 | 0.845 | 0.958 | 0.624 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 1.868 | 10.760 | 3.553 | 0.517 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 13.615 | 15.536 | 13.883 | 1.617 |
+
+The prepared comparison uses the single STRING projection on nonnullable
+binary rows and matches output checksums. It uses seven warmups and seven
+measured trials. The complete job uses one warmup and three alternating
+trials, including both Arrow transposes. Flink 2.2.1 and Temurin 17.0.17+10
+ran on Apple M4. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=non_null_decimal_text` for the complete job.
+The prepared runs use nonnullable binary DECIMAL(18,3) input and
+`SF_INTEGRAL_EXPRESSION='CAST(-ABS(v*v) AS STRING)'`.
+
 ## Verified Arm elementary math
 
 The five-projection workload evaluates EXP, TAN, POWER, LOG10 and two-argument LOG
