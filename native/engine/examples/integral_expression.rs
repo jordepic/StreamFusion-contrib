@@ -627,6 +627,7 @@ fn json_text(row: usize, corpus: &str) -> String {
     ];
 
     match corpus {
+        "json-raw" => format!(r#"{{"z":{row},"a":[true,1.2300,null],"p":"text"}}"#),
         "cast-text" => match row % 7 {
             0 => "-1.005".into(),
             1 => "bad".into(),

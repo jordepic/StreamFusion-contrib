@@ -43,4 +43,6 @@ public final class CertifiedOp {
   public static final int ARM_LOG2 = 37;
   public static final int ARM_LOG = 38;
   public static final int ARM_COT = 39;
+  public static final int JSON_RAW_ARRAY_ABSENT = 40;
+  public static final int JSON_RAW_ARRAY_NULL = 41;
 }

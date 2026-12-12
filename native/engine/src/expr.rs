@@ -3190,6 +3190,18 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
         };
         let mut string_caches = Vec::new();
         if let Some((operation, count)) = self.certified_builtin {
+            if matches!(
+                operation,
+                certified_op::JSON_RAW_ARRAY_ABSENT | certified_op::JSON_RAW_ARRAY_NULL
+            ) {
+                if let Some(output) = crate::flink_functions::json_raw_array::evaluate(
+                    &arrays[0],
+                    &arrays[count..],
+                    operation == certified_op::JSON_RAW_ARRAY_ABSENT,
+                ) {
+                    return Ok(ColumnarValue::Array(output));
+                }
+            }
             if (certified_op::REGEXP..=certified_op::RTRIM).contains(&operation)
                 || (certified_op::ENCODE_CHARSET..=certified_op::DECODE_CHARSET_LEGACY_BOM)
                     .contains(&operation)

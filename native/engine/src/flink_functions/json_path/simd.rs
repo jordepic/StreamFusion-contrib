@@ -108,6 +108,14 @@ impl Reader {
         path.apply_policy(self.parse_query(path, input, surrogate_escapes))
     }
 
+    pub(crate) fn read_raw<'a>(
+        &mut self,
+        root: &Path<'_>,
+        input: &'a str,
+    ) -> Result<Value<'a>, ()> {
+        self.parse_query(root, input, &[]).map(|(value, _)| value)
+    }
+
     pub fn read_selection_parent<'a>(
         &mut self,
         path: &Path<'_>,

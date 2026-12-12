@@ -171,7 +171,9 @@ public final class IntegralExpressionBenchmarkFunctions {
     }
     boolean previousNative = Boolean.getBoolean("sf.integral.previousNative");
     boolean workerArmMath = Boolean.getBoolean("sf.integral.workerArmMath");
-    if (!workerArmMath && (previous && !previousNative) == encoded.jvmFunctionCalls().isEmpty())
+    boolean rawJson = !previous && "json-raw".equals(System.getenv("SF_INTEGRAL_CORPUS"));
+    if (!workerArmMath && !rawJson
+        && (previous && !previousNative) == encoded.jvmFunctionCalls().isEmpty())
       throw new IllegalStateException("Unexpected encoder route: " + encoded.jvmFunctionCalls());
     if (!previous && encoded.nativeFunctionCalls().isEmpty())
       throw new IllegalStateException("Expected the intended native function before constant folding");
@@ -180,6 +182,10 @@ public final class IntegralExpressionBenchmarkFunctions {
         : encoded.nativeFunctionCalls()).contains(requiredFunction))
       throw new IllegalStateException("Missing intended function " + requiredFunction
           + ": native=" + encoded.nativeFunctionCalls() + ", jvm=" + encoded.jvmFunctionCalls());
+    if (rawJson && (!encoded.nativeFunctionCalls().contains("JSON_ARRAY")
+        || !encoded.jvmFunctionCalls().contains("JSON_ARRAY"))) {
+      throw new IllegalStateException("Expected the native raw JSON array and its Flink fallback");
+    }
     binding = encoded.udfBinding();
     long[] constants = binding.bind(encoded.longs(), context);
     int[] payload = encoded.payload().clone();
@@ -370,6 +376,8 @@ public final class IntegralExpressionBenchmarkFunctions {
 
   public static String jsonInputText(int row) {
     String corpus = System.getenv("SF_INTEGRAL_CORPUS");
+    if ("json-raw".equals(corpus))
+      return "{\"z\":" + row + ",\"a\":[true,1.2300,null],\"p\":\"text\"}";
     if ("cast-text".equals(corpus)) {
       switch (row % 7) {
         case 0: return "-1.005";

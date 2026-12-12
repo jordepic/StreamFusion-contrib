@@ -20,10 +20,13 @@ class NativeExactScalarExtensionsBenchmark {
         new String[] {"json_selection", "JSON_QUERY(document,'$.a[0,3,1]' WITH UNCONDITIONAL ARRAY WRAPPER)"},
         new String[] {"json_constructor", "JSON_ARRAY(JSON_OBJECT('x' VALUE d),JSON_ARRAY(id))"},
         new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"},
-        new String[] {"arm_math", "EXP(x),TAN(x),POWER(x,y),LOG10(x),LOG(x,y)"});
+        new String[] {"arm_math", "EXP(x),TAN(x),POWER(x,y),LOG10(x),LOG(x,y)"},
+        new String[] {"raw_json", "JSON_ARRAY(JSON(document))"});
     String selection = System.getProperty("native.scalar.cases");
     for (String[] entry : cases) {
       if (selection != null && !List.of(selection.split(",")).contains(entry[0])) continue;
+      boolean rawJson = entry[0].equals("raw_json");
+      if (rawJson && selection == null) continue;
       BasicTypeBenchmark.run(entry[0], "SELECT " + entry[1] + " FROM src",
           false, false, "NativeCalc", type, index -> {
             double x = (index % 2001 - 1000) / 1000.0;
@@ -34,7 +37,9 @@ class NativeExactScalarExtensionsBenchmark {
             else if (index % 11 == 2) text = Double.toHexString(y);
             else if (index % 11 == 3) text = "00.00999e+2";
             else text = index % 50000 + ".005";
-            String object = index % 13 == 0 ? null : index % 13 == 1 ? "bad"
+            String object = index % 13 == 0 ? null : rawJson
+                ? "{\"z\":" + index + ",\"a\":[true,1.2300,null],\"p\":\"text\"}"
+                : index % 13 == 1 ? "bad"
                 : "{\"a\":[" + index + ",null,\"中\",{\"color\":\"blue\"}],\"padding\":\""
                     + "abc".repeat(32) + "\"}";
             return Row.of(index.intValue(), text, object, BigDecimal.valueOf(index % 99999, 3), x, y);

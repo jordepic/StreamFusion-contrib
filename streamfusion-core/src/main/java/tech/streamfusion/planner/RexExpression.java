@@ -3447,6 +3447,11 @@ final class RexExpression implements EncodedExpression {
       return reject("JSON_ARRAY: unsupported NULL policy");
     }
     List<RexNode> values = args.subList(1, args.size());
+    if (tech.streamfusion.compat.JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE
+        && call == projectionRoot && calcProjection
+        && directRawJsonInput(values) != null) {
+      return emitHostExpression(call, true);
+    }
     String format = jsonConstructorPolicy(policy, values);
     if (format == null) return reject("JSON_ARRAY requires verified JSON values");
     add(KIND_CALL, ScalarOp.JSON_ARRAY, args.size());
@@ -3525,6 +3530,28 @@ final class RexExpression implements EncodedExpression {
     var operator = value.getOperator();
     return operator == FlinkSqlOperatorTable.JSON_OBJECT || operator == FlinkSqlOperatorTable.JSON_ARRAY
         || operator == SqlStdOperatorTable.JSON_OBJECT || operator == SqlStdOperatorTable.JSON_ARRAY;
+  }
+
+  private static RexInputRef directRawJsonInput(List<RexNode> values) {
+    if (values.size() != 1 || !(values.get(0) instanceof RexCall)) return null;
+    RexCall raw = (RexCall) values.get(0);
+    if (!"JSON".equals(raw.getOperator().getName()) || raw.getOperands().size() != 1) return null;
+    RexNode input = raw.getOperands().get(0);
+    return input instanceof RexInputRef && isCharacter(input) ? (RexInputRef) input : null;
+  }
+
+  private int certifiedRawJsonArray(RexCall call, List<RexNode> arguments) {
+    if (!tech.streamfusion.compat.JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE
+        || call != projectionRoot || !calcProjection
+        || !"JSON_ARRAY".equals(call.getOperator().getName())
+        || call.getOperands().size() != 2 || arguments.size() != 1) return 0;
+    RexInputRef document = directRawJsonInput(call.getOperands().subList(1, 2));
+    if (document == null || !document.equals(arguments.get(0))) return 0;
+    if (!tech.streamfusion.operator.NativeJsonRuntime.available()) return 0;
+    String policy = jsonSymbol(call.getOperands().get(0));
+    if ("ABSENT_ON_NULL".equals(policy)) return CertifiedOp.JSON_RAW_ARRAY_ABSENT;
+    if ("NULL_ON_NULL".equals(policy)) return CertifiedOp.JSON_RAW_ARRAY_NULL;
+    return 0;
   }
 
   private static boolean isJsonScalarValue(RexNode value) {
@@ -5337,9 +5364,10 @@ final class RexExpression implements EncodedExpression {
       types.add(new org.apache.flink.table.types.logical.IntType());
       codes.add(tech.streamfusion.operator.NativeUdf.TYPE_INT);
     }
+    int rawJson = certifiedRawJsonArray(call, arguments);
     boolean originalStrings =
         fuseConsumers
-            && (containsCacheSensitiveString(call)
+            && (rawJson != 0 || containsCacheSensitiveString(call)
                 || JsonStringIdentity.containsSensitiveString(call)
                 || containsModernBoundedBinaryCharacterCast(call))
             && codes.contains(tech.streamfusion.operator.NativeUdf.TYPE_STRING);
@@ -5372,7 +5400,8 @@ final class RexExpression implements EncodedExpression {
       if (!claimUdfEvaluation(dependency)) return false;
     }
     int armMath = certifiedArmMath(call, arguments);
-    if (armMath != 0) nativeFunctionCalls.add(call.getOperator().getName());
+    int certified = armMath != 0 ? armMath : rawJson;
+    if (certified != 0) nativeFunctionCalls.add(call.getOperator().getName());
     int[] inputCodes = codes.stream().mapToInt(Integer::intValue).toArray();
     var descriptor = armMath == 0
         ? tech.streamfusion.operator.NativeUdf.Descriptor.forFunction(function, eval, inputCodes, returnCode)
@@ -5393,7 +5422,7 @@ final class RexExpression implements EncodedExpression {
                 ((RexCall) expression).getOperands().get(0).getType(), call.getType());
     boolean halfPower = directHalfPower(call);
     if (halfPower) nativeFunctionCalls.add("POWER");
-    int kind = halfPower || armMath != 0 || originalStrings ? KIND_CERTIFIED_BUILTIN : KIND_UDF;
+    int kind = halfPower || certified != 0 || originalStrings ? KIND_CERTIFIED_BUILTIN : KIND_UDF;
     if (decimalRoundText != null) {
       kind = KIND_DECIMAL_ROUND_TEXT;
     } else if (decimalRoundCast != null) {
@@ -5413,8 +5442,8 @@ final class RexExpression implements EncodedExpression {
               : 0L);
     } else if (halfPower) {
       writer.appendLong(CertifiedOp.HALF_POWER);
-    } else if (armMath != 0) {
-      writer.appendLong(armMath);
+    } else if (certified != 0) {
+      writer.appendLong(certified);
     } else if (!numericCast && originalStrings) {
       // Operation zero retains the exact evaluator and original string caches without a Rust shortcut.
       writer.appendLong(0L);

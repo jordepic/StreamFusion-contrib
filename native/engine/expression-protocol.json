@@ -1638,6 +1638,14 @@
     {
       "name": "ARM_COT",
       "code": 39
+    },
+    {
+      "name": "JSON_RAW_ARRAY_ABSENT",
+      "code": 40
+    },
+    {
+      "name": "JSON_RAW_ARRAY_NULL",
+      "code": 41
     }
   ]
 }

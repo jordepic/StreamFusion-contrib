@@ -95,6 +95,7 @@ mod json_object;
 mod json_path;
 pub(crate) use json_path::with_projection_readers;
 mod json_query;
+pub(crate) mod json_raw_array;
 mod json_serialize;
 mod json_value;
 mod locate;
