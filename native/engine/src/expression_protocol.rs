@@ -217,6 +217,10 @@ pub(crate) mod certified_op {
     pub(crate) const TRUNCATE_FLOATING_JDK17: i64 = 49;
     pub(crate) const JSON_RAW_OBJECT_ABSENT: i64 = 50;
     pub(crate) const JSON_RAW_OBJECT_NULL: i64 = 51;
+    pub(crate) const ARM_SIN: i64 = 52;
+    pub(crate) const ARM_COS: i64 = 53;
+    pub(crate) const ARM_SIN_FUSED: i64 = 54;
+    pub(crate) const ARM_COS_FUSED: i64 = 55;
 }
 
 #[allow(dead_code)]

@@ -1240,7 +1240,7 @@ infinity. [OpenJDK x86 pow stub](https://github.com/openjdk/jdk17u/blob/master/s
 SIN and COS use the selected Flink line's generated evaluation for the worker's
 floating-point output.
 
-Direct EXP, TAN, COT, POWER, LN, LOG, LOG10 and LOG2 over DOUBLE, integer and DECIMAL
+Direct EXP, SIN, COS, TAN, COT, POWER, LN, LOG, LOG10 and LOG2 over DOUBLE, integer and DECIMAL
 columns use compatible Rust kernels on macOS or Linux Arm workers running Temurin
 11.0.28+6 or 17.0.17+10. Integer inputs widen to DOUBLE and DECIMAL inputs use the
 released compact or wide decimal conversion. These workers skip JVM
@@ -1251,6 +1251,13 @@ Verified DOUBLE arithmetic inputs also use these kernels. The native producer
 evaluates same-width addition, subtraction, multiplication and division, and
 widening approximate-numeric casts. The worker kernel and generated evaluator
 receive the same DOUBLE operands.
+
+SIN and COS select the worker's verified evaluation order. Temurin 11 uses the
+fdlibm polynomial, and Temurin 17 uses fused rounding and its cosine correction
+after argument reduction. Both paths matched 200,000 seeded values and
+650,000 edge-biased values per function on the corresponding Temurin release,
+including normal and subnormal values, quadrant boundaries and large magnitudes.
+The generated evaluator runs on other worker profiles.
 
 The Arm comparison used 200,000 seeded pairs and 650,000 edge-biased pairs, including signed
 zero, subnormals, inputs close to pi/2, overflow, and fractional or integer exponents.

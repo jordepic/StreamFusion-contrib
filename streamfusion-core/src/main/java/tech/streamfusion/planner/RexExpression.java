@@ -5560,6 +5560,12 @@ final class RexExpression implements EncodedExpression {
       return CertifiedOp.ARM_EXP;
     if (call.getOperator() == FlinkSqlOperatorTable.TAN && arguments.size() == 1)
       return CertifiedOp.ARM_TAN;
+    if ((call.getOperator() == FlinkSqlOperatorTable.SIN
+        || call.getOperator() == SqlStdOperatorTable.SIN) && arguments.size() == 1)
+      return CertifiedOp.ARM_SIN;
+    if ((call.getOperator() == FlinkSqlOperatorTable.COS
+        || call.getOperator() == SqlStdOperatorTable.COS) && arguments.size() == 1)
+      return CertifiedOp.ARM_COS;
     if (call.getOperator() == FlinkSqlOperatorTable.COT && arguments.size() == 1)
       return CertifiedOp.ARM_COT;
     if (call.getOperator() == SqlStdOperatorTable.POWER && arguments.size() == 2)

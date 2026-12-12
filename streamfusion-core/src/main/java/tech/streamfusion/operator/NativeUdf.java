@@ -38,6 +38,7 @@ import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.table.functions.ScalarFunction;
 import tech.streamfusion.Native;
+import tech.streamfusion.planner.common.CertifiedOp;
 import tech.streamfusion.planner.FlinkExpressionFunction;
 
 /**
@@ -417,6 +418,15 @@ public final class NativeUdf {
         for (int slot : idSlots) {
           int descriptor = (int) longs[slot];
           patched[slot] = runtimeIds[descriptor];
+          if (patched[slot] == -1 && descriptors[descriptor].armMathFallback
+              && Runtime.version().feature() == 17 && slot + 2 < patched.length) {
+            // Use the evaluation order of the task's verified JDK, including fused rounding.
+            if (patched[slot + 2] == CertifiedOp.ARM_SIN) {
+              patched[slot + 2] = CertifiedOp.ARM_SIN_FUSED;
+            } else if (patched[slot + 2] == CertifiedOp.ARM_COS) {
+              patched[slot + 2] = CertifiedOp.ARM_COS_FUSED;
+            }
+          }
           if (!utf8 && descriptors[descriptor].utf8Certified) {
             // A certified node stores [function id, result type, certificate]. Zero retains
             // its generated Flink evaluator and original string arguments.

@@ -132,7 +132,7 @@ class FlinkExactFloatingMathSqlHarnessTest {
 
   @Test
   void workerQualifiedMathKeepsTheReleasedRuntimeResults() throws Exception {
-    String sql = "SELECT id,EXP(x),TAN(x),COT(x),POWER(x,y),LN(x),LOG10(x),LOG2(x),LOG(x,y) FROM src";
+    String sql = "SELECT id,EXP(x),SIN(x),COS(x),TAN(x),COT(x),POWER(x,y),LN(x),LOG10(x),LOG2(x),LOG(x,y) FROM src";
     assertWorkerMathRoutes(input(true), sql);
     compare(() -> input(true), sql);
   }
@@ -155,7 +155,7 @@ class FlinkExactFloatingMathSqlHarnessTest {
           id % 43 == 42 ? null : n));
     }
     Supplier<TableEnvironment> source = () -> BuiltinFunctionParity.environment(type, rows);
-    String sql = "SELECT id,EXP(x),TAN(y),COT(x),POWER(x,n),LN(y),LOG10(x),LOG2(n),LOG(x,y) FROM src";
+    String sql = "SELECT id,EXP(x),SIN(x),COS(y),TAN(y),COT(x),POWER(x,n),LN(y),LOG10(x),LOG2(n),LOG(x,y) FROM src";
     assertWorkerMathRoutes(source.get(), sql);
     compare(source, sql);
   }
@@ -169,7 +169,7 @@ class FlinkExactFloatingMathSqlHarnessTest {
   private static void assertWorkerMathRoutes(TableEnvironment table, String sql) {
     var scan = NativePlanner.install(table);
     assertTrue(table.explainSql(sql).contains("NativeCalc"));
-    for (String name : List.of("EXP", "TAN", "COT", "POWER", "LN", "LOG10", "LOG2", "LOG")) {
+    for (String name : List.of("EXP", "SIN", "COS", "TAN", "COT", "POWER", "LN", "LOG10", "LOG2", "LOG")) {
       assertTrue(scan.functionExecutions().stream().anyMatch(route ->
           route.contains("native=[") && route.split("jvm=\\[", 2)[0].contains(name)),
           scan.explainSummary());
@@ -214,7 +214,7 @@ class FlinkExactFloatingMathSqlHarnessTest {
 
   @Test
   void computedDoubleInputsFeedVerifiedWorkerMath() throws Exception {
-    String sql = "SELECT id,EXP(x+y),TAN(x-y),COT(x*y),POWER(x+y,x-y),"
+    String sql = "SELECT id,EXP(x+y),SIN(x-y),COS(x+y),TAN(x-y),COT(x*y),POWER(x+y,x-y),"
         + "LN(x/y),LOG10(x+y),LOG2(x+y),LOG(x-y,x+y) FROM src";
     var table = input(true);
     var scan = NativePlanner.install(table);
@@ -239,7 +239,12 @@ class FlinkExactFloatingMathSqlHarnessTest {
         new int[] {NativeUdf.TYPE_DOUBLE}, NativeUdf.TYPE_DOUBLE);
     var binding = new NativeUdf.Binding(new NativeUdf.Descriptor[] {descriptor}, new int[] {0});
     try {
-      assertEquals(Native.hasVerifiedArmMath(), binding.bind(new long[] {0})[0] == -1L);
+      int sine = tech.streamfusion.planner.common.CertifiedOp.ARM_SIN;
+      long[] bound = binding.bind(new long[] {0, NativeUdf.TYPE_DOUBLE, sine});
+      assertEquals(Native.hasVerifiedArmMath(), bound[0] == -1L);
+      int certificate = Native.hasVerifiedArmMath() && Runtime.version().feature() == 17
+          ? tech.streamfusion.planner.common.CertifiedOp.ARM_SIN_FUSED : sine;
+      assertEquals(certificate, bound[2]);
     } finally {
       binding.unbind();
     }

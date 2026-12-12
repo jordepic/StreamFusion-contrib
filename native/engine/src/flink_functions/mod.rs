@@ -30,6 +30,7 @@ pub(crate) mod from_unixtime;
 mod integral_round;
 mod jdk_hyperbolic;
 mod jdk_log;
+mod jdk_trig;
 pub(crate) mod json_quote;
 pub(crate) mod json_unquote;
 pub(crate) mod left;
@@ -455,6 +456,18 @@ pub(crate) fn verified_arm_math(certificate: i64) -> Option<ScalarUDF> {
     Some(match certificate {
         certified_op::ARM_EXP => exact_double_unary("flink_arm_exp", libm::exp),
         certified_op::ARM_TAN => exact_double_unary("flink_arm_tan", libm::tan),
+        certified_op::ARM_SIN => {
+            exact_double_unary("flink_arm_sin", jdk_trig::evaluate::<false, false>)
+        }
+        certified_op::ARM_COS => {
+            exact_double_unary("flink_arm_cos", jdk_trig::evaluate::<false, true>)
+        }
+        certified_op::ARM_SIN_FUSED => {
+            exact_double_unary("flink_arm_sin_fused", jdk_trig::evaluate::<true, false>)
+        }
+        certified_op::ARM_COS_FUSED => {
+            exact_double_unary("flink_arm_cos_fused", jdk_trig::evaluate::<true, true>)
+        }
         certified_op::ARM_COT => {
             exact_double_unary("flink_arm_cot", |value| 1.0 / libm::tan(value))
         }

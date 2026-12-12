@@ -1686,6 +1686,22 @@
     {
       "name": "JSON_RAW_OBJECT_NULL",
       "code": 51
+    },
+    {
+      "name": "ARM_SIN",
+      "code": 52
+    },
+    {
+      "name": "ARM_COS",
+      "code": 53
+    },
+    {
+      "name": "ARM_SIN_FUSED",
+      "code": 54
+    },
+    {
+      "name": "ARM_COS_FUSED",
+      "code": 55
     }
   ]
 }

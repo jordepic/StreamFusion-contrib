@@ -33,6 +33,7 @@ class NativeExactScalarExtensionsBenchmark {
         new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"},
         new String[] {"floating_runtime_round", "ROUND(x,id),TRUNCATE(y,id)"},
         new String[] {"arm_math", "EXP(x),TAN(x),POWER(x,y),LOG10(x),LOG(x,y)"},
+        new String[] {"arm_trig", "SIN(x),COS(x),SIN(x+y),COS(x-y)"},
         new String[] {"arm_computed_math",
             "EXP(x+y),TAN(x-y),POWER(x+y,x-y),LOG10(x+y),LOG(x-y,x+y)"},
         new String[] {"arm_decimal_math", "EXP(d),TAN(d),POWER(d,y),LOG10(d),LOG(d,y)"},
@@ -76,7 +77,7 @@ class NativeExactScalarExtensionsBenchmark {
       if (selection == null && (rawJson || runtimePath || runtimeQuery || numericFilter || standardDeviation
           || runtimeFloatingRound || runtimeTerminalSelector || runtimeMember || nonNullDecimal
           || entry[0].equals("arm_decimal_math") || entry[0].equals("arm_half_power")
-          || entry[0].equals("arm_computed_math")
+          || entry[0].equals("arm_computed_math") || entry[0].equals("arm_trig")
           || entry[0].equals("ascii_character_width") || entry[0].endsWith("_predicate_cast"))) continue;
       String sql = standardDeviation
           ? "SELECT MOD(id,64) AS k," + entry[1] + " FROM src GROUP BY MOD(id,64)"
