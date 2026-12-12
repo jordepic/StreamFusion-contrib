@@ -3262,6 +3262,10 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
                     &arrays[count..],
                     matches!(
                         operation,
+                        certified_op::JSON_RAW_OBJECT_ABSENT | certified_op::JSON_RAW_OBJECT_NULL
+                    ),
+                    matches!(
+                        operation,
                         certified_op::JSON_RAW_ARRAY_ABSENT | certified_op::JSON_RAW_OBJECT_ABSENT
                     ),
                 ) {
@@ -4267,25 +4271,34 @@ mod certified_builtin_tests {
             ])) as ArrayRef,
         )])
         .unwrap();
-        for (operation, key, result, empty) in [
+        for (operation, key, columns, result, empty) in [
             (
                 certified_op::JSON_RAW_ARRAY_ABSENT,
                 None,
+                1,
                 r#"[{"a":null,"z":[true,1.2300]}]"#,
                 "[]",
             ),
             (
                 certified_op::JSON_RAW_OBJECT_ABSENT,
                 Some("x"),
+                1,
                 r#"{"x":{"a":null,"z":[true,1.2300]}}"#,
                 "{}",
+            ),
+            (
+                certified_op::JSON_RAW_ARRAY_ABSENT,
+                None,
+                2,
+                r#"[{"a":null,"z":[true,1.2300]},{"a":null,"z":[true,1.2300]}]"#,
+                "[]",
             ),
         ] {
             let mut kinds = vec![ExpressionKind::CertifiedBuiltin as i64];
             if key.is_some() {
                 kinds.push(ExpressionKind::LitString as i64);
             }
-            kinds.push(ExpressionKind::InputRef as i64);
+            kinds.extend(std::iter::repeat_n(ExpressionKind::InputRef as i64, columns));
             let mut child_counts = vec![0; kinds.len()];
             child_counts[0] = kinds.len() as i64 - 1;
             let mut calc = CalcExpression {

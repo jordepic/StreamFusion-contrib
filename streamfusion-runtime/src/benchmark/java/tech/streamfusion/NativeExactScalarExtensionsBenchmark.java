@@ -36,6 +36,7 @@ class NativeExactScalarExtensionsBenchmark {
         new String[] {"arm_half_power", "POWER(x+y,0.5),POWER(x-y,0.5)"},
         new String[] {"arm_stddev", "STDDEV(y),STDDEV_POP(y),STDDEV_SAMP(y)"},
         new String[] {"raw_json", "JSON_ARRAY(JSON(document))"},
+        new String[] {"raw_json_array_multi", "JSON_ARRAY(JSON(document),JSON(s))"},
         new String[] {"raw_json_object", "JSON_OBJECT('x' VALUE JSON(document))"},
         new String[] {"runtime_json_path", "JSON_VALUE(document,s)"},
         new String[] {"runtime_json_query", "JSON_QUERY(document,s)"},
@@ -52,7 +53,8 @@ class NativeExactScalarExtensionsBenchmark {
         "$.a[?(@.z)]", "$.a..z");
     for (String[] entry : cases) {
       if (selection != null && !List.of(selection.split(",")).contains(entry[0])) continue;
-      boolean rawJson = entry[0].equals("raw_json") || entry[0].equals("raw_json_object");
+      boolean rawJsonArray = entry[0].equals("raw_json_array_multi");
+      boolean rawJson = entry[0].equals("raw_json") || entry[0].equals("raw_json_object") || rawJsonArray;
       boolean runtimePath = entry[0].equals("runtime_json_path");
       boolean runtimeQuery = entry[0].equals("runtime_json_query");
       boolean runtimeNumericFilter = entry[0].equals("runtime_json_numeric_filter");
@@ -92,6 +94,8 @@ class NativeExactScalarExtensionsBenchmark {
               text = numericFilterPaths.get((int) (index % numericFilterPaths.size()));
             } else if (runtimeTerminalSelector && index % 11 != 0) {
               text = terminalPaths.get((int) (index % terminalPaths.size()));
+            } else if (rawJsonArray && index % 11 != 0) {
+              text = "[" + index + ",null,true]";
             }
             String object = null;
             if (index % 13 != 0) {

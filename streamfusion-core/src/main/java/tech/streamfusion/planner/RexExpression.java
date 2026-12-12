@@ -3459,7 +3459,8 @@ final class RexExpression implements EncodedExpression {
     List<RexNode> values = args.subList(1, args.size());
     if (tech.streamfusion.compat.JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE
         && call == projectionRoot && calcProjection
-        && directRawJsonInput(values) != null) {
+        && !values.isEmpty()
+        && values.stream().allMatch(value -> directRawJsonInput(value) != null)) {
       return emitHostExpression(call, true);
     }
     String format = jsonConstructorPolicy(policy, values);
@@ -3543,9 +3544,9 @@ final class RexExpression implements EncodedExpression {
         || operator == SqlStdOperatorTable.JSON_OBJECT || operator == SqlStdOperatorTable.JSON_ARRAY;
   }
 
-  private static RexInputRef directRawJsonInput(List<RexNode> values) {
-    if (values.size() != 1 || !(values.get(0) instanceof RexCall)) return null;
-    RexCall raw = (RexCall) values.get(0);
+  private static RexInputRef directRawJsonInput(RexNode value) {
+    if (!(value instanceof RexCall)) return null;
+    RexCall raw = (RexCall) value;
     if (!"JSON".equals(raw.getOperator().getName()) || raw.getOperands().size() != 1) return null;
     RexNode input = raw.getOperands().get(0);
     return input instanceof RexInputRef && isCharacter(input) ? (RexInputRef) input : null;
@@ -3560,7 +3561,7 @@ final class RexExpression implements EncodedExpression {
         || !JsonStringIdentity.isNonNullCharacterLiteral(args.get(1))) return null;
     String key = ((RexLiteral) args.get(1)).getValueAs(String.class);
     if (key == null || key.codePoints().anyMatch(c -> c >= 0xd800 && c <= 0xdfff)) return null;
-    return directRawJsonInput(args.subList(2, 3));
+    return directRawJsonInput(args.get(2));
   }
 
   private int certifiedRawJsonConstructor(RexCall call, List<RexNode> arguments) {
@@ -3570,8 +3571,10 @@ final class RexExpression implements EncodedExpression {
     RexInputRef objectDocument = directRawJsonObjectInput(call);
     boolean object = objectDocument != null && arguments.equals(List.of(operands.get(1), objectDocument));
     boolean array = "JSON_ARRAY".equals(call.getOperator().getName())
-        && operands.size() == 2 && arguments.size() == 1
-        && arguments.get(0).equals(directRawJsonInput(operands.subList(1, 2)));
+        && operands.size() > 1
+        && arguments.equals(operands.subList(1, operands.size()).stream()
+            .map(RexExpression::directRawJsonInput)
+            .collect(tech.streamfusion.compat.ListCollectors.toList()));
     if ((!object && !array) || !tech.streamfusion.operator.NativeJsonRuntime.available()) return 0;
     String policy = jsonSymbol(operands.get(0));
     if ("ABSENT_ON_NULL".equals(policy))

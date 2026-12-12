@@ -92,6 +92,8 @@ class FlinkJsonArrayScalarSqlHarnessTest {
             " { \"z\": 1, \"a\": [false,{},1.2000], \"z\": 2 } ", "[]", "\"\\t\""};
     for (String policy : List.of("ABSENT ON NULL", "NULL ON NULL")) {
       verifyRawJsonConstructor(documents, "JSON_ARRAY", "JSON_ARRAY(JSON(s) " + policy + ")");
+      verifyRawJsonConstructor(documents, "JSON_ARRAY",
+          "JSON_ARRAY(JSON(s), JSON(t), JSON(s) " + policy + ")");
       verifyRawJsonConstructor(documents, "JSON_OBJECT",
           "JSON_OBJECT('中\"' VALUE JSON(s) " + policy + ")");
     }
@@ -104,13 +106,16 @@ class FlinkJsonArrayScalarSqlHarnessTest {
     for (boolean nativeRun : new boolean[] {false, true}) {
       try (var metrics = new RecoveryExecutionMetrics()) {
         var table = StreamTableEnvironment.create(metrics.environment(new Configuration(), 1, 0));
-        var type = ROW(FIELD("id", INT().notNull()), FIELD("s", STRING()));
+        var type = ROW(FIELD("id", INT().notNull()), FIELD("s", STRING()), FIELD("t", STRING()));
         var rowType = (RowType) type.getLogicalType();
         VerifiedUtf8Fixture.register(table, "src", env -> env.fromSequence(0, documents.length - 1)
             .map(index -> {
-              String document = documents[index.intValue()];
-              return (RowData) GenericRowData.of(index.intValue(),
-                  document == null ? null : StringData.fromString(document));
+              int id = index.intValue();
+              String document = documents[id];
+              String next = documents[(id + 1) % documents.length];
+              return (RowData) GenericRowData.of(id,
+                  document == null ? null : StringData.fromString(document),
+                  next == null ? null : StringData.fromString(next));
             }).returns(InternalTypeInfo.of(rowType)), type);
         var planner = nativeRun ? NativePlanner.install(table) : null;
         var actual = new TreeMap<Integer, String>();
@@ -133,7 +138,8 @@ class FlinkJsonArrayScalarSqlHarnessTest {
   @Test
   void malformedRawJsonKeepsTheReleasedParserError() {
     tech.streamfusion.compat.FlinkTestCapabilities.requireSqlFunction("JSON");
-    for (String expression : List.of("JSON_ARRAY(JSON(s))", "JSON_OBJECT('x' VALUE JSON(s))")) {
+    for (String expression : List.of("JSON_ARRAY(JSON(s))", "JSON_ARRAY(JSON(s), JSON(s))",
+        "JSON_OBJECT('x' VALUE JSON(s))")) {
       NativeFailureParity.run(
             () -> TextTimeFunctionTestInputs.textRows("{}", "{"),
             "SELECT " + expression + " FROM inputs")
