@@ -4178,6 +4178,38 @@ mod certified_builtin_tests {
     }
 
     #[test]
+    fn compiled_raw_json_array_uses_rust_without_a_registered_evaluator() {
+        let input = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(StringArray::from(vec![
+                Some(r#"{"z":[true,1.2300],"a":null}"#),
+                None,
+            ])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut calc = CalcExpression {
+            kinds: vec![
+                ExpressionKind::CertifiedBuiltin as i64,
+                ExpressionKind::InputRef as i64,
+            ],
+            payload: vec![0, 0],
+            child_counts: vec![1, 0],
+            longs: vec![i64::from(i32::MAX), 0, certified_op::JSON_RAW_ARRAY_ABSENT],
+            doubles: vec![],
+            strings: vec![],
+            projection_roots: vec![0],
+            condition_root: -1,
+            output_names: vec!["raw".into()],
+            compiled: None,
+        };
+        let result = calc.evaluate(input);
+        assert_eq!(
+            result.column(0).as_ref(),
+            &StringArray::from(vec![r#"[{"a":null,"z":[true,1.2300]}]"#, "[]"])
+        );
+    }
+
+    #[test]
     fn compiled_runtime_charset_certificates_need_no_jvm_callback() {
         use arrow::array::BinaryArray;
         let payloads = BinaryArray::from_iter([

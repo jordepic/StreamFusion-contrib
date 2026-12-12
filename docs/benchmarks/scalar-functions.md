@@ -136,6 +136,36 @@ and `SF_INTEGRAL_EXPRESSION='EXP(v),TAN(v),POWER(v,n),LOG10(v),LOG(v,n)'`.
 Select `SF_INTEGRAL_PREVIOUS=1` with the preceding build or
 `SF_INTEGRAL_WORKER_ARM_MATH=1` with the certified build.
 
+## Raw JSON input to JSON_ARRAY
+
+The `raw_json` workload uses Flink 2.2.1 with Temurin 17.0.17+10, Apple M4,
+UTC and release+mimalloc. A runtime character column supplies JSON objects
+with nested arrays, a scaled decimal, strings and SQL NULLs. The preceding
+`66e85615b9` implementation runs Flink's generated constructor evaluator
+inside NativeCalc. The `8a8ffba80e` implementation uses the native parser
+and serializer for the prepared and complete-job workload. The prepared
+driver checks the intended hybrid plan and compares input-matched output
+checksums with stock and preceding behavior. The compiled kernel test
+evaluates an Arrow batch with no registered JVM evaluator.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 1.152 | 1.270 | 1.196 | 0.923 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 4.263 | 25.639 | 7.238 | 2.588 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 33.212 | 42.855 | 33.542 | 18.608 |
+
+Each complete job includes both Arrow transposes, one warmup and three
+measured trials. Prepared operations use seven warmups and seven measured
+trials. At 16 rows per batch, stock times ranged from 4.168 to 6.240 ms in the
+preceding cohort and 4.990 to 8.340 ms in the candidate cohort. The comparison
+covers the admitted documents. Other batches retain Flink evaluation.
+[Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=raw_json` for the complete jobs. For the prepared
+runs, use `SF_INTEGRAL_CORPUS=json-raw`, `SF_INTEGRAL_EXPRESSION='JSON_ARRAY(JSON(v))'`,
+and the same `VARCHAR(4096)`, nullable binary-row fixture and trial sizes
+described above. Set `SF_INTEGRAL_PREVIOUS=1` with the preceding build.
+
 ## Published section links
 
 Existing bookmarks remain valid. Follow a section to its topic page.

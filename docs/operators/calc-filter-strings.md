@@ -1315,7 +1315,8 @@ arguments contribute raw JSON alongside scalar elements, including in nested con
 For `id = 1`, `JSON_ARRAY(JSON_OBJECT('id' VALUE id), '[]')` produces `[{"id":1},"[]"]`.
 
 On Flink 2.2, a final `JSON_ARRAY(JSON(s))` projection over a direct character column
-can parse and normalize short ASCII documents in Rust. The array constructor keeps
+can parse and normalize ASCII documents of at most 4,000 characters in Rust.
+The array constructor keeps
 JSON null as an element and applies its NULL policy to SQL NULL and blank input.
 Batches containing invalid, longer or unverified represented documents use the
 generated evaluator with the original input. Other JSON(value) contexts retain
