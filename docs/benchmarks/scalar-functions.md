@@ -166,6 +166,35 @@ runs, use `SF_INTEGRAL_CORPUS=json-raw`, `SF_INTEGRAL_EXPRESSION='JSON_ARRAY(JSO
 and the same `VARCHAR(4096)`, nullable binary-row fixture and trial sizes
 described above. Set `SF_INTEGRAL_PREVIOUS=1` with the preceding build.
 
+## Runtime paths in JSON_VALUE
+
+The `runtime_json_path` workload evaluates `JSON_VALUE(s, p)` with separate
+runtime JSON document and path columns. Its paths cover strict and lax mode,
+object members, positive and negative indexes, and missing fields. The
+preceding `7424e37885` build runs Flink's evaluator inside NativeCalc.
+The `81e64571fc` build evaluates these paths in Rust using the same
+Flink 2.2.1, Temurin 17.0.17+10, UTC and Apple M4 configuration as the raw
+JSON comparison. Both builds use release+mimalloc.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 1.033 | 1.229 | 1.047 | 0.803 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 5.632 | 26.013 | 7.650 | 1.485 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 29.092 | 37.447 | 29.249 | 8.885 |
+
+The complete job retains both transposes with one warmup and three measured
+trials. The prepared comparison verifies the hybrid plan and equal output
+checksums across both cohorts. Seven warmups and seven measured trials are
+recorded for each engine. At 16 rows per batch, the ranges of the two stock
+controls were 3.742–5.792 ms and 7.136–9.482 ms. Other runtime path syntax
+retains the Flink evaluator. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Use `-Dnative.scalar.cases=runtime_json_path` for the complete job. For the
+prepared comparison, use `VARCHAR(4096)` with
+`SF_INTEGRAL_SECONDARY_TYPE=VARCHAR(4096)`, `SF_INTEGRAL_CORPUS=json-runtime-path`
+and `SF_INTEGRAL_EXPRESSION='JSON_VALUE(v,n)'`. Use the same nullable binary-row
+fixture, trial sizes and preceding-build options as the raw JSON case.
+
 ## Published section links
 
 Existing bookmarks remain valid. Follow a section to its topic page.
