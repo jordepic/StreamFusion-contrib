@@ -1272,6 +1272,14 @@ ranged from 3,328 LN values to 13,417 SIN values in 200,000 samples. The x86-64
 worker retains Flink evaluation for these signatures.
 [Temurin 17.0.17+10 release](https://github.com/adoptium/temurin17-binaries/releases/tag/jdk-17.0.17%2B10).
 
+Linux x86-64 half-power probes on the emulated worker compared the released
+`Math.pow(x, 0.5)` with the native square-root formula. Temurin 17.0.17+10
+matched all 650,000 seeded values and 1,250,000 edge-biased values in
+interpreted and warmed execution. Temurin 11.0.28+6 differed on 175 seeded
+values and 549 edge-biased values, including normal and subnormal inputs.
+The probe measured scalar results. Native half-power remains qualified on
+the Arm worker profiles described above.
+
 FLOAT and DOUBLE ROUND and TRUNCATE use the released decimal conversions on
 JDK 11 and 17 when the scale is omitted, a literal from -32,768 through 32,767,
 or a direct TINYINT or SMALLINT column. INT expressions with a proven range in
@@ -1283,7 +1291,10 @@ pairs. An out-of-range position sends the batch through the generated Flink
 evaluator, preserving BigDecimal behavior at extreme scales.
 ROUND applies HALF_UP to the decimal spelling of the widened input. TRUNCATE
 first converts to DECIMAL(38,18), truncates toward zero, then converts back to
-the requested width. Non-finite or overflowing inputs retain their released error
+the requested width. The fast path rounds outward from the adjacent doubles
+and accepts a coefficient when both bounds give the same result. TRUNCATE also
+accounts for the decimal conversion's scale-18 rounding. Ambiguous values
+use the exact decimal renderer. Non-finite or overflowing inputs retain their released error
 classes. Filtered rows and unselected CASE branches skip evaluation.
 Integral and DECIMAL rounding have the separate rules above.
 TINYINT/SMALLINT TRUNCATE retains the released initialization failure.

@@ -340,6 +340,33 @@ prepared runs use the same two character columns and batch sizes as
 JSON_VALUE with `SF_INTEGRAL_CORPUS=json-runtime-query` and
 `SF_INTEGRAL_EXPRESSION='JSON_QUERY(v,n)'`.
 
+### Floating ROUND and TRUNCATE with runtime INT scales
+
+This workload rounds and truncates runtime DOUBLE columns using positions
+from -8 through 8. The preceding `9a1ff7e689` executes generated Flink
+expressions inside NativeCalc. The initial `44dd8f7aac` uses the native
+decimal renderer for every conversion. A three-second sample of the prepared
+driver attributed 1,576 counts in the hot rounding stack to the JDK decimal
+conversion. The `28c96322f3` build rounds from conservative binary bounds
+and uses exact decimal rendering for inputs whose bounds disagree.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Initial stock | Initial StreamFusion | Optimized stock | Optimized StreamFusion |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 0.865 | 0.599 | 0.886 | 0.619 | 0.876 | 0.518 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 1.902 | 15.331 | 1.687 | 12.286 | 2.883 | 0.732 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 13.959 | 10.421 | 14.318 | 70.665 | 13.582 | 2.520 |
+
+All runs used Flink 2.2.1, Temurin 17.0.17+10 and an Apple M4 with
+release+mimalloc. Output checksums match across all prepared runs.
+The complete jobs include both Arrow transposes, one warmup and three
+alternating trials. Prepared runs use seven warmups and seven measured
+trials. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Use `-Dnative.scalar.cases=floating_runtime_round` for the complete jobs.
+For prepared comparisons use nullable binary DOUBLE and INT columns,
+`SF_INTEGRAL_CORPUS=floating-runtime-round`, and
+`SF_INTEGRAL_EXPRESSION='ROUND(v,n),TRUNCATE(v,n)'`.
+
 ### Numeric path filters in JSON_QUERY
 
 Both fixtures select objects from an array using a numeric member and an INT
