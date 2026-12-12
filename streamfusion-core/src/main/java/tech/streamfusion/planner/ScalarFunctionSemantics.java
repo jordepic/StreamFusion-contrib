@@ -5,15 +5,62 @@ import static tech.streamfusion.planner.NumericExpressionSemantics.*;
 
 import java.util.Locale;
 import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable;
+import tech.streamfusion.planner.common.ScalarOp;
 
 /** Chooses exact builtin evaluation from semantic facts, independently of wire storage. */
 final class ScalarFunctionSemantics {
   private ScalarFunctionSemantics() {}
+
+  static double nativeAngleFactor(RexCall call) {
+    if (!directNumericDoubleResult(call, 1)) return 0.0;
+    // The released Flink operators delegate to Math.toDegrees/toRadians. Both supported
+    // JDKs implement each with one double multiply and this pre-rounded constant.
+    if (call.getOperator() == FlinkSqlOperatorTable.DEGREES) return 57.29577951308232;
+    if (call.getOperator() == FlinkSqlOperatorTable.RADIANS) return 0.017453292519943295;
+    return 0.0;
+  }
+
+  static int nativeInverseTrigOperation(RexCall call) {
+    if (call.getOperator() == FlinkSqlOperatorTable.ATAN2)
+      return directNumericDoubleResult(call, 2) ? ScalarOp.EXACT_ATAN2 : 0;
+    if (!directNumericDoubleResult(call, 1)
+        || NativeConfig.allowsIncompatible(call.getOperator().getName())) return 0;
+    if (call.getOperator() == FlinkSqlOperatorTable.ASIN) return ScalarOp.EXACT_ASIN;
+    if (call.getOperator() == FlinkSqlOperatorTable.ACOS) return ScalarOp.EXACT_ACOS;
+    if (call.getOperator() == FlinkSqlOperatorTable.ATAN) return ScalarOp.EXACT_ATAN;
+    return 0;
+  }
+
+  static Integer nativeFloatingRoundPosition(RexCall call) {
+    if (call.getOperator() != FlinkSqlOperatorTable.ROUND
+        && call.getOperator() != FlinkSqlOperatorTable.TRUNCATE) return null;
+    if (Runtime.version().feature() != 11 && Runtime.version().feature() != 17
+        || call.getOperands().isEmpty()
+        || !ScalarCastRules.floating(call.getType().getSqlTypeName())
+        || call.getType().getSqlTypeName() != call.getOperands().get(0).getType().getSqlTypeName()
+        || call.getOperator() == FlinkSqlOperatorTable.ROUND && NativeConfig.allowsIncompatible("ROUND"))
+      return null;
+    if (call.getOperands().size() == 1) return 0;
+    if (call.getOperands().size() != 2 || !(call.getOperands().get(1) instanceof RexLiteral))
+      return null;
+    Integer position = ((RexLiteral) call.getOperands().get(1)).getValueAs(Integer.class);
+    return position != null && position >= -38 && position <= 38 ? position : null;
+  }
+
+  private static boolean directNumericDoubleResult(RexCall call, int arity) {
+    if (call.getOperands().size() != arity || call.getType().getSqlTypeName() != SqlTypeName.DOUBLE)
+      return false;
+    return call.getOperands().stream().allMatch(input ->
+        (input instanceof RexInputRef || input instanceof RexLiteral)
+            && SqlTypeFamily.NUMERIC.contains(input.getType()));
+  }
 
   static boolean nativeFromBase64(RexCall call) {
     return call.getOperator()
@@ -56,12 +103,14 @@ final class ScalarFunctionSemantics {
         return (integral
                 || SqlTypeFamily.APPROXIMATE_NUMERIC.contains(call.getOperands().get(0).getType()))
             && !nativeIntegralRounding(call)
-            && !nativeIntegralTruncatePosition(call);
+            && !nativeIntegralTruncatePosition(call)
+            && nativeFloatingRoundPosition(call) == null;
       case "ROUND":
         return input != SqlTypeName.DECIMAL
             && SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType())
             && !nativeIntegralRounding(call)
             && !nativeIntegralRoundPosition(call)
+            && nativeFloatingRoundPosition(call) == null
             && !NativeConfig.allowsIncompatible("ROUND");
       case "EXP":
       case "LN":
@@ -69,21 +118,28 @@ final class ScalarFunctionSemantics {
       case "SIN":
       case "COS":
       case "TAN":
+        return SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType())
+            && !NativeConfig.allowsIncompatible(call.getOperator().getName());
       case "ASIN":
       case "ACOS":
       case "ATAN":
         return SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType())
-            && !NativeConfig.allowsIncompatible(call.getOperator().getName());
+            && !NativeConfig.allowsIncompatible(call.getOperator().getName())
+            && nativeInverseTrigOperation(call) == 0;
       case "COSH":
       case "SINH":
       case "TANH":
       case "COT":
-      case "ATAN2":
-      case "DEGREES":
-      case "RADIANS":
       case "LOG":
       case "LOG2":
         return SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType());
+      case "ATAN2":
+        return SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType())
+            && nativeInverseTrigOperation(call) == 0;
+      case "DEGREES":
+      case "RADIANS":
+        return SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType())
+            && nativeAngleFactor(call) == 0.0;
       case "TRY_CAST":
         return input == SqlTypeName.BOOLEAN
             && SqlTypeFamily.CHARACTER.contains(call.getType())

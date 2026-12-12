@@ -20,7 +20,6 @@ import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import tech.streamfusion.compat.JsonRuntimeCompat;
 import tech.streamfusion.planner.NativePlanner;
 
 class FlinkJsonArrayScalarSqlHarnessTest {
@@ -45,8 +44,8 @@ class FlinkJsonArrayScalarSqlHarnessTest {
       verify(precision, scale, nullable, true,
           "SELECT id,JSON_ARRAY(d,e),JSON_ARRAY(d,e NULL ON NULL),"
               + "JSON_ARRAY(d,e ABSENT ON NULL),"
-              + "JSON_ARRAY(d,CAST(NULL AS DECIMAL(38,9)) NULL ON NULL) FROM src",
-          JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE);
+              + "JSON_ARRAY(d,CAST(NULL AS DECIMAL(38,9)) NULL ON NULL),"
+              + "JSON_STRING(d),JSON_OBJECT('d' VALUE d) FROM src", true);
     }
   }
 
@@ -76,9 +75,15 @@ class FlinkJsonArrayScalarSqlHarnessTest {
   }
 
   @Test
-  void nestedRawJsonAndUnverifiedTypesKeepGeneratedSemantics() throws Exception {
-    for (String expression : List.of("JSON_ARRAY(JSON_ARRAY(n))",
-        "JSON_ARRAY(JSON_OBJECT('n' VALUE n),n)", "JSON_ARRAY(ARRAY[i,n])",
+  void nestedConstructorsMixRawValuesAndOrdinaryStrings() throws Exception {
+    verify(18, 3, true, true, "SELECT id,JSON_ARRAY(JSON_ARRAY(n),s,"
+        + "JSON_OBJECT('a' VALUE JSON_ARRAY(d,JSON_OBJECT('e' VALUE e)), "
+        + "'s' VALUE s ABSENT ON NULL),i NULL ON NULL) FROM src", true);
+  }
+
+  @Test
+  void unverifiedTypesKeepGeneratedSemantics() throws Exception {
+    for (String expression : List.of("JSON_ARRAY(ARRAY[i,n])",
         "JSON_ARRAY(CAST(n AS DOUBLE))", "JSON_ARRAY(ROW(i,s))")) {
       verify(18, 3, true, true, "SELECT id," + expression + " FROM src", false);
     }
@@ -100,7 +105,7 @@ class FlinkJsonArrayScalarSqlHarnessTest {
     var rowType = (RowType) type.getLogicalType();
     BigInteger maximum = BigInteger.TEN.pow(precision).subtract(BigInteger.ONE);
     var coefficients = List.of(maximum.negate(), BigInteger.ONE.negate(), BigInteger.ZERO,
-        BigInteger.ONE, maximum);
+        BigInteger.ONE, maximum, maximum.divide(BigInteger.TEN).multiply(BigInteger.TEN));
     StringBuilder controls = new StringBuilder();
     for (char c = 0; c < 160; c++) controls.append(c);
     String[] strings = {"", "plain", "a/b\\c\"d", controls.toString(),

@@ -139,6 +139,62 @@ pub(crate) fn build_expr(
             crate::flink_functions::random::function(arg & 1 != 0, arg & 2 != 0, arg & 4 != 0)
                 .call(children)
         }
+        ExpressionKind::FloatingRound => {
+            let child = build_expr(
+                schema,
+                kinds,
+                payload,
+                child_counts,
+                longs,
+                doubles,
+                strings,
+                cursor,
+            );
+            crate::flink_functions::floating_round::function(
+                (arg >> 2) as i32 - 38,
+                arg & 1 != 0,
+                arg & 2 != 0,
+            )
+            .call(vec![child])
+        }
+        ExpressionKind::TextFloat | ExpressionKind::FloatToString => {
+            let child = build_expr(
+                schema,
+                kinds,
+                payload,
+                child_counts,
+                longs,
+                doubles,
+                strings,
+                cursor,
+            );
+            let function = if kind == ExpressionKind::TextFloat {
+                crate::flink_functions::floating_text::parse(arg & 1 != 0, arg & 2 != 0)
+            } else {
+                crate::flink_functions::floating_text::format(arg as i32)
+            };
+            function.call(vec![child])
+        }
+        ExpressionKind::ParsedDecimal => {
+            let child = build_expr(
+                schema,
+                kinds,
+                payload,
+                child_counts,
+                longs,
+                doubles,
+                strings,
+                cursor,
+            );
+            let decimal = arg & 0xffff;
+            crate::flink_functions::decimal_from_text::function(
+                (decimal / 100) as u8,
+                (decimal % 100) as i8,
+                arg & (1 << 16) != 0,
+                arg & (1 << 17) != 0,
+            )
+            .call(vec![child])
+        }
         ExpressionKind::StringToInteger | ExpressionKind::IntegerToString => {
             let child = build_expr(
                 schema,

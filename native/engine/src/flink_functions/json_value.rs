@@ -82,15 +82,13 @@ impl ScalarUDFImpl for JsonValue {
         else {
             return exec_err!("JSON_VALUE expects input, path and EMPTY/ERROR policies");
         };
-        let path_text = literal(path)?.ok_or_else(|| {
-            datafusion::common::exec_datafusion_err!("JSON_VALUE requires a path")
-        })?;
-        let path = Path::parse(path_text, literal(unicode)?.unwrap_or("")).ok_or_else(|| {
-            datafusion::common::exec_datafusion_err!("Unsupported JSON_VALUE path")
-        })?;
+        let unicode = literal(unicode)?.unwrap_or("");
+        let mut paths = super::json_path::PathInputs::new(path, |text| Path::parse(text, unicode))?;
         let empty = Behavior::new(empty, empty_default, self.return_type)?;
         let error = Behavior::new(error, error_default, self.return_type)?;
-        let scalar = matches!(input, ColumnarValue::Scalar(_)) && !super::json_path::scheduled();
+        let scalar = matches!(input, ColumnarValue::Scalar(_))
+            && matches!(path, ColumnarValue::Scalar(_))
+            && !super::json_path::scheduled();
         let input = input.to_array(if scalar { 1 } else { args.number_rows })?;
         let represented = input.as_any().downcast_ref::<StructArray>();
         let caches = represented
@@ -109,14 +107,18 @@ impl ScalarUDFImpl for JsonValue {
                     output.append(Value::Null, legacy)?;
                     continue;
                 };
+                let Some(path) = paths.path(row)? else {
+                    output.append(Value::Null, legacy)?;
+                    continue;
+                };
                 let original = caches
                     .as_ref()
                     .and_then(|cache| cache.value(row))
                     .filter(|units| !units.iter().copied().eq(document.encode_utf16()))
                     .map(escaped_document);
                 let parsed = match original.as_ref() {
-                    Some(original) => reader.read_escaped(&path, &original.text, &original.escapes),
-                    None => reader.read(&path, document),
+                    Some(original) => reader.read_escaped(path, &original.text, &original.escapes),
+                    None => reader.read(path, document),
                 };
                 let value = match parsed {
                     Ok(Value::Missing | Value::Null) => empty.apply("EMPTY")?,

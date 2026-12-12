@@ -1,5 +1,6 @@
 package tech.streamfusion;
 
+import static org.apache.flink.table.api.DataTypes.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -128,6 +129,41 @@ class FlinkExactFloatingMathSqlHarnessTest {
   }
 
   @ParameterizedTest
+  @MethodSource("angleInputs")
+  void directAngleAndInverseTrigUseExactNativeMath(org.apache.flink.table.types.DataType type,
+      java.util.function.LongFunction<Object> value) throws Exception {
+    long[] edges = {0, Long.MIN_VALUE, 1, 0x0010000000000000L, 0x7fefffffffffffffL,
+        0x7ff0000000000000L, 0xfff0000000000000L, 0x7ff8000000000000L};
+    var rows = new ArrayList<Row>();
+    var random = new java.util.Random(8123721L);
+    for (int id = 0; id < 5003; id++) {
+      long bits = id < edges.length ? edges[id] : random.nextLong();
+      long second = id < edges.length * edges.length ? edges[id % edges.length] : random.nextLong();
+      rows.add(Row.of(id, id % 37 == 36 ? null : value.apply(bits),
+          id % 41 == 40 ? null : value.apply(second)));
+    }
+    FlinkBooleanStringCastSqlHarnessTest.assertRuntimeCasts(
+        "SELECT id,DEGREES(v),RADIANS(v),ASIN(v),ACOS(v),ATAN(v),ATAN2(v,w) FROM src",
+        false, ROW(FIELD("id", INT()), FIELD("v", type), FIELD("w", type)), rows);
+  }
+
+  static Stream<Arguments> angleInputs() {
+    return Stream.of(
+        angleInput(DOUBLE(), Double::longBitsToDouble),
+        angleInput(FLOAT(), bits -> Float.intBitsToFloat((int) (bits ^ (bits >>> 32)))),
+        angleInput(BIGINT(), bits -> bits),
+        angleInput(DECIMAL(18, 6),
+            bits -> java.math.BigDecimal.valueOf(bits % 1_000_000_000_000_000_000L, 6)),
+        angleInput(DECIMAL(38, 18), bits -> new java.math.BigDecimal(
+            java.math.BigInteger.valueOf(bits).multiply(java.math.BigInteger.valueOf(bits / 10)), 18)));
+  }
+
+  private static Arguments angleInput(org.apache.flink.table.types.DataType type,
+      java.util.function.LongFunction<Object> value) {
+    return Arguments.of(type, value);
+  }
+
+  @ParameterizedTest
   @MethodSource("binaryCases")
   void binaryMathPreservesDomainResults(String function, String type) throws Exception {
     compare(
@@ -145,6 +181,27 @@ class FlinkExactFloatingMathSqlHarnessTest {
                             !fn.equals("TRUNCATE")
                                 || !(type.equals("TINYINT") || type.equals("SMALLINT")))
                     .map(type -> Arguments.of(fn, type)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void literalFloatingScalesUseExactNativeRounding(boolean single) throws Exception {
+    double[] edge = {0, -0.0, 0.5, -0.5, 1.005, 2.675, 999.5, 1.0e19, 9.9e19,
+        Double.MIN_NORMAL, Double.MIN_VALUE, -Double.MIN_VALUE, 4.9e-19, 5.0e-19,
+        Math.nextDown(0.5), Math.nextUp(0.5), 1.1754944e-38};
+    var random = new java.util.Random(1283771L);
+    var rows = new ArrayList<Row>();
+    for (int id = 0; id < 5003; id++) {
+      double value = id < edge.length ? edge[id]
+          : Math.scalb(random.nextDouble() - 0.5, random.nextInt(186) - 120);
+      if (id % 53 == 0 && id >= edge.length) rows.add(Row.of(id, (Object) null));
+      else if (single) rows.add(Row.of(id, (float) value));
+      else rows.add(Row.of(id, value));
+    }
+    FlinkBooleanStringCastSqlHarnessTest.assertRuntimeCasts(
+        "SELECT id,ROUND(v),ROUND(v,-2),ROUND(v,2),ROUND(v,38),ROUND(v,-38),"
+            + "TRUNCATE(v),TRUNCATE(v,-2),TRUNCATE(v,18),TRUNCATE(v,-38) FROM src",
+        false, ROW(FIELD("id", INT()), FIELD("v", single ? FLOAT() : DOUBLE())), rows);
   }
 
   @ParameterizedTest

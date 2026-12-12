@@ -11,11 +11,18 @@ final class JsonPathSpec {
       Pattern.compile("^\\s*(strict|lax)\\s+(.+)$", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
   private static final String ESCAPE = "\\\\(?:u[0-9a-fA-F]{4}|[^u])";
   private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*");
+  private static final Pattern SLICE =
+      Pattern.compile("\\[ *(-?[0-9]+)? *: *(-?[0-9]+)? *\\]");
+  private static final String SINGLE_MEMBER = "'(?:[^'\\\\\\x00-\\x1f]|" + ESCAPE + ")*'";
+  private static final String DOUBLE_MEMBER = "\"(?:[^\"\\\\\\x00-\\x1f]|" + ESCAPE + ")*\"";
+  private static final Pattern MEMBER = Pattern.compile(SINGLE_MEMBER + "|" + DOUBLE_MEMBER);
   // Dot names end at a separator or function call; a leading * is a selector.
   // Jayway skips only spaces before an index, then String.trim() removes trailing ASCII controls.
   private static final Pattern STEP =
       Pattern.compile(
           "(?<wildcard>\\.\\*|\\[ *\\* *\\])"
+              + "|(?<union>\\[ *(?:" + SINGLE_MEMBER + "(?: *, *" + SINGLE_MEMBER
+              + ")+|" + DOUBLE_MEMBER + "(?: *, *" + DOUBLE_MEMBER + ")+) *\\])"
               + "|\\.(?<dot>[^.\\[(* ][^.\\[( ]*)"
               + "|\\[ *'(?<single>(?:[^'\\\\\\x00-\\x1f]|"
               + ESCAPE
@@ -52,7 +59,33 @@ final class JsonPathSpec {
     return normalize(path, false);
   }
 
+  static String normalizeQuery(String path) {
+    int end = path.length();
+    while (end > 0 && path.charAt(end - 1) == ' ') end--;
+    int start = path.lastIndexOf('[', end - 1);
+    if (start >= 0) {
+      var slice = SLICE.matcher(path).region(start, end);
+      if (slice.matches() && (slice.group(1) != null || slice.group(2) != null)) {
+        String prefix = normalizeDefinite(path.substring(0, start));
+        if (prefix != null) {
+          try {
+            String lower = slice.group(1) == null ? "" : Integer.toString(Integer.parseInt(slice.group(1)));
+            String upper = slice.group(2) == null ? "" : Integer.toString(Integer.parseInt(slice.group(2)));
+            return prefix + "[" + lower + ":" + upper + "]";
+          } catch (NumberFormatException ignored) {
+            return null;
+          }
+        }
+      }
+    }
+    return normalize(path, true, true);
+  }
+
   private static String normalize(String path, boolean branching) {
+    return normalize(path, branching, false);
+  }
+
+  private static String normalize(String path, boolean branching, boolean terminalBranchOnly) {
     if (unicodeVersion() == null || path.codePoints().anyMatch(c -> c >= 0xd800 && c <= 0xdfff)) {
       return null;
     }
@@ -80,11 +113,25 @@ final class JsonPathSpec {
         return null;
       }
       if (step.group("wildcard") != null) {
-        if (!branching) return null;
+        if (!branching || terminalBranchOnly && step.end() != path.length()) return null;
         normalized.append("[*]");
+      } else if (step.group("union") != null) {
+        if (!terminalBranchOnly || step.end() != path.length()) return null;
+        var names = MEMBER.matcher(step.group("union"));
+        String delimiter = "[";
+        while (names.find()) {
+          String token = names.group();
+          String name = checkedName(token.substring(1, token.length() - 1));
+          if (name == null) return null;
+          normalized.append(delimiter).append('"')
+              .append(JsonStringEncoder.getInstance().quoteAsString(name)).append('"');
+          delimiter = ",";
+        }
+        normalized.append(']');
       } else if (step.group("index") != null) {
         String[] indexes = step.group("index").split(" *, *", -1);
-        if (!branching && indexes.length != 1) return null;
+        if (indexes.length != 1
+            && (!branching || terminalBranchOnly && step.end() != path.length())) return null;
         for (String index : indexes) {
           try {
             Integer.parseInt(index);
@@ -109,8 +156,8 @@ final class JsonPathSpec {
         boolean single = step.group("single") != null;
         String name = step.group(single ? "single" : "quoted");
         if (name.indexOf('\\') >= 0) {
-          name = FlinkCompat.unescapeJsonPath(name);
-          if (name.codePoints().anyMatch(c -> c >= 0xd800 && c <= 0xdfff)) return null;
+          name = checkedName(name);
+          if (name == null) return null;
           // The native wire grammar uses JSON escaping, independent of the SQL path's quote style.
           normalized
               .append("[\"")
@@ -125,4 +172,9 @@ final class JsonPathSpec {
     }
     return normalized.toString();
   }
+  private static String checkedName(String token) {
+    String name = token.indexOf('\\') >= 0 ? FlinkCompat.unescapeJsonPath(token) : token;
+    return name.codePoints().anyMatch(c -> c >= 0xd800 && c <= 0xdfff) ? null : name;
+  }
+
 }

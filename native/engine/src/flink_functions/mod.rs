@@ -20,9 +20,12 @@ pub(crate) mod clock;
 pub(crate) mod decimal;
 mod decimal_epoch;
 pub(crate) mod decimal_float;
+pub(crate) mod decimal_from_text;
 pub(crate) mod decimal_round_text;
 pub(crate) mod decode;
 pub(crate) mod encode;
+pub(crate) mod floating_round;
+pub(crate) mod floating_text;
 pub(crate) mod from_unixtime;
 mod integral_round;
 pub(crate) mod json_quote;
@@ -247,7 +250,8 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
         }
         scalar_op::JSON_VALUE_DOUBLE => json_value::typed_function(json_value::ReturnType::Double),
         scalar_op::TO_BASE64_BINARY => binary_strings::base64_binary(),
-        scalar_op::JSON_SERIALIZE => json_serialize::function(),
+        scalar_op::JSON_SERIALIZE => json_serialize::function(false),
+        scalar_op::JSON_SERIALIZE_LEGACY => json_serialize::function(true),
         scalar_op::JSON_OBJECT => json_object::function(),
         scalar_op::TEMPORAL_ROUND => temporal_round::function(),
         scalar_op::TIMESTAMP_MILLIS => {
@@ -400,8 +404,60 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
             },
         ),
         scalar_op::JSON_QUERY => json_query::function(),
+        scalar_op::EXACT_ASIN => exact_double_unary("flink_asin", libm::asin),
+        scalar_op::EXACT_ACOS => exact_double_unary("flink_acos", libm::acos),
+        scalar_op::EXACT_ATAN => exact_double_unary("flink_atan", libm::atan),
+        scalar_op::EXACT_ATAN2 => udf(
+            "flink_atan2",
+            vec![DataType::Float64; 2],
+            DataType::Float64,
+            |args| {
+                use arrow::compute::kernels::arity::binary;
+                use datafusion::common::cast::as_float64_array;
+                let output: arrow::array::Float64Array = binary(
+                    as_float64_array(&args[0])?,
+                    as_float64_array(&args[1])?,
+                    exact_atan2,
+                )?;
+                Ok(Arc::new(output))
+            },
+        ),
         _ => return None,
     })
+}
+
+fn exact_double_unary(name: &str, compute: fn(f64) -> f64) -> ScalarUDF {
+    datafusion::logical_expr::create_udf(
+        name,
+        vec![DataType::Float64],
+        DataType::Float64,
+        Volatility::Immutable,
+        Arc::new(datafusion::functions::utils::make_scalar_function(
+            move |args| {
+                let input = datafusion::common::cast::as_float64_array(&args[0])?;
+                let output: arrow::array::Float64Array = input.unary(compute);
+                Ok(Arc::new(output) as ArrayRef)
+            },
+            vec![],
+        )),
+    )
+}
+
+fn exact_atan2(y: f64, x: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    if x.is_sign_negative() && x.is_finite() && y.is_finite() && x != 0.0 && y != 0.0 {
+        // The released JDK applies the negative-x quadrant correction even when the
+        // finite ratio saturates. libm returns pi/2 directly for extreme ratios.
+        let high = |value: f64| ((value.to_bits() >> 32) as i32) & i32::MAX;
+        let scale = (high(y) - high(x)) >> 20;
+        if scale > 60 {
+            return FRAC_PI_2.next_up().copysign(y);
+        }
+        if scale < -60 {
+            return PI.copysign(y);
+        }
+    }
+    libm::atan2(y, x)
 }
 
 pub(crate) fn worker_has_verified_half_power() -> bool {

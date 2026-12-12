@@ -227,4 +227,10 @@ public final class ScalarOp {
   public static final int PRINTF_CHARACTER = 264;
   public static final int DECIMAL_FLOOR_INTEGER = 265;
   public static final int DECIMAL_CEIL_INTEGER = 266;
+  public static final int EXACT_ASIN = 267;
+  public static final int EXACT_ACOS = 268;
+  public static final int EXACT_ATAN = 269;
+  public static final int EXACT_ATAN2 = 270;
+  public static final int JSON_SERIALIZE_LEGACY = 271;
+  public static final int CHARACTER_CAST_WIDTH = 272;
 }

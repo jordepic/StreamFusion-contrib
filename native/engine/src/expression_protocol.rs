@@ -61,6 +61,10 @@ pub(crate) enum ExpressionKind {
     RepresentedStringCaseSelect = 57,
     SerializedStringEdit = 58,
     DecimalRuntimeRoundCast = 59,
+    ParsedDecimal = 60,
+    TextFloat = 61,
+    FloatToString = 62,
+    FloatingRound = 63,
 }
 
 impl ExpressionKind {
@@ -124,6 +128,10 @@ impl ExpressionKind {
             57 => Self::RepresentedStringCaseSelect,
             58 => Self::SerializedStringEdit,
             59 => Self::DecimalRuntimeRoundCast,
+            60 => Self::ParsedDecimal,
+            61 => Self::TextFloat,
+            62 => Self::FloatToString,
+            63 => Self::FloatingRound,
             _ => return None,
         })
     }
@@ -416,6 +424,12 @@ pub(crate) mod scalar_op {
     pub(crate) const PRINTF_CHARACTER: i64 = 264;
     pub(crate) const DECIMAL_FLOOR_INTEGER: i64 = 265;
     pub(crate) const DECIMAL_CEIL_INTEGER: i64 = 266;
+    pub(crate) const EXACT_ASIN: i64 = 267;
+    pub(crate) const EXACT_ACOS: i64 = 268;
+    pub(crate) const EXACT_ATAN: i64 = 269;
+    pub(crate) const EXACT_ATAN2: i64 = 270;
+    pub(crate) const JSON_SERIALIZE_LEGACY: i64 = 271;
+    pub(crate) const CHARACTER_CAST_WIDTH: i64 = 272;
 }
 
 #[allow(dead_code)]

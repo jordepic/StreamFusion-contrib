@@ -1,4 +1,6 @@
-use super::json_path::{with_reader, write_container, write_scalar, Path, Value};
+use super::json_path::{
+    with_reader, write_container, write_scalar, write_selection, Path, Selection, Value,
+};
 use super::json_serialize::{finish, write_error};
 use super::json_value::{escaped_document, literal};
 use arrow::array::{Array, StringBuilder, StructArray};
@@ -37,12 +39,13 @@ impl ScalarUDFImpl for JsonQuery {
         let [input, path, wrapper, empty, error, unicode] = args.args.as_slice() else {
             return exec_err!("JSON_QUERY expects a document, path, wrapper and NULL policies");
         };
-        let path = Path::parse(
-            literal(path)?.unwrap_or(""),
-            literal(unicode)?.unwrap_or(""),
-        )
-        .filter(Path::definite)
-        .ok_or_else(|| datafusion::common::exec_datafusion_err!("Unverified JSON_QUERY path"))?;
+        let unicode = literal(unicode)?.unwrap_or("");
+        let mut paths = super::json_path::PathInputs::new(path, |text| {
+            let (prefix, selection) = Selection::split(text);
+            Path::parse(prefix, unicode)
+                .filter(Path::definite)
+                .map(|path| (path, selection))
+        })?;
         let wrapper = literal(wrapper)?.unwrap_or("");
         if !matches!(
             wrapper,
@@ -52,7 +55,9 @@ impl ScalarUDFImpl for JsonQuery {
         }
         let empty = policy(empty)?;
         let error = policy(error)?;
-        let scalar = matches!(input, ColumnarValue::Scalar(_)) && !super::json_path::scheduled();
+        let scalar = matches!(input, ColumnarValue::Scalar(_))
+            && matches!(path, ColumnarValue::Scalar(_))
+            && !super::json_path::scheduled();
         let input = input.to_array(if scalar { 1 } else { args.number_rows })?;
         let represented = input.as_any().downcast_ref::<StructArray>();
         let caches = represented
@@ -68,14 +73,49 @@ impl ScalarUDFImpl for JsonQuery {
                     continue;
                 }
                 let document = document.unwrap();
+                let Some((path, selection)) = paths.path(row)? else {
+                    output.append_null();
+                    continue;
+                };
                 let original = caches
                     .as_ref()
                     .and_then(|cache| cache.value(row))
                     .filter(|units| !units.iter().copied().eq(document.encode_utf16()))
                     .map(escaped_document);
+                if let Some(selection) = selection.as_ref() {
+                    let (text, escapes) = original
+                        .as_ref()
+                        .map(|input| (input.text.as_str(), input.escapes.as_slice()))
+                        .unwrap_or((document, &[]));
+                    let members = matches!(selection, Selection::Members(_));
+                    let wrapped = wrapper == "UNCONDITIONAL_ARRAY"
+                        || members && wrapper == "CONDITIONAL_ARRAY";
+                    match reader.read_selection_parent(path, text, escapes) {
+                        Err(()) => output.append_option(error),
+                        Ok(None) => output.append_option(empty),
+                        Ok(Some(Value::CapturedContainer(raw)))
+                            if matches!(selection, Selection::Wildcard)
+                                || members && raw.starts_with('{')
+                                || !members && raw.starts_with('[') =>
+                        {
+                            write_selection(raw, selection, legacy, wrapped, &mut output)
+                                .map_err(write_error)?;
+                            super::check_string_capacity(output.values_slice().len(), 0)?;
+                            output.append_value("");
+                        }
+                        Ok(Some(_)) if members => {
+                            output.append_option(if path.lax { empty } else { error })
+                        }
+                        Ok(Some(Value::CapturedContainer(_))) if !path.lax => {
+                            output.append_option(error);
+                        }
+                        Ok(Some(_)) => output.append_value(if wrapped { "[[]]" } else { "[]" }),
+                    }
+                    continue;
+                }
                 if original.is_none() {
                     if let Some(result) =
-                        reader.write_query_container(&path, document, wrapper, &mut output)
+                        reader.write_query_container(path, document, wrapper, &mut output)
                     {
                         result.map_err(write_error)?;
                         super::check_string_capacity(output.values_slice().len(), 0)?;
@@ -84,8 +124,8 @@ impl ScalarUDFImpl for JsonQuery {
                     }
                 }
                 let value = match original.as_ref() {
-                    Some(original) => reader.read_query(&path, &original.text, &original.escapes),
-                    None => reader.read_query(&path, document, &[]),
+                    Some(original) => reader.read_query(path, &original.text, &original.escapes),
+                    None => reader.read_query(path, document, &[]),
                 };
                 match value {
                     Err(()) => output.append_option(error),

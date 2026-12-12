@@ -1,5 +1,8 @@
 //! SQL/JSON paths and first-document parsing for Flink's Jackson/Jayway runtime.
 
+use arrow::array::{Array, StringArray};
+use datafusion::common::{cast::as_string_array, DataFusionError, Result as DataFusionResult};
+use datafusion::logical_expr::ColumnarValue;
 use std::borrow::Cow;
 
 mod simd;
@@ -9,7 +12,59 @@ pub(super) use runtime::scheduled;
 pub(crate) use runtime::with_projection_readers;
 pub(super) use runtime::with_reader;
 mod query;
-pub(super) use query::{write_container, write_scalar};
+pub(super) use query::{write_container, write_scalar, write_selection, Selection};
+
+/// Path columns are emitted only for expressions with a finite, verified set of literals.
+/// Parse each selected literal once per batch and retain its borrowed path text.
+pub(super) struct PathInputs<'a, P, F> {
+    literal: Option<P>,
+    values: Option<&'a StringArray>,
+    parsed: ahash::HashMap<&'a str, P>,
+    parse: F,
+}
+
+impl<'a, P, F: Fn(&'a str) -> Option<P>> PathInputs<'a, P, F> {
+    pub fn new(input: &'a ColumnarValue, parse: F) -> DataFusionResult<Self> {
+        let (literal, values) = match input {
+            ColumnarValue::Scalar(_) => {
+                let literal = super::json_value::literal(input)?
+                    .map(|text| {
+                        parse(text).ok_or_else(|| {
+                            DataFusionError::Execution("Unverified SQL/JSON path".into())
+                        })
+                    })
+                    .transpose()?;
+                (literal, None)
+            }
+            ColumnarValue::Array(input) => (None, Some(as_string_array(input)?)),
+        };
+        Ok(Self {
+            literal,
+            values,
+            parsed: ahash::HashMap::default(),
+            parse,
+        })
+    }
+
+    pub fn path(&mut self, row: usize) -> DataFusionResult<Option<&P>> {
+        let Some(values) = self.values else {
+            return Ok(self.literal.as_ref());
+        };
+        if values.is_null(row) {
+            return Ok(None);
+        }
+        let text = values.value(row);
+        use std::collections::hash_map::Entry;
+        let parsed = match self.parsed.entry(text) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry
+                .insert((self.parse)(text).ok_or_else(|| {
+                    DataFusionError::Execution("Unverified SQL/JSON path".into())
+                })?),
+        };
+        Ok(Some(parsed))
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Path<'a> {

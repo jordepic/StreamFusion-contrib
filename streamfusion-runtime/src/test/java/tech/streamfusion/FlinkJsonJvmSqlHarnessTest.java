@@ -114,7 +114,7 @@ class FlinkJsonJvmSqlHarnessTest {
   void planIdentifiesTheJvmEvaluatorInsideNativeCalc() {
     String plan =
         tech.streamfusion.planner.NativePlanner.explain(
-            dynamicPaths(), "SELECT JSON_QUERY(s, '$.a[0:2]') FROM inputs");
+            dynamicPaths(), "SELECT JSON_QUERY(s, '$.a[0:2].z') FROM inputs");
     org.junit.jupiter.api.Assertions.assertTrue(plan.contains("NativeCalc"), plan);
     org.junit.jupiter.api.Assertions.assertTrue(plan.contains("jsonEvaluation=[JVM]"), plan);
   }

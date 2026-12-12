@@ -600,10 +600,25 @@ retains actual preceding routes, tiny/full-job losses and exact source/runtime p
 
 ### DECIMAL TRY_CAST {#decimal-try_cast}
 
-Outside the proven integer-text subset, `TRY_CAST` from STRING/VARCHAR/CHAR to DECIMAL
-uses Flink's generated conversion through the
-existing columnar callback. Malformed text and conversion failures become NULL; failures in
-operand expressions still propagate. Default and legacy modes follow the configured host rules.
+Native Calc parses STRING, VARCHAR and CHAR with Flink's compact parser when target
+precision and input byte length permit it. The wide path follows the released BigDecimal
+grammar. The branches differ for malformed terminators, sign and exponent handling,
+whitespace and precision overflow. TRY_CAST and verified nullable legacy character
+CASTs return NULL on conversion failures. Strict CAST raises the corresponding Flink
+exception. Failures while computing an operand retain the surrounding expression's route.
+
+On JDK 11 and 17, verified floating-to-DECIMAL CAST and TRY_CAST use the released double
+spelling and HALF_UP rescaling. FLOAT operands widen before conversion. Precision overflow
+returns NULL. NaN and infinity raise NumberFormatException in both CAST modes, including
+TRY_CAST, as on the released planners. Nonnullable floating projections with unverified
+defaults retain generated evaluation.
+Native CHAR/VARCHAR-to-FLOAT/DOUBLE follows Java's decimal and hexadecimal syntax and
+rounds directly to the resolved width. Floating-to-character output on the released JDK
+11/17 lines follows the Java spelling, modern length rules and legacy unbounded output. Direct modern
+character CAST and TRY_CAST projections over verified UTF-8 count code points when
+truncating or padding. A conversion that returns the original value keeps its Java
+string cache. Byte-backed inputs with unverified encoding use the generated path.
+
 DECIMAL-to-DECIMAL TRY_CAST reuses the native exact rescaling kernel, including HALF_UP and
 NULL on narrowing overflow. Tests cover precision 38, invalid text, signs/exponents, whitespace,
 filters, conditional consumers, grouping and aggregation across multiple batches.
@@ -611,8 +626,10 @@ filters, conditional consumers, grouping and aggregation across multiple batches
 Direct DECIMAL input references and literals also format to STRING/VARCHAR/CHAR through the
 native formatter described above. It preserves scale, plain notation and NULLs in modern
 and legacy modes without a JVM evaluator. Modern bounded targets truncate/pad; legacy ignores length.
-Verified ABS/unary-minus trees and same-scale precision widening also stay native. The DECIMAL-only
-addition/subtraction/multiplication proof also formats through TRY_CAST with nullable or NOT NULL
+Verified ABS/unary-minus trees and same-scale precision widening also stay native. Direct
+formatting of verified decimal arithmetic admits mixed integral operands and division or
+remainder by a nonzero decimal literal. The arithmetic proof formats through TRY_CAST
+with nullable or NOT NULL
 sources, including verified ABS/unary-minus wrappers over those arithmetic trees. Its character
 result remains nullable and arithmetic overflow remains SQL NULL. Other
 computed DECIMAL operands keep their previous rules; in particular, TRY_CAST does not catch an
@@ -699,11 +716,12 @@ The scoped compilation loader prevents later jobs' exceptional casts from access
 retired safety-wrapper loader. A two-job regression closes the first loader before exercising
 the cached expression's error path in the second job.
 
-With `table.exec.legacy-cast-behaviour=ENABLED`, the verified basic pairs remain native:
-STRING/CHAR/VARCHAR to DECIMAL; BOOLEAN or DECIMAL to CHAR/VARCHAR; and character to
-character. Other STRING-to-DECIMAL inputs use Flink's complete generated expression, including
-its catch-on-conversion-failure contract: malformed strings and overflow become NULL.
-Setting only the cast executor's legacy flag would still throw for malformed strings.
+Character-to-DECIMAL uses both released Flink parsers. Compact targets with at most 18 input
+bytes use the byte parser, including its consumed terminator and leading-zero precision rules.
+Wider targets or longer inputs use strict UTF-8 and the BigDecimal grammar with HALF_UP scaling.
+TRY_CAST and nullable legacy CAST yield NULL on conversion failure. Strict CAST propagates the
+corresponding parse, precision, or scale error. Expressions that need generated row evaluation
+retain Flink's short-circuit and projection-default behavior.
 BOOLEAN uses the native formatter's legacy lowercase spelling within its verified operand scope.
 Computed DECIMAL rendering uses the configured host executor, while direct DECIMAL inputs/literals
 use Rust for CAST and TRY_CAST to STRING/VARCHAR/CHAR.
@@ -1224,37 +1242,28 @@ infinity. [OpenJDK x86 pow stub](https://github.com/openjdk/jdk17u/blob/master/s
 
 ## Exact floating math {#exact-floating-math}
 
-EXP, LN, LOG10, SIN, COS, TAN, ASIN, ACOS, ATAN, COSH, SINH, TANH, COT, ATAN2,
-DEGREES, RADIANS, LOG (one or two arguments) and LOG2 run inside native Calc by default
-through Flink-generated evaluation in the existing batch JVM bridge. Resolved numeric
-overloads, including integer and DECIMAL operands, use the selected released Flink line's
-own conversions and math functions. This preserves deterministic last-bit results, signed
-zero, NaN, infinities, domain results and NULL behavior.
+EXP, LN, LOG10, SIN, COS, TAN, COSH, SINH, TANH, COT, LOG and LOG2 run through
+the selected Flink line's generated evaluation. The native Calc preserves released
+numeric coercions and the host's floating-point output.
 
-Non-DECIMAL ROUND and INT/BIGINT TRUNCATE use generated evaluation outside the verified
-single-argument integer and bounded literal-position ROUND/TRUNCATE paths above. FLOAT TRUNCATE also uses generated evaluation,
-including runtime INT scales.
-Independently emitted DOUBLE TRUNCATE uses an exact
-[bounded shortcut](../optimizations/host-exact-builtins-upcall.md#bounded-double-truncate):
-for magnitudes from 1 through 1e9 and scales -6 through 6, outward-rounded bounds must
-prove the same truncated decimal integer before arithmetic replaces decimal conversion.
-Ambiguous boundaries, other values/scales, and row-fused expressions retain Flink's
-implementation. NULLs, conditional short-circuiting and declared types are unchanged. FLOAT/DOUBLE
-ROUND retains Flink's BigDecimal-based HALF_UP semantics; every TRUNCATE path preserves
-Flink's decimal rounding-toward-zero result.
-TINYINT/SMALLINT TRUNCATE falls back: released Flink generates an invalid narrowing
-assignment for these signatures, and the stock job also fails during initialization.
-Non-finite values that fail in Flink fail on the native route with the same root exception.
-Supported surrounding expressions fuse into the generated evaluator, preserving CASE and
-filter short-circuiting for unselected failing calls. DECIMAL ROUND/TRUNCATE keep their
-separate admission rules above.
+Direct numeric DEGREES and RADIANS use the JDK's rounded constant and one double
+multiply. Direct ASIN, ACOS, ATAN and ATAN2 use fdlibm-derived Rust kernels with
+Flink's double coercion, including the compact and wide DECIMAL paths. ATAN2
+preserves the JDK's signed-zero and extreme-quadrant results. Computed inputs
+outside the verified coercion rules use generated evaluation.
 
-These are JVM-evaluated functions inside a columnar operator. Existing Rust alternatives for
-EXP, LN, SIN, COS, TAN, ASIN, ACOS, ATAN, LOG10 and floating ROUND remain opt-in through
-`-Dstreamfusion.expression.<NAME>.allowIncompatible=true` or the blanket flag. Those paths
-can differ from Java Math at the last bit, or from Flink's decimal-based floating rounding;
-the flags are unnecessary for exact default execution. The new COSH/SINH/TANH/COT/ATAN2,
-DEGREES/RADIANS/LOG/LOG2 paths always use generated evaluation.
+FLOAT and DOUBLE ROUND and TRUNCATE use the released decimal conversions on
+JDK 11 and 17 when the scale is omitted or a literal from -38 through 38.
+ROUND applies HALF_UP to the decimal spelling of the widened input. TRUNCATE
+first converts to DECIMAL(38,18), truncates toward zero, then converts back to
+the requested width. Non-finite or overflowing inputs retain their released error
+classes. Unverified runtime positions or conditional expressions use the available
+generated routes. Integral and DECIMAL rounding have the separate rules above.
+TINYINT/SMALLINT TRUNCATE retains the released initialization failure.
+
+The `streamfusion.expression.<NAME>.allowIncompatible` flag still selects the
+existing approximate Rust alternatives for applicable functions. Those paths
+can differ from Java Math at the last bit or from decimal-based floating rounding.
 
 Release+mimalloc diagnostic on an Intel Core i7-12650H under Linux/WSL, JDK 17,
 Flink 2.2.1 (2026-09-27): two million numeric runtime rows, one-seventh NULLs, parallelism 1,

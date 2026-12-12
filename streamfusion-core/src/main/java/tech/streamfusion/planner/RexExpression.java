@@ -2357,6 +2357,14 @@ final class RexExpression implements EncodedExpression {
         return true;
       }
     }
+    Integer floatingRound = nativeFloatingRoundPosition(call);
+    if (floatingRound != null) {
+      int flags = call.getOperator() == FlinkSqlOperatorTable.TRUNCATE ? 1 : 0;
+      if (Runtime.version().feature() == 17) flags |= 2;
+      add(ExpressionKind.FLOATING_ROUND.code(), ((floatingRound + 38) << 2) | flags, 1);
+      nativeFunctionCalls.add(call.getOperator().getName());
+      return emit(call.getOperands().get(0));
+    }
     if (isExactDoubleTruncate(call)) return emitExactDoubleTruncate(call);
     if (nativeTemporalExtremum(call))
       return emitBuiltinCall(
@@ -2440,6 +2448,27 @@ final class RexExpression implements EncodedExpression {
       return emitCertifiedBuiltin(call,
           call.getOperator() == FlinkSqlOperatorTable.ROUND
               ? CertifiedOp.ROUND_INTEGER : CertifiedOp.TRUNCATE_INTEGER);
+    }
+    double angleFactor = nativeAngleFactor(call);
+    int inverseTrig = nativeInverseTrigOperation(call);
+    if (angleFactor != 0.0 || inverseTrig != 0) {
+      boolean angle = angleFactor != 0.0;
+      add(KIND_CALL, angle ? ScalarOp.MULTIPLY : inverseTrig, angle ? 2 : call.getOperands().size());
+      for (RexNode input : call.getOperands()) {
+        SqlTypeName type = input.getType().getSqlTypeName();
+        if (type == SqlTypeName.DECIMAL) {
+          add(KIND_DECIMAL_FLOAT, CAST_DOUBLE, 1);
+        } else if (type != SqlTypeName.DOUBLE) {
+          add(KIND_CAST, CAST_DOUBLE, 1);
+        }
+        if (!emit(input)) return false;
+      }
+      if (angle) {
+        add(KIND_LIT_DOUBLE, writer.doubleCount(), 0);
+        writer.appendDouble(angleFactor);
+      }
+      nativeFunctionCalls.add(call.getOperator().getName());
+      return true;
     }
     if (needsTemporalFunction(call) || needsExactPower(call) || needsExactScalarFunction(call)) {
       return emitHostExpression(call, false);
@@ -2673,25 +2702,19 @@ final class RexExpression implements EncodedExpression {
     if ("JSON_UNQUOTE".equals(functionName)) {
       return emitCharacterFunction(call, ScalarOp.JSON_UNQUOTE, 1, 1);
     }
-    if (("JSON_STRING".equals(functionName) || "JSON_OBJECT".equals(functionName)
-            || "JSON_ARRAY".equals(functionName))
-        && !tech.streamfusion.compat.JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE
-        && call.getOperands().stream()
-            .anyMatch(operand -> operand.getType().getSqlTypeName() == SqlTypeName.DECIMAL)) {
-      return reject(
-          "JSON decimal rendering requires the selected Flink line's generated evaluator");
-    }
     if ("JSON_STRING".equals(functionName)) {
+      int op = tech.streamfusion.compat.JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE
+          ? ScalarOp.JSON_SERIALIZE : ScalarOp.JSON_SERIALIZE_LEGACY;
       if (nativeJsonStringContainer(call)) {
         if (call != projectionRoot || !calcProjection)
           return reject("container JSON_STRING requires a final Calc projection");
         preserveCollections = true;
-        return emitBuiltinCall(call, ScalarOp.JSON_SERIALIZE);
+        return emitBuiltinCall(call, op);
       }
       if (call.getOperands().size() != 1 || !isJsonScalarValue(call.getOperands().get(0))) {
         return reject("JSON_STRING requires a character, boolean, integer, or decimal scalar");
       }
-      return emitBuiltinCall(call, ScalarOp.JSON_SERIALIZE);
+      return emitBuiltinCall(call, op);
     }
     if ("JSON_OBJECT".equals(functionName)) {
       return emitJsonObject(call);
@@ -3394,17 +3417,11 @@ final class RexExpression implements EncodedExpression {
     } else {
       return reject("JSON_ARRAY: unsupported NULL policy");
     }
-    boolean rawObject =
-        args.size() == 2
-            && args.get(1) instanceof RexCall
-            && (((RexCall) args.get(1)).getOperator() == FlinkSqlOperatorTable.JSON_OBJECT
-                || ((RexCall) args.get(1)).getOperator() == SqlStdOperatorTable.JSON_OBJECT);
-    if (!rawObject && !args.subList(1, args.size()).stream().allMatch(RexExpression::isJsonScalarValue)) {
-      return reject("JSON_ARRAY requires verified scalar values or a single direct JSON_OBJECT");
-    }
-    add(KIND_CALL, rawObject ? ScalarOp.JSON_ARRAY_OBJECT : ScalarOp.JSON_ARRAY, args.size());
-    add(KIND_LIT_STRING, writer.stringCount(), 0);
-    writer.appendString(policy);
+    List<RexNode> values = args.subList(1, args.size());
+    String format = jsonConstructorPolicy(policy, values);
+    if (format == null) return reject("JSON_ARRAY requires verified JSON values");
+    add(KIND_CALL, ScalarOp.JSON_ARRAY, args.size());
+    emitString(format);
     for (RexNode arg : args.subList(1, args.size())) {
       if (!emit(arg)) return false;
     }
@@ -3446,19 +3463,39 @@ final class RexExpression implements EncodedExpression {
       if (name == null || name.codePoints().anyMatch(c -> c >= 0xd800 && c <= 0xdfff)) {
         return reject("JSON_OBJECT requires keys with well-formed Unicode");
       }
-      if (!isJsonScalarValue(args.get(index + 1))) {
-        return reject("JSON_OBJECT requires character, boolean, integer, or decimal scalar values");
-      }
     }
+    List<RexNode> values = new java.util.ArrayList<>(args.size() / 2);
+    for (int index = 2; index < args.size(); index += 2) values.add(args.get(index));
+    String format = jsonConstructorPolicy(policy, values);
+    if (format == null) return reject("JSON_OBJECT requires verified JSON values");
     add(KIND_CALL, ScalarOp.JSON_OBJECT, args.size());
-    add(KIND_LIT_STRING, writer.stringCount(), 0);
-    writer.appendString(policy);
+    emitString(format);
     for (RexNode arg : args.subList(1, args.size())) {
       if (!emit(arg)) {
         return false;
       }
     }
     return true;
+  }
+
+  private static String jsonConstructorPolicy(String policy, List<RexNode> values) {
+    StringBuilder raw = new StringBuilder(values.size());
+    boolean hasRaw = false;
+    for (RexNode value : values) {
+      boolean constructor = value instanceof RexCall && directJsonConstructor((RexCall) value);
+      if (!constructor && !isJsonScalarValue(value)) return null;
+      raw.append(constructor ? '1' : '0');
+      hasRaw |= constructor;
+    }
+    String format = tech.streamfusion.compat.JsonRuntimeCompat.PRESERVES_DECIMAL_SCALE
+        ? policy : "LEGACY_" + policy;
+    return hasRaw ? format + ":" + raw : format;
+  }
+
+  private static boolean directJsonConstructor(RexCall value) {
+    var operator = value.getOperator();
+    return operator == FlinkSqlOperatorTable.JSON_OBJECT || operator == FlinkSqlOperatorTable.JSON_ARRAY
+        || operator == SqlStdOperatorTable.JSON_OBJECT || operator == SqlStdOperatorTable.JSON_ARRAY;
   }
 
   private static boolean isJsonScalarValue(RexNode value) {
@@ -3679,7 +3716,8 @@ final class RexExpression implements EncodedExpression {
   }
 
   private boolean mayFailOnRow(RexCall call) {
-    if (ScalarCastRules.mayFailOnRow(call, legacyCastBehaviour)) return true;
+    if (ScalarCastRules.mayFailOnRow(call, legacyCastBehaviour)
+        || nativeFloatingRoundPosition(call) != null) return true;
     if (nativeFromBase64(call)) return true;
     int variant = FlinkCompat.variantJsonOperation(call.getOperator());
     if (variant == ScalarOp.PARSE_JSON
@@ -3696,7 +3734,8 @@ final class RexExpression implements EncodedExpression {
         && call.getType().getSqlTypeName() != SqlTypeName.REAL
         && call.getType().getSqlTypeName() != SqlTypeName.DOUBLE
         && (call.getKind() == SqlKind.MOD || call.getKind() == SqlKind.DIVIDE)
-        && !hasNonzeroIntegerDivisor(call)) {
+        && !hasNonzeroIntegerDivisor(call)
+        && !(isDecimalArithmetic(call) && nonzeroDecimalLiteral(call.getOperands().get(1)))) {
       return true;
     }
     String name = call.getOperator().getName().toUpperCase(Locale.ROOT);
@@ -3759,26 +3798,26 @@ final class RexExpression implements EncodedExpression {
     if (!calcProjection || call != projectionRoot || call.getType().getSqlTypeName() != SqlTypeName.VARCHAR
         || args.size() != 5 || !isCharacter(args.get(0))
         || !(args.get(0) instanceof RexInputRef || args.get(0) instanceof RexLiteral)
-        || !(args.get(1) instanceof RexLiteral) || ((RexLiteral) args.get(1)).isNull()) {
+        || !knownJsonPaths(args.get(1), JsonPathSpec::normalizeQuery)) {
       return reject(
-          "JSON_QUERY requires a final VARCHAR projection over a direct document and literal path");
+          "JSON_QUERY requires a final VARCHAR projection with a direct document and verified path");
     }
-    String path = JsonPathSpec.normalizeDefinite(((RexLiteral) args.get(1)).getValueAs(String.class));
     String wrapper = jsonSymbol(args.get(2));
     if (wrapper != null && wrapper.startsWith("WITH_")) wrapper = wrapper.substring(5);
     String empty = jsonSymbol(args.get(3));
     String error = jsonSymbol(args.get(4));
-    if (path == null || wrapper == null || empty == null || error == null
+    if (wrapper == null || empty == null || error == null
         || !List.of("WITHOUT_ARRAY", "CONDITIONAL_ARRAY", "UNCONDITIONAL_ARRAY").contains(wrapper)
         || !List.of("NULL", "EMPTY_ARRAY", "EMPTY_OBJECT").contains(empty)
         || !List.of("NULL", "EMPTY_ARRAY", "EMPTY_OBJECT").contains(error)) {
       return reject(
-          "JSON_QUERY retains generated evaluation for branching paths or ERROR policies");
+          "JSON_QUERY retains generated evaluation for unverified paths or ERROR policies");
     }
     preserveCollections = true;
     add(KIND_CALL, ScalarOp.JSON_QUERY, 6);
     if (!emit(args.get(0))) return false;
-    for (String value : new String[] {path, wrapper, empty, error, JsonPathSpec.unicodeVersion()})
+    if (!emitKnownJsonPaths(args.get(1), JsonPathSpec::normalizeQuery)) return false;
+    for (String value : new String[] {wrapper, empty, error, JsonPathSpec.unicodeVersion()})
       emitString(value);
     return true;
   }
@@ -3813,9 +3852,9 @@ final class RexExpression implements EncodedExpression {
     if (op < 0) {
       return reject("JSON_VALUE supports RETURNING VARCHAR, BOOLEAN, INTEGER or DOUBLE");
     }
-    String path = jsonPath(args);
-    if (path == null) {
-      return reject("JSON_VALUE requires a literal definite member/index path");
+    if (args.size() < 2 || !isCharacter(args.get(0))
+        || !knownJsonPaths(args.get(1), JsonPathSpec::normalize)) {
+      return reject("JSON_VALUE requires a verified set of literal paths");
     }
     String empty = "NULL";
     String error = "NULL";
@@ -3865,7 +3904,8 @@ final class RexExpression implements EncodedExpression {
     if (!emit(args.get(0))) {
       return false;
     }
-    for (String value : new String[] {path, empty, emptyDefault, error, errorDefault}) {
+    if (!emitKnownJsonPaths(args.get(1), JsonPathSpec::normalize)) return false;
+    for (String value : new String[] {empty, emptyDefault, error, errorDefault}) {
       emitString(value);
     }
     emitString(JsonPathSpec.unicodeVersion());
@@ -3979,6 +4019,35 @@ final class RexExpression implements EncodedExpression {
     RexLiteral literal = ((RexLiteral) literalCandidate2);
 
     return JsonPathSpec.normalize(literal.getValueAs(String.class));
+  }
+
+  private boolean knownJsonPaths(RexNode node, java.util.function.Function<String, String> normalize) {
+    if (node instanceof RexLiteral) {
+      var literal = (RexLiteral) node;
+      return isCharacter(literal) && !literal.isNull()
+          && normalize.apply(literal.getValueAs(String.class)) != null;
+    }
+    if (!(node instanceof RexCall) || node.getKind() != SqlKind.CASE) return false;
+    List<RexNode> inputs = ((RexCall) node).getOperands();
+    for (int i = 0; i < inputs.size() - 1; i += 2) {
+      if (!pureBooleanOperand(inputs.get(i)) || requiresRowShortCircuit(inputs.get(i))
+          || !knownJsonPaths(inputs.get(i + 1), normalize)) return false;
+    }
+    return knownJsonPaths(inputs.get(inputs.size() - 1), normalize);
+  }
+
+  private boolean emitKnownJsonPaths(
+      RexNode node, java.util.function.Function<String, String> normalize) {
+    if (node instanceof RexLiteral) {
+      emitString(normalize.apply(((RexLiteral) node).getValueAs(String.class)));
+      return true;
+    }
+    List<RexNode> inputs = ((RexCall) node).getOperands();
+    add(KIND_CALL, ScalarOp.CASE, inputs.size());
+    for (int i = 0; i < inputs.size() - 1; i += 2) {
+      if (!emit(inputs.get(i)) || !emitKnownJsonPaths(inputs.get(i + 1), normalize)) return false;
+    }
+    return emitKnownJsonPaths(inputs.get(inputs.size() - 1), normalize);
   }
 
   private static String jsonSymbol(RexNode node) {
@@ -4473,6 +4542,42 @@ final class RexExpression implements EncodedExpression {
       add(KIND_CAST_DECIMAL, resultType.getPrecision() * 100 + resultType.getScale(), 1);
       return emit(integerTextDecimal);
     }
+    boolean decimalFromFloating = ScalarCastRules.floating(source)
+        && (Runtime.version().feature() == 11 || Runtime.version().feature() == 17);
+    if (!unnestOperand && targetType == SqlTypeName.DECIMAL
+        && (decimalFromFloating || SqlTypeFamily.CHARACTER.contains(sourceType))
+        && (tryCast || legacyCastBehaviour != null)
+        && (tryCast || resultType.isNullable()
+            || !decimalFromFloating && !Boolean.TRUE.equals(legacyCastBehaviour))
+        && !requiresRowShortCircuit(call.getOperands().get(0))) {
+      int decimal = resultType.getPrecision() * 100 + resultType.getScale();
+      // Flink declares the floating conversion non-failing in its cast rule. As a result,
+      // neither TRY_CAST nor legacy CAST catches its NumberFormatException for NaN or infinity.
+      if (!decimalFromFloating && (tryCast || Boolean.TRUE.equals(legacyCastBehaviour)))
+        decimal |= 1 << 16;
+      if (decimalFromFloating) decimal |= 1 << 17;
+      add(ExpressionKind.PARSED_DECIMAL.code(), decimal, 1);
+      return emit(call.getOperands().get(0));
+    }
+    if (!unnestOperand && ScalarCastRules.floating(targetType)
+        && SqlTypeFamily.CHARACTER.contains(sourceType)
+        && (tryCast || legacyCastBehaviour != null)
+        && (!Boolean.TRUE.equals(legacyCastBehaviour) || resultType.isNullable())
+        && !requiresRowShortCircuit(call.getOperands().get(0))) {
+      int flags = targetType == SqlTypeName.DOUBLE ? 0 : 1;
+      if (tryCast || Boolean.TRUE.equals(legacyCastBehaviour)) flags |= 2;
+      add(ExpressionKind.TEXT_FLOAT.code(), flags, 1);
+      return emit(call.getOperands().get(0));
+    }
+    if (!unnestOperand && ScalarCastRules.floating(source)
+        && SqlTypeFamily.CHARACTER.contains(resultType) && legacyCastBehaviour != null
+        && Runtime.version().feature() <= 18
+        && !requiresRowShortCircuit(call.getOperands().get(0))) {
+      int width = legacyCastBehaviour ? Integer.MAX_VALUE : resultType.getPrecision();
+      if (!legacyCastBehaviour && targetType == SqlTypeName.CHAR) width = -width;
+      add(ExpressionKind.FLOAT_TO_STRING.code(), width, 1);
+      return emit(call.getOperands().get(0));
+    }
     if (tryCast && (source == SqlTypeName.VARCHAR || source == SqlTypeName.CHAR)) {
       {
         boolean switchResult1;
@@ -4510,10 +4615,28 @@ final class RexExpression implements EncodedExpression {
       writer.appendString("0|" + sourceType.getPrecision() + "|" + sourceType.getScale());
       return true;
     }
+    if (call == projectionRoot && calcProjection
+        && Boolean.FALSE.equals(legacyCastBehaviour)
+        && SqlTypeFamily.CHARACTER.contains(sourceType)
+        && SqlTypeFamily.CHARACTER.contains(resultType)
+        && (targetType == SqlTypeName.CHAR || resultType.getPrecision() < sourceType.getPrecision())
+        && !org.apache.calcite.sql.type.SqlTypeUtil.equalSansNullability(sourceType, resultType)
+        && (call.getOperands().get(0) instanceof RexInputRef
+            || JsonStringIdentity.isNonNullCharacterLiteral(call.getOperands().get(0)))) {
+      int width = targetType == SqlTypeName.CHAR ? -resultType.getPrecision() : resultType.getPrecision();
+      add(ExpressionKind.REPRESENTED_STRING_EDIT.code(), ScalarOp.CHARACTER_CAST_WIDTH, 2);
+      if (!emit(call.getOperands().get(0))) return false;
+      add(KIND_LIT_INT, writer.longCount(), 0);
+      writer.appendLong((long) width);
+      return true;
+    }
     boolean integralTryCast = tryCast && sourceInteger >= 0 && sourceInteger <= 3
         && targetInteger >= 0 && targetInteger <= 3
         && nativeIntegralOperand(call.getOperands().get(0));
-    if (tryCast && !integralTryCast
+    boolean floatingTryCast = tryCast
+        && (sourceInteger >= 4 && targetInteger >= 0
+            || targetInteger >= 4 && (sourceInteger >= 0 || source == SqlTypeName.DECIMAL));
+    if (tryCast && !integralTryCast && !floatingTryCast
         && !(source == SqlTypeName.DECIMAL && targetType == SqlTypeName.DECIMAL)) {
       return reject("unsupported TRY_CAST " + source + "→" + targetType);
     }
@@ -4570,7 +4693,9 @@ final class RexExpression implements EncodedExpression {
         return emit(call.getOperands().get(0));
       }
     }
-    int target = wideningTargetCode(source, targetType);
+    int target = source == SqlTypeName.DOUBLE
+        && (targetType == SqlTypeName.FLOAT || targetType == SqlTypeName.REAL)
+        ? CAST_FLOAT : wideningTargetCode(source, targetType);
     if (target >= 0) {
       add(KIND_CAST, target, 1);
       return emit(call.getOperands().get(0));

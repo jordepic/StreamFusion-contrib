@@ -232,6 +232,22 @@
     {
       "name": "DECIMAL_RUNTIME_ROUND_CAST",
       "code": 59
+    },
+    {
+      "name": "PARSED_DECIMAL",
+      "code": 60
+    },
+    {
+      "name": "TEXT_FLOAT",
+      "code": 61
+    },
+    {
+      "name": "FLOAT_TO_STRING",
+      "code": 62
+    },
+    {
+      "name": "FLOATING_ROUND",
+      "code": 63
     }
   ],
   "reservedNodeKinds": [
@@ -1160,6 +1176,30 @@
     {
       "name": "DECIMAL_CEIL_INTEGER",
       "code": 266
+    },
+    {
+      "name": "EXACT_ASIN",
+      "code": 267
+    },
+    {
+      "name": "EXACT_ACOS",
+      "code": 268
+    },
+    {
+      "name": "EXACT_ATAN",
+      "code": 269
+    },
+    {
+      "name": "EXACT_ATAN2",
+      "code": 270
+    },
+    {
+      "name": "JSON_SERIALIZE_LEGACY",
+      "code": 271
+    },
+    {
+      "name": "CHARACTER_CAST_WIDTH",
+      "code": 272
     }
   ],
   "groupAggregateKinds": [

@@ -1069,11 +1069,10 @@ remain unchanged; new grammar does not require another Rust parser extension. EX
 marks the generated route with `jsonEvaluation=[JVM]`. A native Calc marker identifies the
 columnar operator, not the language evaluating its JSON expressions.
 
-The generated route covers JSON_QUERY outside its definite-path projection gate below,
-dynamic JSON_VALUE/JSON_QUERY paths, recursive
-descent, filters, slices, multi-selectors, path functions, and invalid paths handled by
-Flink's policies. It also admits additional JSON_STRING/JSON_OBJECT/JSON_ARRAY scalar types and nested
-constructors, dynamic defaults, nullable-boolean consumers, and short-circuited error or
+The generated route covers unrestricted runtime paths, recursive descent, filters, path
+functions, invalid paths and selectors outside the native projection coverage below.
+It also admits additional JSON constructor value types, JSON(value), dynamic defaults,
+nullable-boolean consumers, and short-circuited error or
 typed-conversion expressions that the native encoder declines. JSON_VALUE with `ERROR ON EMPTY`
 or `ERROR ON ERROR` always uses this generated route, including direct projections, so its
 exception class, message and policy precedence match Flink. A mixed Calc moves together
@@ -1166,7 +1165,16 @@ query through Flink in 0.332 [0.328–0.335] seconds, alongside a 0.336
 ### JSON_QUERY {#json_query}
 
 Final VARCHAR projections over a direct character field or literal use Rust for verified literal
-definite paths: root, member names (including quoted/escaped names), and signed array indexes.
+paths through root, member names (including quoted/escaped names), and signed array indexes.
+A CASE with a non-failing predicate and supported non-null literal paths in every branch can
+choose a path per row. Native JSON_VALUE also accepts this form. JSON_QUERY paths still require
+the released planner to accept the expression.
+A definite prefix can end in a wildcard, array-index union, one- or two-sided array slice, or
+quoted member-name union. A member union returns an object with the found names, including
+JSON null values. It keeps selector order on 1.18 and sorts by Java UTF-16 order on 2.2.
+Object wildcards traverse values in original insertion order. Index unions retain duplicates,
+and slices follow Jayway's signed-index rules, including its separate handling of one-sided
+negative bounds. Array selectors return arrays. The SQL wrapper applies to the selected array or object.
 The default WITHOUT ARRAY WRAPPER, CONDITIONAL ARRAY WRAPPER and UNCONDITIONAL ARRAY WRAPPER are
 native, with NULL, EMPTY ARRAY or EMPTY OBJECT independently specified ON EMPTY and ON ERROR.
 Strict/lax mode, SQL NULLs, JSON null, missing selections, wrong-type selections, duplicate members
@@ -1207,10 +1215,10 @@ computed/conditional readers; compatible direct reader projections can share the
 Mixed expressions whose kernels cannot consume the represented string carrier stay generated;
 their types are checked during encoding, before physical-plan substitution.
 
-Dynamic/NULL paths, wildcards, index/member unions, slices, recursive descent, filters, path
-functions, ERROR policies, computed document inputs, ARRAY return types, unverified container
-boundaries in other projections, and non-final string
-consumers retain the generated route. The intermediate STRING identity restriction remains the
+Unrestricted runtime paths, NULL paths, continuations after branching selectors, recursive
+descent, filters, path functions, ERROR policies, computed document inputs, ARRAY return types,
+unverified container boundaries in other projections, and non-final string consumers use the
+generated route. The intermediate STRING identity restriction remains the
 same as JSON_VALUE, including non-final operator boundaries. Non-Calc expression encoders do not
 admit this new JSON_QUERY kernel.
 
@@ -1233,14 +1241,14 @@ escaping: quote/backslash and ASCII controls are escaped, other controls use upp
 `\u00XX`, and slashes and Unicode remain unescaped. Integer widths retain their exact
 decimal spelling. Output is written directly into the Arrow string builder.
 
-DECIMAL retains its declared scale and trailing zeros, using Jackson's BigDecimal spelling:
-`1.2300` remains `1.2300`, while sufficiently small values use scientific notation
-(`0.000000100` becomes `1.00E-7`). Precision and scale through 38 are native, including NULLs.
+Flink 2.2 keeps the declared DECIMAL scale and trailing zeros. For example, `1.2300`
+remains `1.2300` and `0.000000100` becomes `1.00E-7`. Flink 1.18 strips trailing
+zeros and follows BigDecimal notation, including `30.0000` as `3E+1`. Both rules
+support precision and scale through 38.
 
 Final Calc projections over direct ARRAY/ROW input columns also serialize in Rust. Containers
 may nest through 32 levels with nullable elements/fields and character, BOOLEAN, TINYINT,
-SMALLINT, INTEGER or BIGINT leaves. Flink 2.2 additionally admits DECIMAL leaves; 1.18's
-different decimal normalization retains generated evaluation. Outer containers may be nullable
+SMALLINT, INTEGER, BIGINT or DECIMAL leaves. Outer containers may be nullable
 or NOT NULL. Empty arrays and nested NULLs retain their distinct JSON spelling. ROW members
 sort by Java UTF-16 field-name order on both released lines; nested changelog metadata is not
 serialized. The schema and escaped keys are prepared once per batch, and values write directly
@@ -1266,8 +1274,8 @@ serialize that type. The same typed-NULL rule applies to JSON_OBJECT values.
 ### JSON_OBJECT {#json_object}
 
 Literal, non-null character keys with character, BOOLEAN, TINYINT, SMALLINT, INTEGER,
-BIGINT, or DECIMAL scalar values are native. DECIMAL uses the same scale-preserving
-formatting as JSON_STRING, including scientific notation. Keys must contain well-formed
+BIGINT, or DECIMAL scalar values are native. DECIMAL uses the selected Flink line's
+formatting as described for JSON_STRING. Keys must contain well-formed
 Unicode. The default NULL ON NULL writes JSON null values; ABSENT ON NULL skips them. Duplicate keys retain
 the last inserted value, so an absent NULL does not overwrite an earlier non-null value.
 Objects with no surviving entries produce `{}`, never SQL NULL.
@@ -1276,16 +1284,16 @@ Keys are sorted in Java UTF-16 order, matching Flink's Jackson serializer even w
 and supplementary characters mix. Keys and values use the same escaping as JSON_STRING.
 Each batch reuses escaped keys and scalar parameters while writing directly to Arrow.
 
-Dynamic/NULL keys, additional scalar value types, and direct nested JSON_OBJECT, JSON_ARRAY
-or JSON(value) expressions use the generated Calc, including the host's failures. An ordinary string containing JSON text is quoted.
+Directly nested JSON_OBJECT and JSON_ARRAY calls supply raw elements for admitted values.
+Dynamic/NULL keys, additional value types and JSON(value) expressions use generated Calc
+evaluation, including the host's failures. Ordinary strings containing JSON text are quoted.
 No compatibility opt-in is needed.
 
 ### JSON_ARRAY {#json_array}
 
 Flat arrays of character, BOOLEAN, TINYINT, SMALLINT, INTEGER and BIGINT scalar arguments
-execute in Rust. DECIMAL precision/scale through 38 is also native on Flink 2.2, sharing
-the exact scale-preserving/scientific rendering of JSON_STRING. Released 1.18's different
-decimal rendering retains the generated evaluator. Argument order and repeated values
+execute in Rust. DECIMAL precision and scale through 38 use the applicable JSON_STRING
+formatting on both releases. Argument order and repeated values
 are preserved. The default ABSENT ON NULL omits SQL NULL elements; explicit NULL ON NULL
 writes JSON nulls. Empty or entirely omitted arrays return `[]`, never SQL NULL. NULL
 arguments must retain a supported scalar type.
@@ -1294,11 +1302,10 @@ The kernel prepares typed column views and scalar arguments once per batch, then
 each result directly into the Arrow string builder with the existing Jackson-compatible
 scalar serializer. It handles sliced validity, constant/column mixtures and empty inputs
 without building per-row JSON trees or calling the JVM. Ordinary scalar consumers and
-CASE-selected strings remain ordinary string values. An array with a single directly nested,
-admitted `JSON_OBJECT` emits the object's native output as a raw array element. For example,
-`JSON_ARRAY(JSON_OBJECT('id' VALUE id))` produces `[{"id":1}]` for `id = 1`. Other nested
-constructors, mixed lists with a nested object, and unverified types retain their existing routes. Remaining JSON
-kernel coverage is tracked by [#506](https://github.com/datafusion-contrib/StreamFusion/issues/506).
+CASE-selected strings remain ordinary string values. Admitted direct JSON_OBJECT and JSON_ARRAY
+arguments contribute raw JSON alongside scalar elements, including in nested constructors.
+For `id = 1`, `JSON_ARRAY(JSON_OBJECT('id' VALUE id), '[]')` produces `[{"id":1},"[]"]`.
+JSON(value) and unverified argument types use generated evaluation. Remaining JSON kernel coverage is tracked by [#506](https://github.com/datafusion-contrib/StreamFusion/issues/506).
 
 The [scalar-array qualification](../benchmarks/scalar-functions.md#flat-scalar-json_array-2026-11-06)
 records both released lines/JDKs, actual consumed Rust execution, previous-path controls
@@ -1382,7 +1389,8 @@ JSON_VALUE nor JSON_EXISTS exposes them. SQL parity covers empty/single/multiple
 scalar/null inputs, nested signed indexes, duplicate ancestors, escaped names, typed defaults,
 all error policies, predicates and independent definite/wildcard projections. Retained operator
 metrics verify 5,003 rows entering and leaving native Calc. Recursive descent, filters, slices,
-member-name unions, path functions and branching JSON_QUERY use the generated Calc described above.
+member-name unions, path functions and JSON_QUERY paths with further steps after a branching
+selector use the generated Calc described above.
 
 The wildcard benchmark reads `$.a[*]` from 32-element arrays with 264 bytes of padding.
 Release/mimalloc on an Apple M1 Max, one million rowwise inputs, two warmups and five alternating

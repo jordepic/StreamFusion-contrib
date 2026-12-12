@@ -40,7 +40,9 @@ class FlinkBooleanStringCastSqlHarnessTest {
             + "CAST(b IS NOT TRUE AS CHAR(8)),CAST(b IS FALSE AS VARCHAR(4)),"
             + "CAST(b IS NOT FALSE AS STRING),CAST(b IS NULL AS CHAR(8)),"
             + "CAST(b IS NOT NULL AS STRING),CAST((NOT b) OR (c IS TRUE) AS CHAR(8)),"
-            + "CAST(b AND c AND (b OR NOT c) AS STRING) FROM src")
+            + "CAST(b AND c AND (b OR NOT c) AS STRING),"
+            + "CAST(CASE WHEN b IS NULL THEN c ELSE NOT b END AS CHAR(8)),"
+            + "CAST(COALESCE(b,c) AS VARCHAR(4)) FROM src")
                 .replace("CAST(", operator + "("), legacy);
   }
 

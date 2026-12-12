@@ -105,17 +105,41 @@ impl Reader {
         if !path.definite() {
             return Err(());
         }
+        path.apply_policy(self.parse_query(path, input, surrogate_escapes))
+    }
+
+    pub fn read_selection_parent<'a>(
+        &mut self,
+        path: &Path<'_>,
+        input: &'a str,
+        surrogate_escapes: &'a [usize],
+    ) -> Result<Option<Value<'a>>, ()> {
+        match self.parse_query(path, input, surrogate_escapes) {
+            Ok((_, true)) => Err(()),
+            Ok((Value::Missing, _)) if !path.lax => Err(()),
+            Ok((value, _)) => Ok(Some(value)),
+            Err(()) if path.lax => Ok(None),
+            Err(()) => Err(()),
+        }
+    }
+
+    fn parse_query<'a>(
+        &mut self,
+        path: &Path<'_>,
+        input: &'a str,
+        surrogate_escapes: &'a [usize],
+    ) -> Result<(Value<'a>, bool), ()> {
         let units = input.encode_utf16().count() - 5 * surrogate_escapes.len();
         if units <= 32768 {
             self.buffer_size = self.buffer_size.max(units);
         }
-        path.apply_policy(path.parse_selected(
+        path.parse_selected(
             input,
             self.buffer_size,
             self.legacy,
             surrogate_escapes,
             true,
-        ))
+        )
     }
 
     pub fn read<'a>(&'a mut self, path: &Path<'_>, input: &'a str) -> Result<Value<'a>, ()> {

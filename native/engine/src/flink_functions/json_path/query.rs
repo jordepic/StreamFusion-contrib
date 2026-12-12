@@ -118,6 +118,186 @@ pub(crate) fn write_container(raw: &str, legacy: bool, out: &mut impl Write) -> 
     parser.write(root, out, 0)
 }
 
+pub(crate) enum Selection {
+    Wildcard,
+    Members(Vec<String>),
+    Indexes(Vec<i32>),
+    Slice(Option<i32>, Option<i32>),
+}
+
+impl Selection {
+    pub fn split(path: &str) -> (&str, Option<Self>) {
+        for (position, _) in path.rmatch_indices("[\"") {
+            let Ok(mut names) = serde_json::from_str::<Vec<String>>(&path[position..]) else {
+                continue;
+            };
+            if names.len() > 1 {
+                let mut seen = ahash::HashSet::default();
+                names.retain(|name| seen.insert(name.clone()));
+                return (&path[..position], Some(Self::Members(names)));
+            }
+        }
+        let Some((prefix, suffix)) = path.rsplit_once('[') else {
+            return (path, None);
+        };
+        let Some(selection) = suffix.strip_suffix(']').and_then(Self::parse) else {
+            return (path, None);
+        };
+        (prefix, Some(selection))
+    }
+
+    fn parse(selector: &str) -> Option<Self> {
+        if selector == "*" {
+            return Some(Self::Wildcard);
+        }
+        if selector.contains(',') {
+            let indexes = selector
+                .split(',')
+                .map(super::parse_index)
+                .collect::<Option<Vec<_>>>()?;
+            return Some(Self::Indexes(indexes));
+        }
+        let (start, end) = selector.split_once(':')?;
+        let bound = |text: &str| {
+            if text.is_empty() {
+                Some(None)
+            } else {
+                super::parse_index(text).map(Some)
+            }
+        };
+        Some(Self::Slice(bound(start)?, bound(end)?))
+    }
+}
+
+pub(crate) fn write_selection(
+    raw: &str,
+    selection: &Selection,
+    legacy: bool,
+    wrapped: bool,
+    out: &mut impl Write,
+) -> fmt::Result {
+    let mut parser = TreeParser {
+        raw,
+        position: 0,
+        legacy,
+        nodes: Vec::with_capacity(32),
+    };
+    let root = parser.value(0);
+    let (mut child, object) = match parser.nodes[root].value {
+        NodeValue::Array(first) => (first, false),
+        NodeValue::Object(first) => (first, true),
+        NodeValue::Scalar(_) => return Err(fmt::Error),
+    };
+    let mut children = Vec::new();
+    while child != END {
+        children.push(child);
+        child = parser.nodes[child].next;
+    }
+    if let Selection::Members(names) = selection {
+        if !object {
+            return Err(fmt::Error);
+        }
+        let key = |child: usize| parser.nodes[child].key.as_ref().expect("JSON object key");
+        let mut selected = Vec::with_capacity(names.len().min(children.len()));
+        for name in names {
+            let name = Key::Text(name);
+            if let Some(&child) = children
+                .iter()
+                .find(|&&child| key(child).compare(&name).is_eq())
+            {
+                selected.push(child);
+            }
+        }
+        if !legacy {
+            selected.sort_unstable_by(|&left, &right| key(left).compare(key(right)));
+        }
+        if wrapped {
+            out.write_char('[')?;
+        }
+        out.write_char('{')?;
+        for (index, child) in selected.into_iter().enumerate() {
+            if index > 0 {
+                out.write_char(',')?;
+            }
+            key(child).write(out)?;
+            out.write_char(':')?;
+            parser.write(child, out, 0)?;
+        }
+        out.write_char('}')?;
+        if wrapped {
+            out.write_char(']')?;
+        }
+        return Ok(());
+    }
+    let position = |index: i32| {
+        if index < 0 {
+            children.len().checked_sub(index.unsigned_abs() as usize)
+        } else {
+            Some(index as usize)
+        }
+    };
+    if wrapped {
+        out.write_char('[')?;
+    }
+    out.write_char('[')?;
+    let mut count = 0;
+    let mut write_child = |node| {
+        if count > 0 {
+            out.write_char(',')?;
+        }
+        count += 1;
+        parser.write(node, out, 0)
+    };
+    match selection {
+        Selection::Members(_) => unreachable!("member unions are written above"),
+        Selection::Wildcard => {
+            if object {
+                // Jayway traverses object values in insertion order. The arena retains the
+                // position of the first occurrence of each name after last-value deduplication.
+                children.sort_unstable();
+            }
+            for child in children {
+                write_child(child)?;
+            }
+        }
+        Selection::Indexes(indexes) => {
+            for &index in indexes {
+                if let Some(&node) = position(index).and_then(|index| children.get(index)) {
+                    write_child(node)?;
+                }
+            }
+        }
+        Selection::Slice(start, end) => {
+            let length = i64::try_from(children.len()).expect("JSON array length fits i64");
+            let relative = |index: i32| {
+                let index = i64::from(index);
+                if index < 0 {
+                    length + index
+                } else {
+                    index
+                }
+            };
+            // Jayway normalizes a one-sided negative bound before iterating. With two
+            // bounds it passes each signed index separately to the array selector.
+            let (start, end) = match (*start, *end) {
+                (Some(start), Some(end)) => (i64::from(start).max(-length), i64::from(end)),
+                (Some(start), None) => (relative(start).max(0), length),
+                (None, Some(end)) => (0, relative(end)),
+                (None, None) => (0, 0),
+            };
+            for index in start..end.min(length) {
+                let index = if index < 0 { length + index } else { index };
+                write_child(children[index as usize])?;
+            }
+        }
+    }
+    out.write_char(']')?;
+    if wrapped {
+        out.write_char(']')?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_scalar(value: Value<'_>, legacy: bool, out: &mut impl Write) -> fmt::Result {
     match value {
         Value::String(raw) => write_string(raw, out),
