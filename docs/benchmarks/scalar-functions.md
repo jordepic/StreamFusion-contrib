@@ -192,6 +192,45 @@ Select `-Dnative.scalar.cases=non_null_decimal_text` for the complete job.
 The prepared runs use nonnullable binary DECIMAL(18,3) input and
 `SF_INTEGRAL_EXPRESSION='CAST(-ABS(v*v) AS STRING)'`.
 
+## Release JSON and DECIMAL expression comparisons
+
+These jobs use released Flink 2.2.1, Temurin 17.0.17, and release+mimalloc on Apple M4.
+Each complete job processes one million rows at parallelism 1 with a 2 GiB Java heap,
+four active processors, two warmups and three measured trials for each engine. The
+times include JNI and both RowData/Arrow conversions. Each StreamFusion job consumed
+rows in NativeCalc. The candidate and preceding runs use the same SQL and fixture.
+The candidate Rust library has SHA-256 prefix `7a7fc1997dab` and the preceding library
+has prefix `1b2bf8622223`.
+
+| Expression | Native job (s) | Stock job (s) | Preceding job (s) |
+| --- | ---: | ---: | ---: |
+| JSON filter equality and member projection | 0.945 | 1.688 | 1.863 |
+| Two raw inputs in JSON_ARRAY | 1.122 | 1.366 | 1.681 |
+| Runtime JSON_QUERY member unions and sizes | 0.984 | 1.223 | 1.580 |
+| DECIMAL division and remainder | 0.936 | 1.620 | 1.545 |
+| Mixed DECIMAL and integer arithmetic | 0.584 | 0.825 | 0.671 |
+
+Prepared comparisons start inside the production evaluation paths, with prebuilt Arrow
+and RowData and matching checksums, including the INT result from the DECIMAL
+remainder length. Each run measures 8,192 rows at batch size 16 and 65,536 rows at
+batch size 1,024. The numbers are median elapsed milliseconds for those complete
+prepared runs, with seven warmup and seven measured trials per engine.
+
+| Expression | Batch rows | Native (ms) | Stock (ms) | Preceding (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| JSON filter equality and member projection | 16 | 3.872 | 9.989 | 26.503 |
+| JSON filter equality and member projection | 1024 | 19.757 | 66.859 | 73.218 |
+| Two raw inputs in JSON_ARRAY | 16 | 5.152 | 8.747 | 26.896 |
+| Two raw inputs in JSON_ARRAY | 1024 | 39.152 | 55.991 | 66.433 |
+| Runtime JSON_QUERY member unions and sizes | 16 | 2.152 | 8.663 | 16.316 |
+| Runtime JSON_QUERY member unions and sizes | 1024 | 11.885 | 34.037 | 37.157 |
+| DECIMAL division and remainder | 16 | 4.118 | 8.006 | 25.327 |
+| DECIMAL division and remainder | 1024 | 25.409 | 51.720 | 54.149 |
+| Mixed DECIMAL and integer arithmetic | 16 | 0.951 | 3.377 | 13.715 |
+| Mixed DECIMAL and integer arithmetic | 1024 | 2.418 | 13.741 | 15.203 |
+
+[Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
 ## Verified Arm elementary math
 
 The five-projection workload evaluates EXP, TAN, POWER, LOG10 and two-argument LOG
@@ -296,7 +335,7 @@ and **8.939 ms preceding**, over 65,536 rows timed inside each engine. At 16 row
 per batch, with 8,192 rows per trial, they were **2.492 ms**, **0.278 ms** and
 **23.805 ms**. Both batches matched checksums across all engines. The small-batch
 case remains slower than prepared stock. The Rust runtime SHA-256 prefixes were
-`b7a17ae7defb` for the candidate (`abff4e698a`) and `19a46853` for the
+`b7a17ae7defb` for the candidate math implementation (`c6d11b3dc7`) and `19a46853` for the
 preceding math path (`2fb239cc27`). The job fixtures use identical sources and
 resources. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
 
