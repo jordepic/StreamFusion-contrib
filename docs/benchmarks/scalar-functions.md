@@ -426,6 +426,30 @@ for the complete jobs. The prepared runs use `VARCHAR(4096)` input,
 path. For the column path use a secondary `VARCHAR(4096)` field and
 `SF_INTEGRAL_EXPRESSION='JSON_QUERY(v,n)'`.
 
+### Terminal selectors supplied by a runtime column
+
+The fixture rotates through a bracket wildcard, index union, slice, wildcard
+member, existence filter and recursive descent. It uses the same document
+shape, Flink 2.2.1 and Apple M4 release+mimalloc setup as the numeric filter
+fixture. The `2fb239cc27` build evaluates these paths through Flink. The
+`185f57fe25` build reads the runtime selector and renders the result in
+native Calc.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 1.510 | 1.782 | 1.490 | 1.211 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 7.089 | 18.822 | 10.413 | 3.400 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 56.817 | 61.208 | 55.466 | 21.095 |
+
+Prepared runs use seven warmups and seven measured trials with equal output
+checksums. Complete jobs retain both Arrow transposes with one warmup and
+three alternating trials. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=runtime_json_terminal_query` for the complete
+job. For prepared runs use the two nullable binary `VARCHAR(4096)` columns,
+`SF_INTEGRAL_CORPUS=json-terminal-selector`, and
+`SF_INTEGRAL_EXPRESSION='JSON_QUERY(v,n)'`.
+
 ## Published section links
 
 Existing bookmarks remain valid. Follow a section to its topic page.
