@@ -28,6 +28,11 @@ Recovery tests move an asynchronous GROUP BY capture with `COUNT(DISTINCT STRING
 The rank checkpoint tests encode multiple retained barriers after closing the live ranker
 and verify fractional `TIMESTAMP(9)` sort order and payloads after a retracting rank restore.
 Flink 1.18.1 and 2.2.1 both exercise capture cancellation and the heap rescale path.
+The regular-JOIN canonical harness also passed six cases on each released line.
+Two cases resume native checkpoints before switching through canonical state and
+four cases rescale through parallelism 1, 3 and 2 in separate Flink processes.
+These compare the final changelog state with an uninterrupted stock job across
+heap and RocksDB controls.
 
 ## Measurement
 
