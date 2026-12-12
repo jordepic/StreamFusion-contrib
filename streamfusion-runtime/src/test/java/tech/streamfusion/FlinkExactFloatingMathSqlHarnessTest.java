@@ -133,7 +133,40 @@ class FlinkExactFloatingMathSqlHarnessTest {
   @Test
   void workerQualifiedMathKeepsTheReleasedRuntimeResults() throws Exception {
     String sql = "SELECT id,EXP(x),TAN(x),COT(x),POWER(x,y),LN(x),LOG10(x),LOG2(x),LOG(x,y) FROM src";
-    var table = input(true);
+    assertWorkerMathRoutes(input(true), sql);
+    compare(() -> input(true), sql);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void workerQualifiedMathCoercesDirectExactNumericColumns(boolean wide) throws Exception {
+    var decimalType = wide ? DECIMAL(38, 18) : DECIMAL(18, 6);
+    var type = ROW(FIELD("id", INT()), FIELD("x", decimalType), FIELD("y", decimalType),
+        FIELD("n", BIGINT()));
+    var rows = new ArrayList<Row>();
+    var random = new java.util.Random(101908473L);
+    long[] edges = {-1, 0, 1, Long.MIN_VALUE, Long.MAX_VALUE, (1L << 53) + 1};
+    for (int id = 0; id < 5003; id++) {
+      long x = id < edges.length ? edges[id] : random.nextLong();
+      long y = id < edges.length ? edges[edges.length - 1 - id] : random.nextLong();
+      long n = id < edges.length ? edges[id] : random.nextLong();
+      rows.add(Row.of(id, id % 29 == 28 ? null : mathDecimal(x, y, wide),
+          id % 31 == 30 ? null : mathDecimal(y, Math.abs(n / 3), wide),
+          id % 43 == 42 ? null : n));
+    }
+    Supplier<TableEnvironment> source = () -> BuiltinFunctionParity.environment(type, rows);
+    String sql = "SELECT id,EXP(x),TAN(y),COT(x),POWER(x,n),LN(y),LOG10(x),LOG2(n),LOG(x,y) FROM src";
+    assertWorkerMathRoutes(source.get(), sql);
+    compare(source, sql);
+  }
+
+  private static java.math.BigDecimal mathDecimal(long x, long y, boolean wide) {
+    if (!wide) return java.math.BigDecimal.valueOf(x % 1_000_000_000_000_000_000L, 6);
+    return new java.math.BigDecimal(
+        java.math.BigInteger.valueOf(x).multiply(java.math.BigInteger.valueOf(y)), 18);
+  }
+
+  private static void assertWorkerMathRoutes(TableEnvironment table, String sql) {
     var scan = NativePlanner.install(table);
     assertTrue(table.explainSql(sql).contains("NativeCalc"));
     for (String name : List.of("EXP", "TAN", "COT", "POWER", "LN", "LOG10", "LOG2", "LOG")) {
@@ -141,7 +174,6 @@ class FlinkExactFloatingMathSqlHarnessTest {
           route.contains("native=[") && route.split("jvm=\\[", 2)[0].contains(name)),
           scan.explainSummary());
     }
-    compare(() -> input(true), sql);
   }
 
   @Test

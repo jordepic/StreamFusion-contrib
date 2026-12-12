@@ -5485,10 +5485,11 @@ final class RexExpression implements EncodedExpression {
   }
 
   private static int certifiedArmMath(RexCall call, List<RexNode> arguments) {
-    // The worker receives the same DOUBLE operands in the same order as Flink's evaluator.
+    // The worker receives the operands of Flink's direct numeric overload in the same order.
     if (!arguments.equals(call.getOperands()) || call.getType().getSqlTypeName() != SqlTypeName.DOUBLE
         || arguments.stream().anyMatch(arg -> !(arg instanceof RexInputRef)
-            || arg.getType().getSqlTypeName() != SqlTypeName.DOUBLE)
+            || arg.getType().getSqlTypeName() != SqlTypeName.DOUBLE
+                && !SqlTypeFamily.EXACT_NUMERIC.contains(arg.getType()))
         || NativeConfig.allowsIncompatible(call.getOperator().getName())) return 0;
     if (call.getOperator() == FlinkSqlOperatorTable.EXP && arguments.size() == 1)
       return CertifiedOp.ARM_EXP;

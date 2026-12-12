@@ -796,7 +796,27 @@ pub(crate) fn build_expr(
             }
             if kind == ExpressionKind::CertifiedBuiltin && id == -1 {
                 if let Some(function) = crate::flink_functions::verified_arm_math(longs[arg + 2]) {
-                    return function.call(children);
+                    let args = children
+                        .into_iter()
+                        .map(|child| {
+                            use datafusion::prelude::Expr;
+                            let Expr::Column(column) = &child else {
+                                unreachable!("Arm math inputs are direct numeric columns");
+                            };
+                            match schema.field_with_name(&column.name).unwrap().data_type() {
+                                DataType::Float64 => child,
+                                DataType::Decimal128(_, _) => {
+                                    crate::flink_functions::decimal_float::function(false)
+                                        .call(vec![child])
+                                }
+                                _ => Expr::Cast(datafusion::logical_expr::Cast::new(
+                                    Box::new(child),
+                                    DataType::Float64,
+                                )),
+                            }
+                        })
+                        .collect();
+                    return function.call(args);
                 }
             }
             let mut function = JvmUdf::new(id, return_type, row_result);

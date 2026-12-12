@@ -356,6 +356,8 @@ fn main() {
             let maximum = 10_i128.pow(precision as u32) - 1;
             let decimal_truth =
                 std::env::var("SF_INTEGRAL_CORPUS").is_ok_and(|value| value == "decimal-truth");
+            let arm_decimal =
+                std::env::var("SF_INTEGRAL_CORPUS").as_deref() == Ok("arm-decimal-math");
             let epochs = (std::env::var("SF_INTEGRAL_CORPUS").as_deref() == Ok("decimal-epoch"))
                 .then(|| decimal_epoch_coefficients(precision, scale));
             let values = (0..rows).map(|row| {
@@ -363,6 +365,7 @@ fn main() {
                     return (!nullable || row % 7 != 0).then(|| values[row % values.len()]);
                 }
                 (!nullable || row % 7 != 0).then(|| match row % 17 {
+                    _ if arm_decimal => (row % 99999) as i128,
                     0 => maximum,
                     1 => -maximum,
                     2 if decimal_truth => 0,

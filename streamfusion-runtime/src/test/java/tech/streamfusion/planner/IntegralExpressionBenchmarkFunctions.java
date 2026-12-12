@@ -298,6 +298,9 @@ public final class IntegralExpressionBenchmarkFunctions {
         String[] decimal = type.substring(8, type.length() - 1).split(",");
         int precision = Integer.parseInt(decimal[0]);
         int scale = Integer.parseInt(decimal[1]);
+        if ("arm-decimal-math".equals(System.getenv("SF_INTEGRAL_CORPUS"))) {
+          return DecimalData.fromBigDecimal(BigDecimal.valueOf(row % 99999, scale), precision, scale);
+        }
         if ("decimal-epoch".equals(System.getenv("SF_INTEGRAL_CORPUS"))) {
           var values = decimalEpochCoefficients(precision, scale);
           return DecimalData.fromBigDecimal(new BigDecimal(values.get(row % values.size()), scale),

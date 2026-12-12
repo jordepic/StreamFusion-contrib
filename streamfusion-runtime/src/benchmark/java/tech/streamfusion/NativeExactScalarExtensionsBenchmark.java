@@ -21,6 +21,7 @@ class NativeExactScalarExtensionsBenchmark {
         new String[] {"json_constructor", "JSON_ARRAY(JSON_OBJECT('x' VALUE d),JSON_ARRAY(id))"},
         new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"},
         new String[] {"arm_math", "EXP(x),TAN(x),POWER(x,y),LOG10(x),LOG(x,y)"},
+        new String[] {"arm_decimal_math", "EXP(d),TAN(d),POWER(d,y),LOG10(d),LOG(d,y)"},
         new String[] {"raw_json", "JSON_ARRAY(JSON(document))"},
         new String[] {"runtime_json_path", "JSON_VALUE(document,s)"});
     String selection = System.getProperty("native.scalar.cases");
@@ -29,7 +30,7 @@ class NativeExactScalarExtensionsBenchmark {
       if (selection != null && !List.of(selection.split(",")).contains(entry[0])) continue;
       boolean rawJson = entry[0].equals("raw_json");
       boolean runtimePath = entry[0].equals("runtime_json_path");
-      if ((rawJson || runtimePath) && selection == null) continue;
+      if ((rawJson || runtimePath || entry[0].equals("arm_decimal_math")) && selection == null) continue;
       BasicTypeBenchmark.run(entry[0], "SELECT " + entry[1] + " FROM src",
           false, false, "NativeCalc", type, index -> {
             double x = (index % 2001 - 1000) / 1000.0;

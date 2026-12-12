@@ -1219,8 +1219,10 @@ infinity. [OpenJDK x86 pow stub](https://github.com/openjdk/jdk17u/blob/master/s
 SIN and COS use the selected Flink line's generated evaluation for the worker's
 floating-point output.
 
-Direct EXP, TAN, COT, POWER, LN, LOG, LOG10 and LOG2 over DOUBLE columns use compatible Rust kernels on
-macOS or Linux Arm workers running Temurin 11.0.28+6 or 17.0.17+10. These workers skip JVM
+Direct EXP, TAN, COT, POWER, LN, LOG, LOG10 and LOG2 over DOUBLE, integer and DECIMAL
+columns use compatible Rust kernels on macOS or Linux Arm workers running Temurin
+11.0.28+6 or 17.0.17+10. Integer inputs widen to DOUBLE and DECIMAL inputs use the
+released compact or wide decimal conversion. These workers skip JVM
 evaluator registration for the expressions. The plan carries Flink's evaluator for other
 worker profiles. POWER preserves the released NaN results for unit bases with infinite
 exponents and for 1 with a NaN exponent.
