@@ -794,6 +794,11 @@ pub(crate) fn build_expr(
                 return crate::flink_functions::byte_string_text::blank_function(DataType::Utf8)
                     .call(children);
             }
+            if kind == ExpressionKind::CertifiedBuiltin && id == -1 {
+                if let Some(function) = crate::flink_functions::verified_arm_math(longs[arg + 2]) {
+                    return function.call(children);
+                }
+            }
             let mut function = JvmUdf::new(id, return_type, row_result);
             if kind == ExpressionKind::CertifiedBuiltin
                 && longs[arg + 2] == certified_op::HALF_POWER

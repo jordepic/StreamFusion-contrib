@@ -19,7 +19,8 @@ class NativeExactScalarExtensionsBenchmark {
         new String[] {"float_cast", "TRY_CAST(s AS DOUBLE),CAST(x AS CHAR(18)),TRY_CAST(y AS DECIMAL(18,6))"},
         new String[] {"json_selection", "JSON_QUERY(document,'$.a[0,3,1]' WITH UNCONDITIONAL ARRAY WRAPPER)"},
         new String[] {"json_constructor", "JSON_ARRAY(JSON_OBJECT('x' VALUE d),JSON_ARRAY(id))"},
-        new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"});
+        new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"},
+        new String[] {"arm_math", "EXP(x),TAN(x),POWER(x,y),LOG10(x),LOG(x,y)"});
     String selection = System.getProperty("native.scalar.cases");
     for (String[] entry : cases) {
       if (selection != null && !List.of(selection.split(",")).contains(entry[0])) continue;

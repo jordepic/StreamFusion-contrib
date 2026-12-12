@@ -458,6 +458,15 @@ public final class Native {
         && "OpenJDK 64-Bit Server VM".equals(System.getProperty("java.vm.name"));
   }
 
+  private static native boolean armMathWorker();
+
+  public static boolean hasVerifiedArmMath() {
+    String version = System.getProperty("java.vendor.version");
+    return ("Temurin-11.0.28+6".equals(version) || "Temurin-17.0.17+10".equals(version))
+        && "OpenJDK 64-Bit Server VM".equals(System.getProperty("java.vm.name"))
+        && armMathWorker();
+  }
+
   /**
    * {@code System.loadLibrary} above searches java.library.path before the bundled JAR resource, so
    * a leftover library from another StreamFusion release would silently win; its snapshot and plan

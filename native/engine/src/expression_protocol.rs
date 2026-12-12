@@ -197,6 +197,14 @@ pub(crate) mod certified_op {
     pub(crate) const ROUND_INTEGER: i64 = 29;
     pub(crate) const TRUNCATE_INTEGER: i64 = 30;
     pub(crate) const HALF_POWER: i64 = 31;
+    pub(crate) const ARM_EXP: i64 = 32;
+    pub(crate) const ARM_TAN: i64 = 33;
+    pub(crate) const ARM_POWER: i64 = 34;
+    pub(crate) const ARM_LN: i64 = 35;
+    pub(crate) const ARM_LOG10: i64 = 36;
+    pub(crate) const ARM_LOG2: i64 = 37;
+    pub(crate) const ARM_LOG: i64 = 38;
+    pub(crate) const ARM_COT: i64 = 39;
 }
 
 #[allow(dead_code)]

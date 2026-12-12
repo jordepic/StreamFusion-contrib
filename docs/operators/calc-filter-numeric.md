@@ -1196,8 +1196,8 @@ used to gate now runs host-exact through the cast upcall above.
 
 ## POWER and SQRT {#power-and-sqrt}
 
-`POWER` (including Flink's lowering of `SQRT`) runs inside native Calc by default through
-Flink-generated JVM code in the existing batch UDF bridge. The resolved primitive/DECIMAL
+`POWER` (including Flink's lowering of `SQRT`) can use Flink-generated JVM code in the
+existing batch UDF bridge when the native profiles below exclude its signature. The resolved primitive/DECIMAL
 overload uses Flink's own conversion and `Math.pow`, preserving exact deterministic results,
 signed zeros, NaN, infinities, overflow/underflow and NULL propagation. Nested powers can fuse
 into one generated expression. The surrounding operator remains columnar; the power operation
@@ -1216,9 +1216,20 @@ infinity. [OpenJDK x86 pow stub](https://github.com/openjdk/jdk17u/blob/master/s
 
 ## Exact floating math {#exact-floating-math}
 
-EXP, LN, LOG10, SIN, COS, TAN, COT, LOG and LOG2 run through
-the selected Flink line's generated evaluation. The native Calc preserves released
-numeric coercions and the host's floating-point output.
+SIN and COS use the selected Flink line's generated evaluation for the worker's
+floating-point output.
+
+Direct EXP, TAN, COT, POWER, LN, LOG, LOG10 and LOG2 over DOUBLE columns use compatible Rust kernels on
+macOS or Linux Arm workers running Temurin 11.0.28+6 or 17.0.17+10. These workers skip JVM
+evaluator registration for the expressions. The plan carries Flink's evaluator for other
+worker profiles. POWER preserves the released NaN results for unit bases with infinite
+exponents and for 1 with a NaN exponent.
+
+The Arm comparison used 200,000 seeded pairs and 650,000 edge-biased pairs, including signed
+zero, subnormals, inputs close to pi/2, overflow, and fractional or integer exponents.
+EXP, TAN, LN and LOG10 matched exactly. POWER matched after applying the unit-base special cases.
+LOG, LOG2 and COT use the released divisions over these qualified kernels.
+Linux and macOS used the same seeded corpus. Linux x86-64 reproduced the platform differences.
 
 Direct numeric DEGREES and RADIANS use the JDK's rounded constant and one double
 multiply. Direct ASIN, ACOS, ATAN and ATAN2 use fdlibm-derived Rust kernels with
@@ -1240,8 +1251,8 @@ differed on 226 x86-64 inputs, so that exponent uses released evaluation.
 
 The same Temurin 17.0.17 input corpus also produced architecture-dependent
 results for general EXP, LN, LOG10, SIN, COS, TAN and POWER. Differences
-ranged from 3,328 LN values to 13,417 SIN values in 200,000 samples. Those
-signatures use the worker's Flink evaluation.
+ranged from 3,328 LN values to 13,417 SIN values in 200,000 samples. The x86-64
+worker retains Flink evaluation for these signatures.
 [Temurin 17.0.17+10 release](https://github.com/adoptium/temurin17-binaries/releases/tag/jdk-17.0.17%2B10).
 
 FLOAT and DOUBLE ROUND and TRUNCATE use the released decimal conversions on

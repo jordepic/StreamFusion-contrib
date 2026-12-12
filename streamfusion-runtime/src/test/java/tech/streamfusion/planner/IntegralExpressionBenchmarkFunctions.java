@@ -73,7 +73,7 @@ public final class IntegralExpressionBenchmarkFunctions {
     String declaration = ("plain-timestamp".equals(System.getenv("SF_INTEGRAL_CORPUS"))
         ? type.replace("TIMESTAMP_LTZ(", "TIMESTAMP(") : type) + (nullable ? "" : " NOT NULL");
     String secondary = System.getProperty("sf.integral.secondaryType", "");
-    if (!secondary.isEmpty() && !List.of("TINYINT", "SMALLINT", "INT", "BIGINT", "VARCHAR(4096)").contains(secondary))
+    if (!secondary.isEmpty() && !List.of("TINYINT", "SMALLINT", "INT", "BIGINT", "DOUBLE", "VARCHAR(4096)").contains(secondary))
       throw new IllegalArgumentException("Unsupported secondary input " + secondary);
     String secondaryDeclaration = secondary + (nullable ? "" : " NOT NULL");
     if (javaStrings) {
@@ -170,7 +170,8 @@ public final class IntegralExpressionBenchmarkFunctions {
           Map.of("fallback", true, "reason", fallbackReason));
     }
     boolean previousNative = Boolean.getBoolean("sf.integral.previousNative");
-    if ((previous && !previousNative) == encoded.jvmFunctionCalls().isEmpty())
+    boolean workerArmMath = Boolean.getBoolean("sf.integral.workerArmMath");
+    if (!workerArmMath && (previous && !previousNative) == encoded.jvmFunctionCalls().isEmpty())
       throw new IllegalStateException("Unexpected encoder route: " + encoded.jvmFunctionCalls());
     if (!previous && encoded.nativeFunctionCalls().isEmpty())
       throw new IllegalStateException("Expected the intended native function before constant folding");
@@ -182,6 +183,18 @@ public final class IntegralExpressionBenchmarkFunctions {
     binding = encoded.udfBinding();
     long[] constants = binding.bind(encoded.longs(), context);
     int[] payload = encoded.payload().clone();
+    if (workerArmMath) {
+      int[] kinds = encoded.kinds();
+      int certified = 0;
+      for (int i = 0; i < kinds.length; i++) {
+        if (kinds[i] != tech.streamfusion.planner.common.ExpressionKind.CERTIFIED_BUILTIN.code()) continue;
+        if (constants[payload[i]] != -1L)
+          throw new IllegalStateException("Expected native evaluation without registering a math evaluator");
+        certified++;
+      }
+      if (certified != outputTypes.length)
+        throw new IllegalStateException("Expected a verified native math route for every projection");
+    }
     if (javaStrings) {
       int caseKind = tech.streamfusion.planner.common.ExpressionKind.REPRESENTED_STRING_CASE.code();
       int caseSelectKind = tech.streamfusion.planner.common.ExpressionKind.REPRESENTED_STRING_CASE_SELECT.code();

@@ -156,6 +156,10 @@ fn main() {
         "-Dsf.integral.wholeCalc={}",
         std::env::var("SF_INTEGRAL_WHOLE_CALC").is_ok()
     );
+    let worker_arm_math_option = format!(
+        "-Dsf.integral.workerArmMath={}",
+        std::env::var("SF_INTEGRAL_WORKER_ARM_MATH").is_ok()
+    );
     let secondary = std::env::var("SF_INTEGRAL_SECONDARY_TYPE").unwrap_or_default();
     let secondary_option = format!("-Dsf.integral.secondaryType={secondary}");
     let legacy_option = format!(
@@ -178,6 +182,7 @@ fn main() {
         .option(&previous_native_option)
         .option(&expression_option)
         .option(&whole_calc_option)
+        .option(&worker_arm_math_option)
         .option(&secondary_option)
         .option(&legacy_option)
         .option("-Xmx1g")
@@ -388,6 +393,11 @@ fn main() {
             "SMALLINT" => Arc::new(Int16Array::from_iter(values.map(|v| v.map(|v| v as i16)))),
             "INT" => Arc::new(Int32Array::from_iter(values.map(|v| v.map(|v| v as i32)))),
             "BIGINT" => Arc::new(Int64Array::from_iter(values)),
+            "DOUBLE" => {
+                Arc::new(Float64Array::from_iter((0..rows).map(|i| {
+                    (!nullable || i % 11 != 0).then(|| double_value(i + 3))
+                })))
+            }
             "VARCHAR(4096)" => {
                 let corpus = std::env::var("SF_INTEGRAL_CORPUS").unwrap_or_default();
                 Arc::new(StringArray::from_iter((0..rows).map(|row| {

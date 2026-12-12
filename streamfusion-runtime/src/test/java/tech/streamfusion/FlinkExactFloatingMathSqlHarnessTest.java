@@ -15,10 +15,12 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.types.Row;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tech.streamfusion.operator.NativeUdf;
 import tech.streamfusion.planner.NativePlanner;
 import tech.streamfusion.runtime.common.NativeParity;
 
@@ -126,6 +128,40 @@ class FlinkExactFloatingMathSqlHarnessTest {
             fn ->
                 Stream.of("DOUBLE", "FLOAT", "BIGINT", "DECIMAL(20,6)")
                     .map(type -> Arguments.of(fn, type)));
+  }
+
+  @Test
+  void workerQualifiedMathKeepsTheReleasedRuntimeResults() throws Exception {
+    String sql = "SELECT id,EXP(x),TAN(x),COT(x),POWER(x,y),LN(x),LOG10(x),LOG2(x),LOG(x,y) FROM src";
+    var table = input(true);
+    var scan = NativePlanner.install(table);
+    assertTrue(table.explainSql(sql).contains("NativeCalc"));
+    for (String name : List.of("EXP", "TAN", "COT", "POWER", "LN", "LOG10", "LOG2", "LOG")) {
+      assertTrue(scan.functionExecutions().stream().anyMatch(route ->
+          route.contains("native=[") && route.split("jvm=\\[", 2)[0].contains(name)),
+          scan.explainSummary());
+    }
+    compare(() -> input(true), sql);
+  }
+
+  @Test
+  void qualifiedArmWorkersDoNotRegisterTheMathEvaluator() throws Exception {
+    var function = new ArmMathFallback();
+    var descriptor = NativeUdf.Descriptor.forArmMathFallback(function,
+        ArmMathFallback.class.getMethod("eval", Double.class),
+        new int[] {NativeUdf.TYPE_DOUBLE}, NativeUdf.TYPE_DOUBLE);
+    var binding = new NativeUdf.Binding(new NativeUdf.Descriptor[] {descriptor}, new int[] {0});
+    try {
+      assertEquals(Native.hasVerifiedArmMath(), binding.bind(new long[] {0})[0] == -1L);
+    } finally {
+      binding.unbind();
+    }
+  }
+
+  public static final class ArmMathFallback extends org.apache.flink.table.functions.ScalarFunction {
+    public Double eval(Double input) {
+      return input;
+    }
   }
 
   @ParameterizedTest

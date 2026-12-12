@@ -1606,6 +1606,38 @@
     {
       "name": "HALF_POWER",
       "code": 31
+    },
+    {
+      "name": "ARM_EXP",
+      "code": 32
+    },
+    {
+      "name": "ARM_TAN",
+      "code": 33
+    },
+    {
+      "name": "ARM_POWER",
+      "code": 34
+    },
+    {
+      "name": "ARM_LN",
+      "code": 35
+    },
+    {
+      "name": "ARM_LOG10",
+      "code": 36
+    },
+    {
+      "name": "ARM_LOG2",
+      "code": 37
+    },
+    {
+      "name": "ARM_LOG",
+      "code": 38
+    },
+    {
+      "name": "ARM_COT",
+      "code": 39
     }
   ]
 }

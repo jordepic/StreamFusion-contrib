@@ -35,4 +35,12 @@ public final class CertifiedOp {
   public static final int ROUND_INTEGER = 29;
   public static final int TRUNCATE_INTEGER = 30;
   public static final int HALF_POWER = 31;
+  public static final int ARM_EXP = 32;
+  public static final int ARM_TAN = 33;
+  public static final int ARM_POWER = 34;
+  public static final int ARM_LN = 35;
+  public static final int ARM_LOG10 = 36;
+  public static final int ARM_LOG2 = 37;
+  public static final int ARM_LOG = 38;
+  public static final int ARM_COT = 39;
 }

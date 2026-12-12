@@ -5371,10 +5371,13 @@ final class RexExpression implements EncodedExpression {
     for (org.apache.flink.table.functions.ScalarFunction dependency : function.functions()) {
       if (!claimUdfEvaluation(dependency)) return false;
     }
-    int localIndex =
-        addUdf(
-            tech.streamfusion.operator.NativeUdf.Descriptor.forFunction(
-                function, eval, codes.stream().mapToInt(Integer::intValue).toArray(), returnCode));
+    int armMath = certifiedArmMath(call, arguments);
+    if (armMath != 0) nativeFunctionCalls.add(call.getOperator().getName());
+    int[] inputCodes = codes.stream().mapToInt(Integer::intValue).toArray();
+    var descriptor = armMath == 0
+        ? tech.streamfusion.operator.NativeUdf.Descriptor.forFunction(function, eval, inputCodes, returnCode)
+        : tech.streamfusion.operator.NativeUdf.Descriptor.forArmMathFallback(function, eval, inputCodes, returnCode);
+    int localIndex = addUdf(descriptor);
     RexCall decimalRoundText = call == projectionRoot
         ? FlinkExpressionGenerator.decimalRoundingTextCall(expression) : null;
     RexCall decimalRoundCast = call == projectionRoot
@@ -5390,7 +5393,7 @@ final class RexExpression implements EncodedExpression {
                 ((RexCall) expression).getOperands().get(0).getType(), call.getType());
     boolean halfPower = directHalfPower(call);
     if (halfPower) nativeFunctionCalls.add("POWER");
-    int kind = halfPower || originalStrings ? KIND_CERTIFIED_BUILTIN : KIND_UDF;
+    int kind = halfPower || armMath != 0 || originalStrings ? KIND_CERTIFIED_BUILTIN : KIND_UDF;
     if (decimalRoundText != null) {
       kind = KIND_DECIMAL_ROUND_TEXT;
     } else if (decimalRoundCast != null) {
@@ -5410,6 +5413,8 @@ final class RexExpression implements EncodedExpression {
               : 0L);
     } else if (halfPower) {
       writer.appendLong(CertifiedOp.HALF_POWER);
+    } else if (armMath != 0) {
+      writer.appendLong(armMath);
     } else if (!numericCast && originalStrings) {
       // Operation zero retains the exact evaluator and original string caches without a Rust shortcut.
       writer.appendLong(0L);
@@ -5424,6 +5429,31 @@ final class RexExpression implements EncodedExpression {
       }
     }
     return true;
+  }
+
+  private static int certifiedArmMath(RexCall call, List<RexNode> arguments) {
+    // The worker receives the same DOUBLE operands in the same order as Flink's evaluator.
+    if (!arguments.equals(call.getOperands()) || call.getType().getSqlTypeName() != SqlTypeName.DOUBLE
+        || arguments.stream().anyMatch(arg -> !(arg instanceof RexInputRef)
+            || arg.getType().getSqlTypeName() != SqlTypeName.DOUBLE)
+        || NativeConfig.allowsIncompatible(call.getOperator().getName())) return 0;
+    if (call.getOperator() == FlinkSqlOperatorTable.EXP && arguments.size() == 1)
+      return CertifiedOp.ARM_EXP;
+    if (call.getOperator() == FlinkSqlOperatorTable.TAN && arguments.size() == 1)
+      return CertifiedOp.ARM_TAN;
+    if (call.getOperator() == FlinkSqlOperatorTable.COT && arguments.size() == 1)
+      return CertifiedOp.ARM_COT;
+    if (call.getOperator() == SqlStdOperatorTable.POWER && arguments.size() == 2)
+      return CertifiedOp.ARM_POWER;
+    if ((call.getOperator() == FlinkSqlOperatorTable.LN || call.getOperator() == FlinkSqlOperatorTable.LOG)
+        && arguments.size() == 1) return CertifiedOp.ARM_LN;
+    if (call.getOperator() == FlinkSqlOperatorTable.LOG10 && arguments.size() == 1)
+      return CertifiedOp.ARM_LOG10;
+    if (call.getOperator() == FlinkSqlOperatorTable.LOG2 && arguments.size() == 1)
+      return CertifiedOp.ARM_LOG2;
+    if (call.getOperator() == FlinkSqlOperatorTable.LOG && arguments.size() == 2)
+      return CertifiedOp.ARM_LOG;
+    return 0;
   }
 
   private static boolean isJvmKind(int kind) {

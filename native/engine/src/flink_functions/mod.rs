@@ -29,6 +29,7 @@ pub(crate) mod floating_text;
 pub(crate) mod from_unixtime;
 mod integral_round;
 mod jdk_hyperbolic;
+mod jdk_log;
 pub(crate) mod json_quote;
 pub(crate) mod json_unquote;
 pub(crate) mod left;
@@ -445,6 +446,54 @@ fn exact_double_unary(name: &str, compute: fn(f64) -> f64) -> ScalarUDF {
             vec![],
         )),
     )
+}
+
+pub(crate) fn verified_arm_math(certificate: i64) -> Option<ScalarUDF> {
+    use crate::expression_protocol::certified_op;
+    Some(match certificate {
+        certified_op::ARM_EXP => exact_double_unary("flink_arm_exp", libm::exp),
+        certified_op::ARM_TAN => exact_double_unary("flink_arm_tan", libm::tan),
+        certified_op::ARM_COT => {
+            exact_double_unary("flink_arm_cot", |value| 1.0 / libm::tan(value))
+        }
+        certified_op::ARM_LN => exact_double_unary("flink_arm_ln", jdk_log::ln),
+        certified_op::ARM_LOG10 => exact_double_unary("flink_arm_log10", jdk_log::log10),
+        certified_op::ARM_LOG2 => exact_double_unary("flink_arm_log2", |value| {
+            jdk_log::ln(value) / std::f64::consts::LN_2
+        }),
+        certified_op::ARM_POWER => udf(
+            "flink_arm_power",
+            vec![DataType::Float64; 2],
+            DataType::Float64,
+            |args| {
+                arm_math_binary(args, |base, exponent| {
+                    if base.abs() == 1.0 && exponent.is_infinite()
+                        || base == 1.0 && exponent.is_nan()
+                    {
+                        f64::NAN
+                    } else {
+                        libm::pow(base, exponent)
+                    }
+                })
+            },
+        ),
+        certified_op::ARM_LOG => udf(
+            "flink_arm_log",
+            vec![DataType::Float64; 2],
+            DataType::Float64,
+            |args| arm_math_binary(args, |base, value| jdk_log::ln(value) / jdk_log::ln(base)),
+        ),
+        _ => return None,
+    })
+}
+
+fn arm_math_binary(args: &[ArrayRef], compute: fn(f64, f64) -> f64) -> Result<ArrayRef> {
+    use arrow::compute::kernels::arity::binary;
+    use datafusion::common::cast::as_float64_array;
+    let left = as_float64_array(&args[0])?;
+    let right = as_float64_array(&args[1])?;
+    let output: arrow::array::Float64Array = binary(left, right, compute)?;
+    Ok(Arc::new(output))
 }
 
 fn exact_atan2(y: f64, x: f64) -> f64 {
