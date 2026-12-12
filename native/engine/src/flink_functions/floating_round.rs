@@ -56,6 +56,52 @@ fn decimal_double(coefficient: i128, scale: i32, buffer: &mut String) -> f64 {
         .expect("valid rounded decimal")
 }
 
+fn decimal_float(coefficient: i128, scale: i32, buffer: &mut String) -> f32 {
+    let rounded = decimal_double(coefficient, scale, buffer);
+    let lower = rounded.next_down() as f32;
+    let upper = rounded.next_up() as f32;
+    if lower.to_bits() == upper.to_bits() {
+        return lower;
+    }
+    decimal_text(coefficient, scale, buffer)
+        .parse()
+        .expect("valid rounded decimal")
+}
+
+fn bounded_coefficient(value: f64, position: i32, truncate: bool) -> Option<(i128, i32)> {
+    if !value.is_finite() || truncate && value.abs() >= 1e19 {
+        return None;
+    }
+    let scale = if truncate { position.min(18) } else { position };
+    if scale.unsigned_abs() > 22 {
+        return None;
+    }
+    let factor = POWERS_OF_TEN[scale.unsigned_abs() as usize] as f64;
+    // A round-tripping BigDecimal lies between the adjacent doubles. Flink
+    // TRUNCATE first rounds to scale 18, which can shift it by half a unit.
+    let mut lower = value.next_down();
+    let mut upper = value.next_up();
+    if truncate {
+        lower = (lower - 0.5e-18).next_down();
+        upper = (upper + 0.5e-18).next_up();
+    }
+    let rescale = |value: f64| {
+        if scale < 0 {
+            value / factor
+        } else {
+            value * factor
+        }
+    };
+    let lower = rescale(lower).next_down();
+    let upper = rescale(upper).next_up();
+    if lower.abs().max(upper.abs()) >= (1_u64 << 52) as f64 {
+        return None;
+    }
+    let rounding = if truncate { f64::trunc } else { f64::round };
+    let lower = rounding(lower);
+    (lower == rounding(upper)).then_some((lower as i128, scale))
+}
+
 pub(crate) fn function(position: Option<i32>, truncate: bool, enhanced_npe: bool) -> ScalarUDF {
     ScalarUDF::new_from_impl(FloatingRound::new(position, truncate, enhanced_npe))
 }
@@ -117,6 +163,13 @@ impl FloatingRound {
         from_decimal: impl FnOnce(i128, i32, &mut String) -> T,
         from_double: impl FnOnce(f64) -> T,
     ) -> Result<T> {
+        if let Some((coefficient, scale)) = bounded_coefficient(value, position, self.truncate) {
+            return Ok(if self.truncate {
+                from_double(decimal_double(coefficient, scale, buffer))
+            } else {
+                from_decimal(coefficient, scale, buffer)
+            });
+        }
         // The released FLOAT helpers widen to double before BigDecimal.valueOf.
         let (coefficient, scale) = jdk_double_decimal_parts(value)
             .ok_or_else(|| super::floating_text::nonfinite_decimal(value))?;
@@ -185,11 +238,7 @@ impl FloatingRound {
                                 position,
                                 &mut buffer,
                                 value,
-                                |value, scale, buffer| {
-                                    decimal_text(value, scale, buffer)
-                                        .parse()
-                                        .expect("valid rounded decimal")
-                                },
+                                decimal_float,
                                 |value| value as f32,
                             )
                         })
@@ -270,4 +319,16 @@ fn certified_scales_admit_integer_columns_and_preserve_unverified_scales() {
     assert_eq!(output.as_ref(), &Float64Array::from(vec![1.25]));
     let positions: ArrayRef = Arc::new(Int32Array::from(vec![i32::MIN]));
     assert!(certified(&[input, positions], true, false).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_rounding_keeps_midpoints_and_truncation_carries_on_the_decimal_path() {
+    assert_eq!(bounded_coefficient(2.6749, 2, false), Some((267, 2)));
+    assert_eq!(bounded_coefficient(2.675, 2, false), None);
+    assert_eq!(bounded_coefficient(-1.2999, 2, true), Some((-129, 2)));
+    assert_eq!(bounded_coefficient(5e-19, 18, true), None);
+    assert_eq!(bounded_coefficient(1e20, -4, true), None);
+    assert_eq!(bounded_coefficient(-0.0, -6, false), Some((0, -6)));
+    assert_eq!(bounded_coefficient(f64::NAN, 0, false), None);
 }
