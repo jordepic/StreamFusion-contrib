@@ -312,6 +312,40 @@ prepared runs use the same two character columns and batch sizes as
 JSON_VALUE with `SF_INTEGRAL_CORPUS=json-runtime-query` and
 `SF_INTEGRAL_EXPRESSION='JSON_QUERY(v,n)'`.
 
+### Numeric path filters in JSON_QUERY
+
+Both fixtures select objects from an array using a numeric member and an INT
+literal. The static fixture uses `$.a[?(@.z > 0)]`. The runtime fixture rotates
+through all four supported comparisons, strict and lax modes, and a missing
+parent. Rows also contain negative numbers and numeric-looking strings. The
+preceding build, `01dd74b417`, calls the generated Flink evaluator for these
+paths. The candidate, `d4707fbef4`, uses Rust after parsing the terminal filter.
+Flink 2.2.1 and Temurin 17.0.17+10 ran on the same Apple M4 host with
+release+mimalloc.
+
+| Boundary | Path | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | Literal | 1.782 | 1.844 | 1.606 | 1.013 |
+| Complete job, 1,000,000 rows (s) | Runtime | 1.773 | 2.009 | 1.719 | 1.225 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | Literal | 9.236 | 27.562 | 10.415 | 4.118 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | Runtime | 9.597 | 19.041 | 12.176 | 3.071 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | Literal | 66.525 | 74.772 | 65.060 | 22.070 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | Runtime | 62.810 | 66.931 | 62.257 | 19.506 |
+
+Prepared runs compare the same checksums in both cohorts and retain seven
+warmups and seven alternating trials. The literal path has no registered
+evaluator. The runtime path carries the generated evaluator for unqualified
+batches and has a Rust test that runs the qualified filter without it.
+Complete jobs retain both row/Arrow transposes with one warmup and three
+alternating trials. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=json_numeric_filter,runtime_json_numeric_filter`
+for the complete jobs. The prepared runs use `VARCHAR(4096)` input,
+`SF_INTEGRAL_CORPUS=json-numeric-filter`, and
+`SF_INTEGRAL_EXPRESSION="JSON_QUERY(v,'$.a[?(@.z > 0)]')"` for the literal
+path. For the column path use a secondary `VARCHAR(4096)` field and
+`SF_INTEGRAL_EXPRESSION='JSON_QUERY(v,n)'`.
+
 ## Published section links
 
 Existing bookmarks remain valid. Follow a section to its topic page.
