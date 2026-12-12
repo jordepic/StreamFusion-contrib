@@ -1405,10 +1405,12 @@ and unpaired surrogates fall back. Quoted `'*'` is an ordinary member name,
 not a wildcard.
 
 A final VARCHAR projection of `JSON_VALUE(s, p)` with direct character columns
-and NULL policies can evaluate runtime paths in Rust. It accepts root, ordinary
-ASCII dot members, signed array indexes of up to nine digits and lowercase strict/lax
-mode prefixes.
-The batch uses the same lookup and scalar conversion as the literal-path kernel.
+and NULL policies can evaluate runtime paths in Rust. It accepts the root, ASCII
+identifier members in dot or bracket notation, signed array indexes of up to nine
+digits, bracket wildcards and index unions, and lowercase strict/lax mode prefixes.
+Terminal `length()` and `size()` return the array length or count of distinct object
+keys as text. The other selectors use the same scalar result policy as the literal-path
+kernel.
 It retains Flink's evaluator for unverified path syntax and documents outside
 the short ASCII subset. A compatible runtime-path projection can share its Calc
 with projections that do not consume the Jackson token buffer. Multiple readers

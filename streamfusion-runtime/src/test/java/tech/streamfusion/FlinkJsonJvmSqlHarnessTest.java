@@ -63,6 +63,16 @@ class FlinkJsonJvmSqlHarnessTest {
   }
 
   @Test
+  void runtimeValueLengthAndSizeMatchReleasedScalarResults() throws Exception {
+    String sql = "SELECT id, JSON_VALUE(s, p) FROM inputs";
+    var plan = tech.streamfusion.planner.NativePlanner.explain(runtimeValueSizePaths(), sql);
+    assertTrue(plan.contains("nativeFunctions=[JSON_VALUE]"), plan);
+    assertTrue(plan.contains("jvmFunctions=[JSON_VALUE]"), plan);
+    NativeFailureParity.run(FlinkJsonJvmSqlHarnessTest::runtimeValueSizePaths, sql)
+        .assertSuccess(NativeFailureParity.Route.NATIVE);
+  }
+
+  @Test
   void definiteRuntimeQueryPathsUseNativeCalcWithAGeneratedFallback() throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(
         tech.streamfusion.compat.FlinkTestCapabilities.DYNAMIC_JSON_QUERY);
@@ -329,6 +339,11 @@ class FlinkJsonJvmSqlHarnessTest {
   private static TableEnvironment numericRuntimePaths() {
     return dynamicPaths(null, "$.a[?(@.x > 0)]", "$.a[?(@.x <= -1)]", "$.a[?(@.x>=1)]",
         "$.a[?(@.x<0)]", "$.a");
+  }
+
+  private static TableEnvironment runtimeValueSizePaths() {
+    return dynamicPaths(null, "$.length()", "$.a.length()", "$.a.size()", "$.a[0].size()",
+        "$.x.size()", "$.a[*].x", "$.a[0,1].x", "$['a'][0][\"x\"]");
   }
 
   private static TableEnvironment terminalRuntimePaths() {

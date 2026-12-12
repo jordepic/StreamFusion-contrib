@@ -315,6 +315,17 @@ impl Filter {
     }
 }
 
+pub(super) fn container_size(raw: &str, legacy: bool) -> Option<usize> {
+    let mut parser = TreeParser {
+        raw,
+        position: 0,
+        legacy,
+        nodes: Vec::with_capacity(32),
+    };
+    let root = parser.value(0);
+    parser.child_count(root)
+}
+
 pub(crate) enum SelectionWrite {
     Written,
     FilterError,
@@ -334,6 +345,11 @@ pub(crate) fn write_selection(
         nodes: Vec::with_capacity(32),
     };
     let root = parser.value(0);
+    if matches!(selection, Selection::Length) {
+        let size = parser.child_count(root).ok_or(fmt::Error)?;
+        write!(out, "[{size}]")?;
+        return Ok(SelectionWrite::Written);
+    }
     let (mut child, object) = match parser.nodes[root].value {
         NodeValue::Array(first) => (first, false),
         NodeValue::Object(first) => (first, true),
@@ -343,10 +359,6 @@ pub(crate) fn write_selection(
     while child != END {
         children.push(child);
         child = parser.nodes[child].next;
-    }
-    if matches!(selection, Selection::Length) {
-        write!(out, "[{}]", children.len())?;
-        return Ok(SelectionWrite::Written);
     }
     if let Selection::Members(names) = selection {
         if !object {
@@ -807,6 +819,19 @@ impl<'a> TreeParser<'a> {
         }
         self.nodes[*members.last().unwrap()].next = END;
         members[0]
+    }
+
+    fn child_count(&self, node: usize) -> Option<usize> {
+        let mut next = match self.nodes[node].value {
+            NodeValue::Array(first) | NodeValue::Object(first) => first,
+            NodeValue::Scalar(_) => return None,
+        };
+        let mut count = 0;
+        while next != END {
+            next = self.nodes[next].next;
+            count += 1;
+        }
+        Some(count)
     }
 
     fn find_members(&self, node: usize, members: &[String]) -> Option<usize> {

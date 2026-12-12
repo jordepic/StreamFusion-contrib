@@ -116,7 +116,18 @@ pub(crate) fn runtime_json_path(
             return None;
         }
         let (path, selection) = resolved.path(row).ok()??;
-        if let Some(selection) = selection {
+        if matches!(selection, Some(Selection::Length)) && !query {
+            match reader.read_selection_parent(path, document, &[]) {
+                Ok(Some(Value::CapturedContainer(raw))) => {
+                    let size = query::container_size(raw, legacy)?;
+                    let mut buffer = itoa::Buffer::new();
+                    let text = buffer.format(size);
+                    super::check_string_capacity(output.values_slice().len(), text.len()).ok()?;
+                    output.append_value(text);
+                }
+                _ => output.append_null(),
+            }
+        } else if let Some(selection) = selection {
             append_runtime_selection(&mut reader, path, selection, document, &mut output)?;
         } else if query {
             append_runtime_query(&mut reader, path, document, &mut output)?;
@@ -135,23 +146,23 @@ pub(crate) fn runtime_json_path(
 }
 
 fn runtime_projection_path(path: &str, query: bool) -> Option<(Path<'_>, Option<Selection>)> {
-    if let Some(definite) = runtime_definite_path(path) {
-        return Some((definite, None));
+    if let Some(path) = runtime_ascii_path(path, !query) {
+        return Some((path, None));
+    }
+    if let Some(prefix) = path
+        .strip_suffix(".length()")
+        .or_else(|| path.strip_suffix(".size()"))
+    {
+        return Some((runtime_ascii_path(prefix, false)?, Some(Selection::Length)));
     }
     if !query {
         return None;
     }
     if let Some((prefix, names)) = runtime_member_union(path) {
         return Some((
-            runtime_definite_path(prefix)?,
+            runtime_ascii_path(prefix, false)?,
             Some(Selection::Members(names)),
         ));
-    }
-    if let Some(prefix) = path
-        .strip_suffix(".length()")
-        .or_else(|| path.strip_suffix(".size()"))
-    {
-        return Some((runtime_definite_path(prefix)?, Some(Selection::Length)));
     }
     let (prefix, selection) = Selection::split(path);
     let selection = selection?;
@@ -162,7 +173,9 @@ fn runtime_projection_path(path: &str, query: bool) -> Option<(Path<'_>, Option<
         | Selection::Filter(_)
         | Selection::Indexes(_)
         | Selection::Slice(Some(_), _)
-        | Selection::Slice(_, Some(_)) => Some((runtime_definite_path(prefix)?, Some(selection))),
+        | Selection::Slice(_, Some(_)) => {
+            Some((runtime_ascii_path(prefix, false)?, Some(selection)))
+        }
         _ => None,
     }
 }
@@ -189,17 +202,19 @@ fn runtime_member_union(path: &str) -> Option<(&str, Vec<String>)> {
     Some((prefix, selected))
 }
 
-fn runtime_definite_path(path: &str) -> Option<Path<'_>> {
-    static DEFINITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"\A(?:(?:strict|lax) )?\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[-?(?:0|[1-9][0-9]{0,8})\])*\z",
-        )
+fn runtime_ascii_path(path: &str, branching: bool) -> Option<Path<'_>> {
+    static GRAMMAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        const NAME: &str = r"[A-Za-z_][A-Za-z0-9_]*";
+        const INDEX: &str = r"-?(?:0|[1-9][0-9]{0,8})";
+        regex::Regex::new(&format!(
+            r#"\A(?:(?:strict|lax) )?\$(?:\.{NAME}|\['{NAME}'\]|\["{NAME}"\]|\[{INDEX}(?:,{INDEX})*\]|\[\*\])*\z"#
+        ))
         .unwrap()
     });
-    if !DEFINITE.is_match(path) {
+    if !GRAMMAR.is_match(path) {
         return None;
     }
-    Path::parse(path, "13.0")
+    Path::parse(path, "13.0").filter(|path| branching || path.definite())
 }
 
 fn append_runtime_query(
@@ -403,6 +418,56 @@ fn runtime_query_member_unions_and_size_use_the_default_result_policy() {
             None,
         ])
     );
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_value_size_counts_unique_members_and_preserves_null_result_policies() {
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"a":{"n":2,"n":null,"y":3}}"#,
+        r#"{"a":[]}"#,
+        r#"{"a":[1,1,null]}"#,
+        r#"{"a":"text"}"#,
+        r#"{"a":null}"#,
+        r#"{}"#,
+        r#"{"a":[1],"malformed":[}"#,
+        r#"{"a":[{"n":5},{"n":6}]}"#,
+        r#"{"a":[{"n":5},{"n":6}]}"#,
+        r#"{"a":{"n":3}}"#,
+    ]));
+    let paths: ArrayRef = Arc::new(StringArray::from(vec![
+        "$.a.size()",
+        "lax $.a.length()",
+        "$.a.length()",
+        "$.a.size()",
+        "$.a.length()",
+        "$.a.length()",
+        "$.a.size()",
+        "$.a[*].n",
+        "lax $.a[0,1].n",
+        r#"$['a']["n"]"#,
+    ]));
+    for version in [
+        RuntimeJsonProjection::Value,
+        RuntimeJsonProjection::LegacyValue,
+    ] {
+        let actual = runtime_json_path(&[documents.clone(), paths.clone()], &[], version).unwrap();
+        assert_eq!(
+            actual.as_ref(),
+            &StringArray::from(vec![
+                Some("2"),
+                Some("0"),
+                Some("3"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("3"),
+            ])
+        );
+    }
 }
 
 /// Parse each selected path once per batch and retain its borrowed text. The
