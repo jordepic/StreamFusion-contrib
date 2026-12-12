@@ -333,6 +333,43 @@ class FlinkExactFloatingMathSqlHarnessTest {
   }
 
   @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void boundedIntegerScaleExpressionsUseNativeRounding(boolean single) throws Exception {
+    var rows = new ArrayList<Row>();
+    double[] values = {-0.0, 0.5, 1.005, -2.675, 999.5, 9.9e19, Double.MIN_VALUE};
+    for (int id = 0; id < 5003; id++) {
+      double value = values[id % values.length];
+      Object floatingValue = single ? (Object) (float) value : value;
+      Integer scale = id < 2 ? id == 0 ? Integer.MIN_VALUE : Integer.MAX_VALUE : id % 60 - 30;
+      rows.add(Row.of(id, id % 29 == 28 ? null : floatingValue, id % 17 == 16 ? null : scale));
+    }
+    FlinkBooleanStringCastSqlHarnessTest.assertRuntimeCasts(
+        "SELECT id,ROUND(v,LEAST(2,GREATEST(-2,p))),"
+            + "TRUNCATE(v,GREATEST(-4,p)),"
+            + "ROUND(v,CASE WHEN MOD(id,3)=0 THEN -5 WHEN id<7 THEN 2 ELSE NULL END) FROM src",
+        false, ROW(FIELD("id", INT()), FIELD("v", single ? FLOAT() : DOUBLE()), FIELD("p", INT())),
+        rows);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"ROUND", "TRUNCATE"})
+  void integerScaleColumnsUseTheNativeKernelAndKeepExtremeFailures(String function)
+      throws Exception {
+    String expression = function + "(x,n)";
+    var plan = NativePlanner.explain(input(false), "SELECT " + expression + " FROM src");
+    assertTrue(plan.contains("nativeFunctions=[" + function + "]"), plan);
+    assertTrue(plan.contains("jvmFunctions=[" + function + "]"), plan);
+    compare(() -> input(false), "SELECT id," + expression + " FROM src");
+    compare(() -> environment(Row.of(0, 0.0, 1.0, Integer.MIN_VALUE)),
+        "SELECT id," + expression + " FROM src");
+    var failure = NativeFailureParity.run(
+        () -> environment(Row.of(0, 1.0, 1.0, Integer.MIN_VALUE)),
+        "SELECT " + expression + " FROM src");
+    failure.assertFailure(ArithmeticException.class, "Underflow",
+        NativeFailureParity.Phase.ROW_EVALUATION, NativeFailureParity.Route.NATIVE);
+  }
+
+  @ParameterizedTest
   @MethodSource("roundingCases")
   void roundingKeepsRuntimeScalesAndNestedConsumers(String function, String type) throws Exception {
     assertFalse(Boolean.getBoolean("streamfusion.expression.ROUND.allowIncompatible"));

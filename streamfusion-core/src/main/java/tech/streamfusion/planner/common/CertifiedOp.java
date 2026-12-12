@@ -50,4 +50,7 @@ public final class CertifiedOp {
   public static final int HALF_POWER_INTEGER = 44;
   public static final int HALF_POWER_DECIMAL = 45;
   public static final int JSON_QUERY_RUNTIME_PATH = 46;
+  public static final int ROUND_FLOATING = 47;
+  public static final int TRUNCATE_FLOATING_JDK11 = 48;
+  public static final int TRUNCATE_FLOATING_JDK17 = 49;
 }

@@ -2370,7 +2370,7 @@ final class RexExpression implements EncodedExpression {
       }
     }
     Integer floatingRound = nativeFloatingRoundPosition(call);
-    boolean runtimeFloatingRound = nativeFloatingRoundRuntimePosition(call);
+    boolean runtimeFloatingRound = floatingRound == null && nativeFloatingRoundRuntimePosition(call);
     if (floatingRound != null || runtimeFloatingRound) {
       int flags = call.getOperator() == FlinkSqlOperatorTable.TRUNCATE ? 1 : 0;
       if (Runtime.version().feature() == 17) flags |= 2;
@@ -2379,6 +2379,14 @@ final class RexExpression implements EncodedExpression {
       nativeFunctionCalls.add(call.getOperator().getName());
       return emit(call.getOperands().get(0))
           && (!runtimeFloatingRound || emit(call.getOperands().get(1)));
+    }
+    if (certifiedFloatingRoundRuntimePosition(call)) {
+      int operation = call.getOperator() == FlinkSqlOperatorTable.ROUND
+          ? CertifiedOp.ROUND_FLOATING
+          : Runtime.version().feature() == 17
+              ? CertifiedOp.TRUNCATE_FLOATING_JDK17 : CertifiedOp.TRUNCATE_FLOATING_JDK11;
+      nativeFunctionCalls.add(call.getOperator().getName());
+      return emitCertifiedBuiltin(call, operation);
     }
     if (isExactDoubleTruncate(call)) return emitExactDoubleTruncate(call);
     if (nativeTemporalExtremum(call))
@@ -3776,7 +3784,8 @@ final class RexExpression implements EncodedExpression {
   private boolean mayFailOnRow(RexCall call) {
     if (ScalarCastRules.mayFailOnRow(call, legacyCastBehaviour)
         || nativeFloatingRoundPosition(call) != null
-        || nativeFloatingRoundRuntimePosition(call)) return true;
+        || nativeFloatingRoundRuntimePosition(call)
+        || certifiedFloatingRoundRuntimePosition(call)) return true;
     if (nativeFromBase64(call)) return true;
     int variant = FlinkCompat.variantJsonOperation(call.getOperator());
     if (variant == ScalarOp.PARSE_JSON

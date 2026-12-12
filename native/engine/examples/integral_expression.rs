@@ -293,21 +293,28 @@ fn main() {
             _ => panic!("Unsupported integer-expression input {element}"),
         }
     };
+    let corpus = std::env::var("SF_INTEGRAL_CORPUS").unwrap_or_default();
     let values = (0..rows).map(|i| (!nullable || i % 7 != 0).then(|| value(element, i)));
     let input: ArrayRef = match element {
         "ARRAY<INT>" | "ARRAY<VARCHAR(128)>" | "ROW<z INT,a VARCHAR(128)>" => {
             json_container_input(element, rows, nullable)
         }
         "VARCHAR(4096)" => {
-            let corpus = std::env::var("SF_INTEGRAL_CORPUS").unwrap_or_default();
             let documents: Vec<String> = (0..rows).map(|row| json_text(row, &corpus)).collect();
             Arc::new(StringArray::from_iter((0..rows).map(|i| {
                 (!nullable || i % 7 != 0).then_some(documents[i].as_str())
             })))
         }
-        "DOUBLE" => Arc::new(Float64Array::from_iter(
-            (0..rows).map(|i| (!nullable || i % 7 != 0).then(|| double_value(i))),
-        )),
+        "DOUBLE" => Arc::new(Float64Array::from_iter((0..rows).map(|i| {
+            (!nullable || i % 7 != 0).then(|| {
+                let value = double_value(i);
+                if corpus == "floating-runtime-round" && !value.is_finite() {
+                    2.675
+                } else {
+                    value
+                }
+            })
+        }))),
         "BOOLEAN" => Arc::new(BooleanArray::from_iter(
             (0..rows).map(|i| (!nullable || i % 7 != 0).then_some(i % 2 == 0)),
         )),
@@ -394,6 +401,11 @@ fn main() {
         let input: ArrayRef = match secondary.as_str() {
             "TINYINT" => Arc::new(Int8Array::from_iter(values.map(|v| v.map(|v| v as i8)))),
             "SMALLINT" => Arc::new(Int16Array::from_iter(values.map(|v| v.map(|v| v as i16)))),
+            "INT" if corpus == "floating-runtime-round" => {
+                Arc::new(Int32Array::from_iter((0..rows).map(|row| {
+                    (!nullable || row % 11 != 0).then(|| ((row + 3) % 17) as i32 - 8)
+                })))
+            }
             "INT" => Arc::new(Int32Array::from_iter(values.map(|v| v.map(|v| v as i32)))),
             "BIGINT" => Arc::new(Int64Array::from_iter(values)),
             "DOUBLE" => {
@@ -401,32 +413,27 @@ fn main() {
                     (!nullable || i % 11 != 0).then(|| double_value(i + 3))
                 })))
             }
-            "VARCHAR(4096)" => {
-                let corpus = std::env::var("SF_INTEGRAL_CORPUS").unwrap_or_default();
-                Arc::new(StringArray::from_iter((0..rows).map(|row| {
-                    (!nullable || row % 11 != 0).then(|| {
-                        if corpus == "json-runtime-path" {
-                            ["strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]"]
-                                [(row + 3) % 5]
-                                .into()
-                        } else if corpus == "json-runtime-query" {
-                            ["strict $.b", "lax $.u", "$.b", "$.missing", "$.u"][(row + 3) % 5]
-                                .into()
-                        } else if corpus == "json-numeric-filter" {
-                            [
-                                "$.a[?(@.z > 0)]",
-                                "$.a[?(@.z <= 0)]",
-                                "strict $.a[?(@.z >= 1)]",
-                                "lax $.a[?(@.z < -1)]",
-                                "$.missing[?(@.z>0)]",
-                            ][(row + 3) % 5]
-                                .into()
-                        } else {
-                            json_text(row + 3, &corpus)
-                        }
-                    })
-                })))
-            }
+            "VARCHAR(4096)" => Arc::new(StringArray::from_iter((0..rows).map(|row| {
+                (!nullable || row % 11 != 0).then(|| {
+                    if corpus == "json-runtime-path" {
+                        ["strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]"][(row + 3) % 5]
+                            .into()
+                    } else if corpus == "json-runtime-query" {
+                        ["strict $.b", "lax $.u", "$.b", "$.missing", "$.u"][(row + 3) % 5].into()
+                    } else if corpus == "json-numeric-filter" {
+                        [
+                            "$.a[?(@.z > 0)]",
+                            "$.a[?(@.z <= 0)]",
+                            "strict $.a[?(@.z >= 1)]",
+                            "lax $.a[?(@.z < -1)]",
+                            "$.missing[?(@.z>0)]",
+                        ][(row + 3) % 5]
+                            .into()
+                    } else {
+                        json_text(row + 3, &corpus)
+                    }
+                })
+            }))),
             _ => panic!("Unsupported secondary exact-numeric input {secondary}"),
         };
         fields.push(Field::new("n", input.data_type().clone(), nullable));

@@ -24,6 +24,7 @@ class NativeExactScalarExtensionsBenchmark {
         new String[] {"json_selection", "JSON_QUERY(document,'$.a[0,3,1]' WITH UNCONDITIONAL ARRAY WRAPPER)"},
         new String[] {"json_constructor", "JSON_ARRAY(JSON_OBJECT('x' VALUE d),JSON_ARRAY(id))"},
         new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"},
+        new String[] {"floating_runtime_round", "ROUND(x,id),TRUNCATE(y,id)"},
         new String[] {"arm_math", "EXP(x),TAN(x),POWER(x,y),LOG10(x),LOG(x,y)"},
         new String[] {"arm_decimal_math", "EXP(d),TAN(d),POWER(d,y),LOG10(d),LOG(d,y)"},
         new String[] {"arm_half_power", "POWER(x+y,0.5),POWER(x-y,0.5)"},
@@ -45,8 +46,10 @@ class NativeExactScalarExtensionsBenchmark {
       boolean runtimeQuery = entry[0].equals("runtime_json_query");
       boolean runtimeNumericFilter = entry[0].equals("runtime_json_numeric_filter");
       boolean numericFilter = runtimeNumericFilter || entry[0].equals("json_numeric_filter");
+      boolean runtimeFloatingRound = entry[0].equals("floating_runtime_round");
       boolean standardDeviation = entry[0].equals("arm_stddev");
       if (selection == null && (rawJson || runtimePath || runtimeQuery || numericFilter || standardDeviation
+          || runtimeFloatingRound
           || entry[0].equals("arm_decimal_math") || entry[0].equals("arm_half_power")
           || entry[0].endsWith("_predicate_cast"))) continue;
       String sql = standardDeviation
@@ -85,7 +88,8 @@ class NativeExactScalarExtensionsBenchmark {
                     + "abc".repeat(32) + "\"}";
               }
             }
-            return Row.of(index.intValue(), text, object, BigDecimal.valueOf(index % 99999, 3), x, y);
+            int id = runtimeFloatingRound ? (int) (index % 17) - 8 : index.intValue();
+            return Row.of(id, text, object, BigDecimal.valueOf(index % 99999, 3), x, y);
           });
     }
   }

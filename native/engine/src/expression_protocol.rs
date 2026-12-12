@@ -212,6 +212,9 @@ pub(crate) mod certified_op {
     pub(crate) const HALF_POWER_INTEGER: i64 = 44;
     pub(crate) const HALF_POWER_DECIMAL: i64 = 45;
     pub(crate) const JSON_QUERY_RUNTIME_PATH: i64 = 46;
+    pub(crate) const ROUND_FLOATING: i64 = 47;
+    pub(crate) const TRUNCATE_FLOATING_JDK11: i64 = 48;
+    pub(crate) const TRUNCATE_FLOATING_JDK17: i64 = 49;
 }
 
 #[allow(dead_code)]

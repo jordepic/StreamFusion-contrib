@@ -57,15 +57,34 @@ fn decimal_double(coefficient: i128, scale: i32, buffer: &mut String) -> f64 {
 }
 
 pub(crate) fn function(position: Option<i32>, truncate: bool, enhanced_npe: bool) -> ScalarUDF {
-    ScalarUDF::new_from_impl(FloatingRound {
-        signature: Signature::any(
-            if position.is_some() { 1 } else { 2 },
-            Volatility::Immutable,
-        ),
-        position,
-        truncate,
-        enhanced_npe,
-    })
+    ScalarUDF::new_from_impl(FloatingRound::new(position, truncate, enhanced_npe))
+}
+
+pub(crate) fn certified(
+    args: &[ArrayRef],
+    truncate: bool,
+    enhanced_npe: bool,
+) -> Option<Result<ArrayRef>> {
+    let [input, position] = args else {
+        return None;
+    };
+    let positions = as_int32_array(position).ok()?;
+    let upper = if truncate {
+        i32::MAX
+    } else {
+        i32::from(i16::MAX)
+    };
+    let range = i32::from(i16::MIN)..=upper;
+    // Keep Flink's BigDecimal scale-overflow and large-power behavior outside
+    // the proven domain. An independent NULL value never evaluates the helper.
+    if positions
+        .iter()
+        .enumerate()
+        .any(|(row, position)| input.is_valid(row) && position.is_some_and(|p| !range.contains(&p)))
+    {
+        return None;
+    }
+    Some(FloatingRound::new(None, truncate, enhanced_npe).evaluate_array(args))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -77,6 +96,18 @@ struct FloatingRound {
 }
 
 impl FloatingRound {
+    fn new(position: Option<i32>, truncate: bool, enhanced_npe: bool) -> Self {
+        Self {
+            signature: Signature::any(
+                if position.is_some() { 1 } else { 2 },
+                Volatility::Immutable,
+            ),
+            position,
+            truncate,
+            enhanced_npe,
+        }
+    }
+
     fn evaluate<T>(
         &self,
         value: f64,
@@ -213,4 +244,30 @@ impl ScalarUDFImpl for FloatingRound {
             &args.args,
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn certified_scales_admit_integer_columns_and_preserve_unverified_scales() {
+    use arrow::array::Int32Array;
+
+    let input: ArrayRef = Arc::new(Float64Array::from(vec![Some(2.675), None, Some(-1.125)]));
+    let positions: ArrayRef = Arc::new(Int32Array::from(vec![2, i32::MIN, 2]));
+    let output = certified(&[input, positions], false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        output.as_ref(),
+        &Float64Array::from(vec![Some(2.68), None, Some(-1.13)])
+    );
+
+    let input: ArrayRef = Arc::new(Float64Array::from(vec![1.25]));
+    let positions: ArrayRef = Arc::new(Int32Array::from(vec![i32::MAX]));
+    assert!(certified(&[input.clone(), positions.clone()], false, false).is_none());
+    let output = certified(&[input.clone(), positions], true, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.as_ref(), &Float64Array::from(vec![1.25]));
+    let positions: ArrayRef = Arc::new(Int32Array::from(vec![i32::MIN]));
+    assert!(certified(&[input, positions], true, false).is_none());
 }

@@ -56,12 +56,22 @@ final class ScalarFunctionSemantics {
   static boolean nativeFloatingRoundRuntimePosition(RexCall call) {
     if (!nativeFloatingRound(call) || call.getOperands().size() != 2) return false;
     RexNode scale = call.getOperands().get(1);
+    IntegralPositionRange range = integralPositionRange(scale);
+    if (range != null && (range.isNullOnly()
+        || range.lower >= Short.MIN_VALUE
+            && (range.upper <= Short.MAX_VALUE
+                || call.getOperator() == FlinkSqlOperatorTable.TRUNCATE))) return true;
     if (scale instanceof RexCall && scale.getKind() == SqlKind.CAST
         && scale.getType().getSqlTypeName() == SqlTypeName.INTEGER) {
       scale = ((RexCall) scale).getOperands().get(0);
     }
     return scale instanceof RexInputRef && (scale.getType().getSqlTypeName() == SqlTypeName.SMALLINT
         || scale.getType().getSqlTypeName() == SqlTypeName.TINYINT);
+  }
+
+  static boolean certifiedFloatingRoundRuntimePosition(RexCall call) {
+    return nativeFloatingRound(call) && call.getOperands().size() == 2
+        && integralPositionRange(call.getOperands().get(1)) != null;
   }
 
   private static boolean nativeFloatingRound(RexCall call) {
@@ -125,13 +135,15 @@ final class ScalarFunctionSemantics {
                 || SqlTypeFamily.APPROXIMATE_NUMERIC.contains(call.getOperands().get(0).getType()))
             && !nativeIntegralRounding(call)
             && !nativeIntegralTruncatePosition(call)
-            && nativeFloatingRoundPosition(call) == null;
+            && nativeFloatingRoundPosition(call) == null
+            && !nativeFloatingRoundRuntimePosition(call);
       case "ROUND":
         return input != SqlTypeName.DECIMAL
             && SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType())
             && !nativeIntegralRounding(call)
             && !nativeIntegralRoundPosition(call)
             && nativeFloatingRoundPosition(call) == null
+            && !nativeFloatingRoundRuntimePosition(call)
             && !NativeConfig.allowsIncompatible("ROUND");
       case "EXP":
       case "LN":

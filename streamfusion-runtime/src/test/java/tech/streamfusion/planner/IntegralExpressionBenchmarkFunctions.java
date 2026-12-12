@@ -163,6 +163,7 @@ public final class IntegralExpressionBenchmarkFunctions {
     boolean runtimeJsonQuery = "json-runtime-query".equals(System.getenv("SF_INTEGRAL_CORPUS"));
     boolean jsonNumericFilter = "json-numeric-filter".equals(System.getenv("SF_INTEGRAL_CORPUS"));
     boolean runtimeNumericFilter = jsonNumericFilter && !secondary.isEmpty();
+    boolean runtimeFloatingRound = "floating-runtime-round".equals(System.getenv("SF_INTEGRAL_CORPUS"));
     for (int i = 0; i < count; i++) {
       Object primary = nullable && i % 7 == 0 ? null : value(type, i);
       RowData row;
@@ -170,6 +171,7 @@ public final class IntegralExpressionBenchmarkFunctions {
         row = GenericRowData.of(primary);
       } else {
         Object second = nullable && i % 11 == 0 ? null
+            : runtimeFloatingRound ? (i + 3) % 17 - 8
             : runtimeNumericFilter
                 ? StringData.fromString(RUNTIME_JSON_NUMERIC_PATHS[(i + 3) % RUNTIME_JSON_NUMERIC_PATHS.length])
             : runtimeJsonPath || runtimeJsonQuery
@@ -187,13 +189,14 @@ public final class IntegralExpressionBenchmarkFunctions {
     boolean previousNative = Boolean.getBoolean("sf.integral.previousNative");
     boolean workerArmMath = Boolean.getBoolean("sf.integral.workerArmMath");
     boolean rawJson = !previous && "json-raw".equals(System.getenv("SF_INTEGRAL_CORPUS"));
-    String hybridJson = null;
+    String hybridBuiltin = null;
     if (!previous) {
-      if (rawJson) hybridJson = "JSON_ARRAY";
-      else if (runtimeJsonPath) hybridJson = "JSON_VALUE";
-      else if (runtimeJsonQuery || runtimeNumericFilter) hybridJson = "JSON_QUERY";
+      if (rawJson) hybridBuiltin = "JSON_ARRAY";
+      else if (runtimeJsonPath) hybridBuiltin = "JSON_VALUE";
+      else if (runtimeJsonQuery || runtimeNumericFilter) hybridBuiltin = "JSON_QUERY";
+      else if (runtimeFloatingRound) hybridBuiltin = "ROUND";
     }
-    if (!workerArmMath && hybridJson == null
+    if (!workerArmMath && hybridBuiltin == null
         && (previous && !previousNative) == encoded.jvmFunctionCalls().isEmpty())
       throw new IllegalStateException("Unexpected encoder route: " + encoded.jvmFunctionCalls());
     if (!previous && encoded.nativeFunctionCalls().isEmpty())
@@ -203,9 +206,9 @@ public final class IntegralExpressionBenchmarkFunctions {
         : encoded.nativeFunctionCalls()).contains(requiredFunction))
       throw new IllegalStateException("Missing intended function " + requiredFunction
           + ": native=" + encoded.nativeFunctionCalls() + ", jvm=" + encoded.jvmFunctionCalls());
-    if (hybridJson != null && (!encoded.nativeFunctionCalls().contains(hybridJson)
-        || !encoded.jvmFunctionCalls().contains(hybridJson))) {
-      throw new IllegalStateException("Expected native " + hybridJson + " and its Flink fallback");
+    if (hybridBuiltin != null && (!encoded.nativeFunctionCalls().contains(hybridBuiltin)
+        || !encoded.jvmFunctionCalls().contains(hybridBuiltin))) {
+      throw new IllegalStateException("Expected native " + hybridBuiltin + " and its Flink fallback");
     }
     binding = encoded.udfBinding();
     long[] constants = binding.bind(encoded.longs(), context);
@@ -385,14 +388,16 @@ public final class IntegralExpressionBenchmarkFunctions {
   }
 
   public static double doubleValue(int row) {
+    double value;
     switch (row % 17) {
       case 0: return -0.0;
-      case 1: return Double.NEGATIVE_INFINITY;
-      case 2: return Double.POSITIVE_INFINITY;
-      case 3: return Double.NaN;
+      case 1: value = Double.NEGATIVE_INFINITY; break;
+      case 2: value = Double.POSITIVE_INFINITY; break;
+      case 3: value = Double.NaN; break;
       case 4: return Double.MIN_VALUE;
       default: return (row * 7919.0) / 13.0 * (row % 2 == 0 ? -1.0 : 1.0);
     }
+    return "floating-runtime-round".equals(System.getenv("SF_INTEGRAL_CORPUS")) ? 2.675 : value;
   }
 
   private static final String[] BASE64_SAMPLES = {"YWJj", "/w==", "7aCA", "AA==", "YQ==", ""};

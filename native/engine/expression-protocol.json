@@ -1666,6 +1666,18 @@
     {
       "name": "JSON_QUERY_RUNTIME_PATH",
       "code": 46
+    },
+    {
+      "name": "ROUND_FLOATING",
+      "code": 47
+    },
+    {
+      "name": "TRUNCATE_FLOATING_JDK11",
+      "code": 48
+    },
+    {
+      "name": "TRUNCATE_FLOATING_JDK17",
+      "code": 49
     }
   ]
 }

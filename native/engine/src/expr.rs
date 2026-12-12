@@ -861,7 +861,11 @@ pub(crate) fn build_expr(
                 let cache_count = match longs[arg + 2] {
                     certified_op::SPLIT_INDEX_INTEGER => 1, // Integer SPLIT_INDEX needs only the source string cache.
                     certified_op::SHA2_RUNTIME => 0, // SHA2 hashes bytes without consulting decoded string caches.
-                    certified_op::ROUND_INTEGER | certified_op::TRUNCATE_INTEGER => 0,
+                    certified_op::ROUND_INTEGER
+                    | certified_op::TRUNCATE_INTEGER
+                    | certified_op::ROUND_FLOATING
+                    | certified_op::TRUNCATE_FLOATING_JDK11
+                    | certified_op::TRUNCATE_FLOATING_JDK17 => 0,
                     _ => count,
                 };
                 append_string_caches(schema, &mut children, cache_count);
@@ -3255,6 +3259,20 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
                     operation == certified_op::JSON_RAW_ARRAY_ABSENT,
                 ) {
                     return Ok(ColumnarValue::Array(output));
+                }
+            }
+            if matches!(
+                operation,
+                certified_op::ROUND_FLOATING
+                    | certified_op::TRUNCATE_FLOATING_JDK11
+                    | certified_op::TRUNCATE_FLOATING_JDK17
+            ) {
+                if let Some(output) = crate::flink_functions::floating_round::certified(
+                    &arrays[..count],
+                    operation != certified_op::ROUND_FLOATING,
+                    operation == certified_op::TRUNCATE_FLOATING_JDK17,
+                ) {
+                    return output.map(ColumnarValue::Array);
                 }
             }
             if (certified_op::REGEXP..=certified_op::RTRIM).contains(&operation)

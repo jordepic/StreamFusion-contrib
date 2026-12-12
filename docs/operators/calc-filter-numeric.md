@@ -1107,7 +1107,8 @@ use Flink's own decimal rounding through the existing columnar JVM upcall, so ex
 scale/range exceptions match the host instead of being silently clamped to zero. These calls
 remain inside native Calc, but fall back when nested under AND/OR to preserve row short-circuiting.
 CASE can skip an unselected failing branch. BIGINT scale arguments retain an explicit
-planner fallback; float/double ROUND uses exact generated evaluation by default, with the existing approximate Rust opt-in.
+planner fallback. [Floating-point rounding](#exact-floating-math) uses separate
+decimal conversion and scale rules.
 
 Runtime INT scales for ROUND and TRUNCATE run inside native Calc when a verified scalar
 consumer encloses the rounding. A standalone STRING cast on direct decimal and INT columns
@@ -1267,12 +1268,18 @@ worker retains Flink evaluation for these signatures.
 
 FLOAT and DOUBLE ROUND and TRUNCATE use the released decimal conversions on
 JDK 11 and 17 when the scale is omitted, a literal from -32,768 through 32,767,
-or a direct TINYINT or SMALLINT column.
+or a direct TINYINT or SMALLINT column. INT expressions with a proven range in
+those bounds also qualify, including CASE branches and clamps using LEAST and
+GREATEST. TRUNCATE positions above the input's internal scale of 18 retain
+its converted value, so its native range also covers larger positive positions.
+For an INT column with an unproven range, native Calc checks the non-NULL input
+pairs. An out-of-range position sends the batch through the generated Flink
+evaluator, preserving BigDecimal behavior at extreme scales.
 ROUND applies HALF_UP to the decimal spelling of the widened input. TRUNCATE
 first converts to DECIMAL(38,18), truncates toward zero, then converts back to
 the requested width. Non-finite or overflowing inputs retain their released error
-classes. Unverified runtime positions or conditional expressions use the available
-generated routes. Integral and DECIMAL rounding have the separate rules above.
+classes. Filtered rows and unselected CASE branches skip evaluation.
+Integral and DECIMAL rounding have the separate rules above.
 TINYINT/SMALLINT TRUNCATE retains the released initialization failure.
 
 The `streamfusion.expression.<NAME>.allowIncompatible` flag still selects the
