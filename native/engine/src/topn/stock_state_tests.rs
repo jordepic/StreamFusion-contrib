@@ -96,6 +96,50 @@ fn represented_partition_rows_keep_rank_payloads_identical_through_native_recove
     }
 }
 
+#[test]
+fn async_rank_partitions_preserve_two_barriers_after_live_mutation_and_close() {
+    for algorithm in 0..3 {
+        let mut rank = represented_ranker(algorithm, &[]);
+        rank.push(
+            &crate::flink_key::represented_row_key_fixture(12, false, 30),
+            100,
+        )
+        .unwrap();
+        let earlier = rank.capture_snapshot(128).unwrap();
+        let earlier_sync = rank.snapshot_partitions(128);
+        rank.push(
+            &crate::flink_key::represented_row_key_fixture(21, true, 20),
+            200,
+        )
+        .unwrap();
+        let later = rank.capture_snapshot(128).unwrap();
+        let later_sync = rank.snapshot_partitions(128);
+        rank.push(
+            &crate::flink_key::represented_row_key_fixture(6, false, 10),
+            300,
+        )
+        .unwrap();
+        drop(rank);
+        for (capture, expected) in [(later, later_sync), (earlier, earlier_sync)] {
+            let encoded = capture
+                .key_groups()
+                .into_iter()
+                .map(|group| (group, capture.encode(group).unwrap()))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(encoded, expected, "rank algorithm: {algorithm}");
+            let mut restored =
+                represented_ranker(algorithm, &encoded.into_values().collect::<Vec<_>>());
+            let mut synchronous =
+                represented_ranker(algorithm, &expected.into_values().collect::<Vec<_>>());
+            let next = crate::flink_key::represented_row_key_fixture(18, true, 5);
+            assert_eq!(
+                restored.push(&next, 400).unwrap(),
+                synchronous.push(&next, 400).unwrap()
+            );
+        }
+    }
+}
+
 fn ranker(limit: i64) -> TopNRanker {
     TopNRanker::new(
         vec![0],

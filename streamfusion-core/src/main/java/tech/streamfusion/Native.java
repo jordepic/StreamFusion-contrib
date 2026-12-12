@@ -3556,19 +3556,25 @@ public final class Native {
       long handle, int maxParallelism, int[] timestampPrecisions);
 
   /**
-   * Captures an immutable append-only Top-N checkpoint view without encoding IPC on the task
+   * Captures an immutable Top-N checkpoint view without encoding IPC on the task
    * thread. Returns zero when the ranker must use the synchronous compatibility path.
    */
   public static native long captureTopNRankerSnapshot(long handle, int maxParallelism);
 
-  /** Returns the non-empty key groups held by an immutable Top-N checkpoint view. */
-  public static native int[] topNRankerSnapshotKeyGroups(long snapshotHandle);
+  /** Captures the live heap GROUP BY accumulators and views for asynchronous encoding. */
+  public static native long captureGroupAggregatorSnapshot(long handle, int maxParallelism);
+
+  /** Captures updating join buckets for asynchronous heap checkpoint encoding. */
+  public static native long captureUpdatingJoinerSnapshot(long handle, int maxParallelism);
+
+  /** Returns the non-empty key groups held by an immutable heap checkpoint view. */
+  public static native int[] heapSnapshotKeyGroups(long snapshotHandle);
 
   /** Encodes one key-group payload; called by Flink's async heap-state serializer. */
-  public static native byte[] encodeTopNRankerSnapshotPartition(long snapshotHandle, int keyGroup);
+  public static native byte[] encodeHeapSnapshotPartition(long snapshotHandle, int keyGroup);
 
-  /** Releases an immutable Top-N checkpoint view. */
-  public static native void closeTopNRankerSnapshot(long snapshotHandle);
+  /** Releases an immutable heap checkpoint view. */
+  public static native void closeHeapSnapshot(long snapshotHandle);
 
   /**
    * Restores a Top-N ranker from raw keyed-state partitions assigned to this subtask. {@code

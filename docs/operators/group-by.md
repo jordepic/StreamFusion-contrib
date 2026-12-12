@@ -28,6 +28,10 @@ The qualified arithmetic contract below can bind its original grouped state auto
 broader aggregate bindings remain open in
 [#569](https://github.com/datafusion-contrib/StreamFusion/issues/569).
 
+Heap GROUP BY captures key accumulators and DISTINCT membership at the barrier.
+Flink [encodes the immutable view asynchronously](../optimizations/async-topn-memory-checkpoints.md)
+when the checkpoint memory reservation fits.
+
 ## Shared planning declarations
 
 Ordinary SQL and stock compiled-plan GROUP BY share immutable call declarations for native kinds,
