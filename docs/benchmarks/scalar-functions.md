@@ -46,6 +46,66 @@ See [Calc / filter](../operators/calc-filter.md) for the complete argument gates
 - [Boolean](scalar-functions-boolean.md)
 - [Printf](scalar-functions-printf.md)
 
+## Exact scalar extensions on released Flink 2.2.1
+
+The complete jobs run one million records from a rowwise source to a blackhole sink at
+parallelism 1. Timings include planning, job startup, JNI and both Arrow transposes. The
+native runs require consumed Calc work. Each engine gets one warmup and three alternating
+trials on Apple M4 with Temurin 17.0.17, UTC and release+mimalloc.
+
+The preceding build uses canonical `6e2f965455`. It runs the floating-cast job through
+stock Flink and the other four through its production NativeCalc plans. The optimized
+build uses the implementation in `67478608a5`. The two cohorts have independent stock
+controls, with each warmup and trial recorded below.
+
+| Workload | Stock Flink median (s) | Preceding StreamFusion median (s) | Optimized StreamFusion median (s) |
+| --- | ---: | ---: | ---: |
+| Compact and wide text → DECIMAL | 1.053 | 1.075 | 0.697 |
+| Floating casts to and from text and DECIMAL | 1.238 | 1.236 | 0.629 |
+| JSON_QUERY array index selection | 1.445 | 1.714 | 1.063 |
+| Nested JSON constructors | 1.136 | 1.117 | 0.609 |
+| DEGREES, ASIN, ATAN2, SINH, ROUND and TRUNCATE | 1.068 | 0.768 | 0.741 |
+
+The first round of floating-math jobs took 1.081 s. A task-thread sample found
+decimal rendering, parsing and BigInteger rescaling under the native ROUND and
+TRUNCATE kernel. The optimized kernel consumes the JDK-compatible coefficient and
+scale directly. Its whole-job median improved by 31.5% from the first round.
+
+Prepared release trials start with BinaryRowData in Flink and the same values already
+in Arrow buffers in StreamFusion. Rust times the production Calc and checksum inside
+the native runtime. The comparator includes intrinsic allocation and the preceding JVM
+callback where applicable. Preparing and transposing the input are outside this timer.
+The preceding TRY_CAST to DOUBLE is rejected by its encoder and is timed through stock
+Flink. Seven warmups precede seven alternating trials in each cell.
+
+The medians are milliseconds for 8,192 logical rows in 16-row batches or 65,536 logical
+rows in 1,024-row batches. Each cell gives the 16-row and 1,024-row batch result in that order.
+
+| Prepared workload | Stock Flink | Preceding StreamFusion | Optimized StreamFusion |
+| --- | ---: | ---: | ---: |
+| Text → DECIMAL null tests | 2.900 / 18.992 | 18.598 / 28.494 | 1.520 / 9.797 |
+| Text → DOUBLE | 1.741 / 9.310 | 1.722 / 8.885 | 0.302 / 1.073 |
+| JSON_QUERY array indexes | 9.430 / 47.931 | 27.686 / 53.148 | 2.402 / 8.923 |
+| Nested JSON constructors | 8.148 / 27.189 | 25.519 / 35.474 | 1.023 / 4.455 |
+| Angles, inverse trig and SINH | 0.365 / 1.574 | 20.441 / 6.025 | 0.470 / 0.649 |
+| ROUND and TRUNCATE over DECIMAL cast to DOUBLE | 2.905 / 23.817 | 19.248 / 26.317 | 1.953 / 12.628 |
+| Floating math with CASE guards for non-finite inputs | 1.593 / 16.156 | 26.424 / 13.613 | 13.264 / 80.113 |
+
+The direct angles are slower than stock in the 16-row batch. The CASE-heavy workload
+over NaNs and infinities is slower than stock at both sizes and slower than the preceding
+engine at 1,024 rows. The timed complete floating-math workload uses finite values and
+direct projections with no CASE selection. The data includes timings and checksums for
+both boundaries. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Reproduce the complete jobs with `SF_BENCHMARK=true`, Maven profiles `bench,benchmarks`,
+`-Dtest=NativeExactScalarExtensionsBenchmark -Dbasic.rows=1000000 -Dbasic.warmup=1 -Dbasic.runs=3`.
+Use `-Dbasic.expectNative=auto` when running the fixture on the preceding source.
+For the prepared controls use the `integral_expression` release example with
+`SF_INTEGRAL_WHOLE_CALC=1`, `SF_INTEGRAL_CORPUS=cast-text` for casts and `json-query`
+for array selectors. The batch-size, loop, warmup and trial arguments are
+`16 512 7 7` or `1024 64 7 7`. Use the preceding release encoder and binary
+with `SF_INTEGRAL_PREVIOUS=1` for the preceding controls.
+
 ## Published section links
 
 Existing bookmarks remain valid. Follow a section to its topic page.

@@ -710,17 +710,18 @@ FLINK_VERSION=1.18.1 FLINK_SUITE_RUNTIME_AUDIT=true bin/flink-suite.sh runtime
 ```
 
 The option selects 83 upstream methods on 2.2 and 82 on 1.18 with fresh SQL inventory
-collection. The cast cases include batch CAST filters and TRY_CAST on both releases,
-a streaming numeric-to-BOOLEAN condition on both releases, and a 2.2 streaming ROW CAST.
-Those nine unchanged invocations recorded positive native work across all 13 linked jobs
-in local runs with both released test artifacts. The shard gate applies the same exact cases. Add `FLINK_SUITE_REUSE_BUILD=true` after a
-compatible suite build. A custom `FLINK_SUITE_TEST` selection must still satisfy every required
-variant; omitted variants fail. The audit option requires the runtime suite and cannot be combined
-with runtime sharding. The commands retain complete reports, inventory and the execution audit
-under the suite workspace. CI runs the audit before the first runtime shard on each released
-line, reusing that worker's restored build. It uploads audit evidence before the full shard can
-replace reports. Audit failure fails the worker and the final upstream gate; no extra runners or
-shared-build downloads are added.
+collection. Local runs using both unchanged released suites passed 216 invocations on
+2.2.1 and 189 on 1.18.1, including all 214 and 187 required runtime variants. The nine
+cast invocations recorded positive native work across their 13 linked jobs. They include
+batch CAST filters and TRY_CAST, streaming numeric-to-BOOLEAN conditions on both releases,
+and a streaming ROW CAST on 2.2.
+
+Add `FLINK_SUITE_REUSE_BUILD=true` after a compatible suite build. A custom
+`FLINK_SUITE_TEST` selection must still satisfy every required variant. The standalone audit
+option requires an unsharded runtime selection and retains the complete reports, inventory
+and execution audit under the suite workspace. CI gathers those artifacts from the ordinary
+runtime shards. Each shard verifies its assigned scope and the final upstream gate checks that
+the shard assignments cover every required variant.
 Each audit must match every listed requirement; missing, duplicate or unclassified required
 variants fail. The execution audit retains the exact matched count and any unrequired early returns.
 The batch `TableSinkITCase#testCollectSinkConfiguration` fixture establishes
