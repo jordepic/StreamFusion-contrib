@@ -548,6 +548,7 @@ public final class IntegralExpressionBenchmarkFunctions {
           if (result.isNullAt(column)) { sum--; continue; }
           switch (outputRoots[column]) {
             case BOOLEAN: sum += result.getBoolean(column) ? 1 : 0; break;
+            case INTEGER: sum += result.getInt(column); break;
             case DOUBLE: sum += Double.doubleToLongBits(result.getDouble(column)); break;
             case CHAR:
             case VARCHAR:
