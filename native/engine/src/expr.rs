@@ -3229,16 +3229,19 @@ impl datafusion::logical_expr::ScalarUDFImpl for JvmUdf {
         };
         let mut string_caches = Vec::new();
         if let Some((operation, count)) = self.certified_builtin {
-            if matches!(
-                operation,
-                certified_op::JSON_VALUE_RUNTIME_PATH
-                    | certified_op::JSON_VALUE_RUNTIME_PATH_LEGACY
-            ) {
-                if let Some(output) = crate::flink_functions::json_value::runtime_path(
-                    &arrays[..count],
-                    &arrays[count..],
-                    operation == certified_op::JSON_VALUE_RUNTIME_PATH_LEGACY,
-                ) {
+            use crate::flink_functions::{runtime_json_path, RuntimeJsonProjection};
+            let runtime_json = match operation {
+                certified_op::JSON_VALUE_RUNTIME_PATH => Some(RuntimeJsonProjection::Value),
+                certified_op::JSON_VALUE_RUNTIME_PATH_LEGACY => {
+                    Some(RuntimeJsonProjection::LegacyValue)
+                }
+                certified_op::JSON_QUERY_RUNTIME_PATH => Some(RuntimeJsonProjection::Query),
+                _ => None,
+            };
+            if let Some(projection) = runtime_json {
+                if let Some(output) =
+                    runtime_json_path(&arrays[..count], &arrays[count..], projection)
+                {
                     return Ok(ColumnarValue::Array(output));
                 }
             }
@@ -4271,6 +4274,7 @@ mod certified_builtin_tests {
                     Some(r#"{"a":[1,"last"],"b":true}"#),
                     Some("malformed"),
                     None,
+                    Some(r#"{"a":[1.2300,"last"],"b":true}"#),
                 ])) as ArrayRef,
             ),
             (
@@ -4280,13 +4284,17 @@ mod certified_builtin_tests {
                     "$.b",
                     "lax $.a",
                     "$",
+                    "$.a",
                 ])) as ArrayRef,
             ),
         ])
         .unwrap();
-        for operation in [
-            certified_op::JSON_VALUE_RUNTIME_PATH,
-            certified_op::JSON_VALUE_RUNTIME_PATH_LEGACY,
+        let expected_value = [Some("last"), Some("true"), None, None, None];
+        let expected_query = [None, None, None, None, Some(r#"[1.2300,"last"]"#)];
+        for (operation, expected) in [
+            (certified_op::JSON_VALUE_RUNTIME_PATH, expected_value),
+            (certified_op::JSON_VALUE_RUNTIME_PATH_LEGACY, expected_value),
+            (certified_op::JSON_QUERY_RUNTIME_PATH, expected_query),
         ] {
             let mut calc = CalcExpression {
                 kinds: vec![
@@ -4306,7 +4314,7 @@ mod certified_builtin_tests {
             };
             assert_eq!(
                 calc.evaluate(input.clone()).column(0).as_ref(),
-                &StringArray::from(vec![Some("last"), Some("true"), None, None])
+                &StringArray::from_iter(expected)
             );
         }
     }

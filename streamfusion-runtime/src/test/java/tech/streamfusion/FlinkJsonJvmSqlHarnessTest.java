@@ -63,6 +63,18 @@ class FlinkJsonJvmSqlHarnessTest {
   }
 
   @Test
+  void definiteRuntimeQueryPathsUseNativeCalcWithAGeneratedFallback() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        tech.streamfusion.compat.FlinkTestCapabilities.DYNAMIC_JSON_QUERY);
+    String sql = "SELECT id, JSON_QUERY(s, p) FROM inputs";
+    var plan = tech.streamfusion.planner.NativePlanner.explain(definiteRuntimePaths(), sql);
+    assertTrue(plan.contains("nativeFunctions=[JSON_QUERY]"), plan);
+    assertTrue(plan.contains("jvmFunctions=[JSON_QUERY]"), plan);
+    NativeFailureParity.run(FlinkJsonJvmSqlHarnessTest::definiteRuntimePaths, sql)
+        .assertSuccess(NativeFailureParity.Route.NATIVE);
+  }
+
+  @Test
   void runtimeAndStaticReadersKeepTheirSharedEvaluationSchedule() throws Exception {
     String sql = "SELECT id, JSON_VALUE(s,p), JSON_VALUE(s,'$.b') FROM inputs";
     if (!tech.streamfusion.compat.JsonRuntimeCompat.LEGACY_SQL_JSON) {

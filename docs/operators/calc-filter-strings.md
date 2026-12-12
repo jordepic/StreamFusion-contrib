@@ -1211,9 +1211,9 @@ by the JVM. SQL NULLs and filtered-out rows do not grow the buffer, and empty fi
 skip the entire schedule.
 
 On Flink 2.2, multiple readers with JSON calls in the condition, computed document inputs or
-non-final/conditional consumers retain generated row-major evaluation. A native parser combined
-with a JVM evaluator also retains that route because a callback can change shared recycler
-state. These restrictions protect successful values near Jackson's numeric token limits,
+non-final/conditional consumers retain generated row-major evaluation. Mixed programs with
+a parser and a JVM evaluator also retain that route when a callback can change shared
+recycler state. These restrictions protect successful values near Jackson's numeric token limits,
 independently of competing exception order. They apply to JSON_VALUE, JSON_EXISTS and IS JSON
 as well as JSON_QUERY. The scoped correctness repair is tracked in
 [#608](https://github.com/datafusion-contrib/StreamFusion/issues/608); remaining native coverage
@@ -1223,7 +1223,13 @@ computed/conditional readers; compatible direct reader projections can share the
 Mixed expressions whose kernels cannot consume the represented string carrier stay generated;
 their types are checked during encoding, before physical-plan substitution.
 
-Unrestricted runtime paths, NULL paths, unverified continuations after branching selectors,
+On Flink 2.2, `JSON_QUERY(s,p)` over direct character columns can use the same runtime
+path grammar as [JSON_VALUE](#json_value). The certified projection uses WITHOUT ARRAY
+WRAPPER and both NULL policies. It serializes selected arrays and objects and applies
+the NULL policies to missing paths and scalar results. Other batches retain the
+generated evaluator.
+
+Unrestricted runtime paths, literal NULL paths, unverified continuations after branching selectors,
 additional filter and function arguments, ERROR ON ERROR, computed document inputs, ARRAY return types,
 unverified container boundaries in other projections, and non-final string consumers use the
 generated route. The intermediate STRING identity restriction remains the

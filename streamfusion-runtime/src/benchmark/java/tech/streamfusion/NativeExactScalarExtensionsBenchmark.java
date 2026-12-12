@@ -25,15 +25,18 @@ class NativeExactScalarExtensionsBenchmark {
         new String[] {"arm_half_power", "POWER(x+y,0.5),POWER(x-y,0.5)"},
         new String[] {"arm_stddev", "STDDEV(y),STDDEV_POP(y),STDDEV_SAMP(y)"},
         new String[] {"raw_json", "JSON_ARRAY(JSON(document))"},
-        new String[] {"runtime_json_path", "JSON_VALUE(document,s)"});
+        new String[] {"runtime_json_path", "JSON_VALUE(document,s)"},
+        new String[] {"runtime_json_query", "JSON_QUERY(document,s)"});
     String selection = System.getProperty("native.scalar.cases");
     List<String> runtimePaths = List.of("strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]");
+    List<String> runtimeQueryPaths = List.of("strict $.b", "lax $.u", "$.b", "$.missing", "$.u");
     for (String[] entry : cases) {
       if (selection != null && !List.of(selection.split(",")).contains(entry[0])) continue;
       boolean rawJson = entry[0].equals("raw_json");
       boolean runtimePath = entry[0].equals("runtime_json_path");
+      boolean runtimeQuery = entry[0].equals("runtime_json_query");
       boolean standardDeviation = entry[0].equals("arm_stddev");
-      if (selection == null && (rawJson || runtimePath || standardDeviation
+      if (selection == null && (rawJson || runtimePath || runtimeQuery || standardDeviation
           || entry[0].equals("arm_decimal_math") || entry[0].equals("arm_half_power"))) continue;
       String sql = standardDeviation
           ? "SELECT MOD(id,64) AS k," + entry[1] + " FROM src GROUP BY MOD(id,64)"
@@ -50,12 +53,14 @@ class NativeExactScalarExtensionsBenchmark {
             else text = index % 50000 + ".005";
             if (runtimePath && index % 11 != 0) {
               text = runtimePaths.get((int) (index % runtimePaths.size()));
+            } else if (runtimeQuery && index % 11 != 0) {
+              text = runtimeQueryPaths.get((int) (index % runtimeQueryPaths.size()));
             }
             String object = null;
             if (index % 13 != 0) {
               if (rawJson) {
                 object = "{\"z\":" + index + ",\"a\":[true,1.2300,null],\"p\":\"text\"}";
-              } else if (runtimePath) {
+              } else if (runtimePath || runtimeQuery) {
                 object = "{\"n\":" + index + ",\"b\":[false,\"text\"],\"u\":{\"z\":12.30}}";
               } else if (index % 13 == 1) {
                 object = "bad";

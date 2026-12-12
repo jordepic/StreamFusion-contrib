@@ -409,6 +409,9 @@ fn main() {
                             ["strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]"]
                                 [(row + 3) % 5]
                                 .into()
+                        } else if corpus == "json-runtime-query" {
+                            ["strict $.b", "lax $.u", "$.b", "$.missing", "$.u"][(row + 3) % 5]
+                                .into()
                         } else {
                             json_text(row + 3, &corpus)
                         }
@@ -639,7 +642,9 @@ fn json_text(row: usize, corpus: &str) -> String {
 
     match corpus {
         "json-raw" => format!(r#"{{"z":{row},"a":[true,1.2300,null],"p":"text"}}"#),
-        "json-runtime-path" => format!(r#"{{"n":{row},"b":[false,"text"],"u":{{"z":12.30}}}}"#),
+        "json-runtime-path" | "json-runtime-query" => {
+            format!(r#"{{"n":{row},"b":[false,"text"],"u":{{"z":12.30}}}}"#)
+        }
         "cast-text" => match row % 7 {
             0 => "-1.005".into(),
             1 => "bad".into(),

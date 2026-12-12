@@ -160,6 +160,7 @@ public final class IntegralExpressionBenchmarkFunctions {
     var serializer = new RowDataSerializer(RowType.of(inputTypes));
     rows = new RowData[count];
     boolean runtimeJsonPath = "json-runtime-path".equals(System.getenv("SF_INTEGRAL_CORPUS"));
+    boolean runtimeJsonQuery = "json-runtime-query".equals(System.getenv("SF_INTEGRAL_CORPUS"));
     for (int i = 0; i < count; i++) {
       Object primary = nullable && i % 7 == 0 ? null : value(type, i);
       RowData row;
@@ -167,7 +168,8 @@ public final class IntegralExpressionBenchmarkFunctions {
         row = GenericRowData.of(primary);
       } else {
         Object second = nullable && i % 11 == 0 ? null
-            : runtimeJsonPath ? StringData.fromString(runtimeJsonPath(i + 3))
+            : runtimeJsonPath || runtimeJsonQuery
+                ? StringData.fromString(runtimeJsonPath(i + 3, runtimeJsonQuery))
             : value(secondary, i + 3);
         row = GenericRowData.of(primary, second);
       }
@@ -181,7 +183,12 @@ public final class IntegralExpressionBenchmarkFunctions {
     boolean previousNative = Boolean.getBoolean("sf.integral.previousNative");
     boolean workerArmMath = Boolean.getBoolean("sf.integral.workerArmMath");
     boolean rawJson = !previous && "json-raw".equals(System.getenv("SF_INTEGRAL_CORPUS"));
-    String hybridJson = previous ? null : rawJson ? "JSON_ARRAY" : runtimeJsonPath ? "JSON_VALUE" : null;
+    String hybridJson = null;
+    if (!previous) {
+      if (rawJson) hybridJson = "JSON_ARRAY";
+      else if (runtimeJsonPath) hybridJson = "JSON_VALUE";
+      else if (runtimeJsonQuery) hybridJson = "JSON_QUERY";
+    }
     if (!workerArmMath && hybridJson == null
         && (previous && !previousNative) == encoded.jvmFunctionCalls().isEmpty())
       throw new IllegalStateException("Unexpected encoder route: " + encoded.jvmFunctionCalls());
@@ -391,7 +398,7 @@ public final class IntegralExpressionBenchmarkFunctions {
     String corpus = System.getenv("SF_INTEGRAL_CORPUS");
     if ("json-raw".equals(corpus))
       return "{\"z\":" + row + ",\"a\":[true,1.2300,null],\"p\":\"text\"}";
-    if ("json-runtime-path".equals(corpus))
+    if ("json-runtime-path".equals(corpus) || "json-runtime-query".equals(corpus))
       return "{\"n\":" + row + ",\"b\":[false,\"text\"],\"u\":{\"z\":12.30}}";
     if ("cast-text".equals(corpus)) {
       switch (row % 7) {
@@ -429,12 +436,16 @@ public final class IntegralExpressionBenchmarkFunctions {
     }
   }
 
-  private static String runtimeJsonPath(int row) {
-    return RUNTIME_JSON_PATHS[row % RUNTIME_JSON_PATHS.length];
+  private static String runtimeJsonPath(int row, boolean query) {
+    String[] paths = query ? RUNTIME_JSON_QUERY_PATHS : RUNTIME_JSON_PATHS;
+    return paths[row % paths.length];
   }
 
   private static final String[] RUNTIME_JSON_PATHS = {
       "strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]"
+  };
+  private static final String[] RUNTIME_JSON_QUERY_PATHS = {
+      "strict $.b", "lax $.u", "$.b", "$.missing", "$.u"
   };
 
   public static long temporalMillis(long row) {

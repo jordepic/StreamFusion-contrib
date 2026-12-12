@@ -1662,6 +1662,10 @@
     {
       "name": "HALF_POWER_DECIMAL",
       "code": 45
+    },
+    {
+      "name": "JSON_QUERY_RUNTIME_PATH",
+      "code": 46
     }
   ]
 }

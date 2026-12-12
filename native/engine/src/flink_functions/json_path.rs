@@ -1,10 +1,11 @@
 //! SQL/JSON paths and first-document parsing for Flink's Jackson/Jayway runtime.
 
-use arrow::array::{Array, ArrayRef, StringArray};
+use arrow::array::{Array, ArrayRef, StringArray, StringBuilder};
 use arrow::datatypes::DataType;
 use datafusion::common::{cast::as_string_array, DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::ColumnarValue;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 mod simd;
 pub(super) use simd::Reader;
@@ -30,6 +31,99 @@ pub(super) fn short_ascii_json(text: &str, original: Option<&[u16]>) -> bool {
         && text.is_ascii()
         && !text.contains("\\u")
         && original.is_none_or(|units| units.iter().copied().eq(text.encode_utf16()))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RuntimeJsonProjection {
+    Value,
+    LegacyValue,
+    Query,
+}
+
+/// Runtime projections use NULL for failed or empty lookups. Admitted documents
+/// cannot grow Jackson's token buffer, so the caller may replay the batch on Flink.
+pub(crate) fn runtime_json_path(
+    inputs: &[ArrayRef],
+    caches: &[ArrayRef],
+    projection: RuntimeJsonProjection,
+) -> Option<ArrayRef> {
+    static DEFINITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\A(?:(?:strict|lax) )?\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[-?(?:0|[1-9][0-9]{0,8})\])*\z",
+        )
+        .unwrap()
+    });
+    let [document, path] = inputs else {
+        return None;
+    };
+    let documents = as_string_array(document).ok()?;
+    let paths = as_string_array(path).ok()?;
+    let original_document = java_cache(caches.first());
+    let original_path = java_cache(caches.get(1));
+    let path_column = ColumnarValue::Array(path.clone());
+    let mut resolved = PathInputs::new(&path_column, |path| {
+        DEFINITE
+            .is_match(path)
+            .then(|| Path::parse(path, "13.0"))
+            .flatten()
+    })
+    .ok()?;
+    let legacy = matches!(projection, RuntimeJsonProjection::LegacyValue);
+    let mut reader = Reader::new(INITIAL_TOKEN_BUFFER).with_legacy_semantics(legacy);
+    let mut output = StringBuilder::with_capacity(documents.len(), documents.len() * 8);
+    for (row, (document, path)) in documents.iter().zip(paths.iter()).enumerate() {
+        let (Some(document), Some(path)) = (document, path) else {
+            output.append_null();
+            continue;
+        };
+        if !short_ascii_json(
+            document,
+            original_document
+                .as_ref()
+                .and_then(|cache| cache.value(row)),
+        ) || !short_ascii_json(
+            path,
+            original_path.as_ref().and_then(|cache| cache.value(row)),
+        ) {
+            return None;
+        }
+        let path = resolved.path(row).ok()??;
+        if matches!(projection, RuntimeJsonProjection::Query) {
+            append_runtime_query(&mut reader, path, document, &mut output)?;
+        } else {
+            let value = reader.read(path, document).ok();
+            let text = value.as_ref().and_then(Value::text);
+            super::check_string_capacity(
+                output.values_slice().len(),
+                text.as_deref().map_or(0, str::len),
+            )
+            .ok()?;
+            output.append_option(text.as_deref());
+        }
+    }
+    Some(Arc::new(output.finish()))
+}
+
+fn append_runtime_query(
+    reader: &mut Reader,
+    path: &Path<'_>,
+    document: &str,
+    out: &mut StringBuilder,
+) -> Option<()> {
+    if let Some(result) = reader.write_query_container(path, document, "WITHOUT_ARRAY", out) {
+        result.ok()?;
+    } else {
+        match reader.read_query(path, document, &[]) {
+            Ok(Value::CapturedContainer(raw)) => write_container(raw, false, out).ok()?,
+            _ => {
+                out.append_null();
+                return Some(());
+            }
+        }
+    }
+    super::check_string_capacity(out.values_slice().len(), 0).ok()?;
+    out.append_value("");
+    Some(())
 }
 
 /// Parse each selected path once per batch and retain its borrowed text. The
