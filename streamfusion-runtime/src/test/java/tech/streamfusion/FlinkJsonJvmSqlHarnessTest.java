@@ -87,6 +87,18 @@ class FlinkJsonJvmSqlHarnessTest {
   }
 
   @Test
+  void runtimeQueryTerminalSelectorsPreservePathModeAndEmptyResults() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        tech.streamfusion.compat.FlinkTestCapabilities.DYNAMIC_JSON_QUERY);
+    String sql = "SELECT id, JSON_QUERY(s, p) FROM inputs";
+    var plan = tech.streamfusion.planner.NativePlanner.explain(terminalRuntimePaths(), sql);
+    assertTrue(plan.contains("nativeFunctions=[JSON_QUERY]"), plan);
+    assertTrue(plan.contains("jvmFunctions=[JSON_QUERY]"), plan);
+    NativeFailureParity.run(FlinkJsonJvmSqlHarnessTest::terminalRuntimePaths, sql)
+        .assertSuccess(NativeFailureParity.Route.NATIVE);
+  }
+
+  @Test
   void runtimeAndStaticReadersKeepTheirSharedEvaluationSchedule() throws Exception {
     String sql = "SELECT id, JSON_VALUE(s,p), JSON_VALUE(s,'$.b') FROM inputs";
     if (!tech.streamfusion.compat.JsonRuntimeCompat.LEGACY_SQL_JSON) {
@@ -317,6 +329,11 @@ class FlinkJsonJvmSqlHarnessTest {
   private static TableEnvironment numericRuntimePaths() {
     return dynamicPaths(null, "$.a[?(@.x > 0)]", "$.a[?(@.x <= -1)]", "$.a[?(@.x>=1)]",
         "$.a[?(@.x<0)]", "$.a");
+  }
+
+  private static TableEnvironment terminalRuntimePaths() {
+    return dynamicPaths(null, "$.a[*]", "$.a[0,2,-1]", "$.a[-2:]", "$.a[*].x", "$.a..x",
+        "$.a..*", "$.a[?(@.x)]");
   }
 
   private static TableEnvironment dynamicPaths() {

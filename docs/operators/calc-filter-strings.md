@@ -1226,8 +1226,10 @@ Mixed expressions whose kernels cannot consume the represented string carrier st
 their types are checked during encoding, before physical-plan substitution.
 
 On Flink 2.2, `JSON_QUERY(s,p)` over direct character columns can use the runtime
-path grammar of [JSON_VALUE](#json_value), including a terminal numeric filter on a definite
-path. The certified projection uses WITHOUT ARRAY WRAPPER and both NULL policies. It
+path grammar of [JSON_VALUE](#json_value) and terminal bracket wildcards, wildcard member
+chains, signed index unions and slices, recursive descent, member-existence filters, and
+numeric filters on a definite path. The certified projection uses WITHOUT ARRAY WRAPPER
+and both NULL policies. It
 serializes selected arrays and objects and applies the released strict/lax mode to missing
 paths and scalar results. It reads ordinary and represented Arrow string columns, checking
 cached Java text before evaluation. Other batches retain the generated evaluator.

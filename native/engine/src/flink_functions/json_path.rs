@@ -109,19 +109,7 @@ pub(crate) fn runtime_json_path(
         }
         let (path, selection) = resolved.path(row).ok()??;
         if let Some(selection) = selection {
-            match reader.read_selection_parent(path, document, &[]) {
-                Ok(Some(Value::CapturedContainer(raw))) => {
-                    match write_selection(raw, selection, false, false, &mut output).ok()? {
-                        SelectionWrite::Written => {
-                            super::check_string_capacity(output.values_slice().len(), 0).ok()?;
-                            output.append_value("");
-                        }
-                        SelectionWrite::FilterError => output.append_null(),
-                    }
-                }
-                Ok(Some(Value::Missing)) => output.append_value("[]"),
-                _ => output.append_null(),
-            }
+            append_runtime_selection(&mut reader, path, selection, document, &mut output)?;
         } else if query {
             append_runtime_query(&mut reader, path, document, &mut output)?;
         } else {
@@ -139,16 +127,25 @@ pub(crate) fn runtime_json_path(
 }
 
 fn runtime_projection_path(path: &str, query: bool) -> Option<(Path<'_>, Option<Selection>)> {
-    let (prefix, selection) = if query && path.contains("[?(@.") {
-        let (prefix, Some(selection @ Selection::NumericFilter(..))) = Selection::split(path)
-        else {
-            return None;
-        };
-        (prefix, Some(selection))
-    } else {
-        (path, None)
-    };
-    runtime_definite_path(prefix).map(|path| (path, selection))
+    if let Some(definite) = runtime_definite_path(path) {
+        return Some((definite, None));
+    }
+    if !query {
+        return None;
+    }
+    let (prefix, selection) = Selection::split(path);
+    let selection = selection?;
+    match selection {
+        Selection::Wildcard
+        | Selection::WildcardMembers(_)
+        | Selection::Descendants(_)
+        | Selection::ExistsFilter(_)
+        | Selection::NumericFilter(..)
+        | Selection::Indexes(_)
+        | Selection::Slice(Some(_), _)
+        | Selection::Slice(_, Some(_)) => Some((runtime_definite_path(prefix)?, Some(selection))),
+        _ => None,
+    }
 }
 
 fn runtime_definite_path(path: &str) -> Option<Path<'_>> {
@@ -186,6 +183,35 @@ fn append_runtime_query(
     Some(())
 }
 
+fn append_runtime_selection(
+    reader: &mut Reader,
+    path: &Path<'_>,
+    selection: &Selection,
+    document: &str,
+    output: &mut StringBuilder,
+) -> Option<()> {
+    let array_selector = matches!(selection, Selection::Indexes(_) | Selection::Slice(..));
+    let filter = matches!(
+        selection,
+        Selection::ExistsFilter(_) | Selection::NumericFilter(..)
+    );
+    match reader.read_selection_parent(path, document, &[]) {
+        Ok(Some(Value::CapturedContainer(raw))) if !array_selector || raw.starts_with('[') => {
+            match write_selection(raw, selection, false, false, output).ok()? {
+                SelectionWrite::Written => {
+                    super::check_string_capacity(output.values_slice().len(), 0).ok()?;
+                    output.append_value("");
+                }
+                SelectionWrite::FilterError => output.append_null(),
+            }
+        }
+        Ok(Some(Value::Missing)) => output.append_value("[]"),
+        Ok(Some(_)) if !filter && (path.lax || !array_selector) => output.append_value("[]"),
+        _ => output.append_null(),
+    }
+    Some(())
+}
+
 #[cfg(test)]
 #[test]
 fn runtime_query_numeric_filter_qualifies_only_verified_paths() {
@@ -217,6 +243,52 @@ fn runtime_query_numeric_filter_qualifies_only_verified_paths() {
 
     let documents: ArrayRef = Arc::new(StringArray::from(vec!["{}"]));
     for path in ["$.a[?(@.n==1)]", "$.a[?(@.n>0)].n", "$.a[?(@.n>1.5)]"] {
+        let paths: ArrayRef = Arc::new(StringArray::from(vec![path]));
+        assert!(runtime_json_path(
+            &[documents.clone(), paths],
+            &[],
+            RuntimeJsonProjection::Query
+        )
+        .is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_query_terminal_selectors_apply_their_released_result_policies() {
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"a":[{"n":2},{"n":null},{"m":3}]}"#,
+        r#"{"a":[{"n":2},{"n":null},{"m":3}]}"#,
+        r#"{"a":[1,2,3]}"#,
+        r#"{"a":[1,2,3]}"#,
+        r#"{"a":{"n":3}}"#,
+        r#"{"a":{"n":3}}"#,
+        r#"{"a":{"n":3}}"#,
+    ]));
+    let paths: ArrayRef = Arc::new(StringArray::from(vec![
+        "$.a[?(@.n)]",
+        "$.a[*].n",
+        "$.a[0,-1,0]",
+        "$.a[-2:]",
+        "strict $.a[0:1]",
+        "lax $.a[0:1]",
+        "$.a..n",
+    ]));
+    let actual = runtime_json_path(&[documents, paths], &[], RuntimeJsonProjection::Query).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        &StringArray::from(vec![
+            Some(r#"[{"n":2},{"n":null}]"#),
+            Some("[2,null]"),
+            Some("[1,3,1]"),
+            Some("[2,3]"),
+            None,
+            Some("[]"),
+            Some("[3]"),
+        ])
+    );
+    let documents: ArrayRef = Arc::new(StringArray::from(vec!["{}"]));
+    for path in ["$.a[:]", "$.a.length()", r#"$.a["x","y"]"#] {
         let paths: ArrayRef = Arc::new(StringArray::from(vec![path]));
         assert!(runtime_json_path(
             &[documents.clone(), paths],
