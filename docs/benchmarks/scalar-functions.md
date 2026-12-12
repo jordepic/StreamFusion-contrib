@@ -308,6 +308,29 @@ runs, use `SF_INTEGRAL_CORPUS=json-raw`, `SF_INTEGRAL_EXPRESSION='JSON_ARRAY(JSO
 and the same `VARCHAR(4096)`, nullable binary-row fixture and trial sizes
 described above. Set `SF_INTEGRAL_PREVIOUS=1` with the preceding build.
 
+## Raw JSON input to a single-key JSON_OBJECT
+
+The workload evaluates `JSON_OBJECT('x' VALUE JSON(document))` over a
+runtime character column with ASCII objects, numbers, arrays and SQL NULLs.
+The `30077d5b15` build evaluates the object through Flink inside NativeCalc.
+The `f305b3ab50` change parses and serializes the qualified input in Rust.
+Both used the same Flink 2.2.1, Temurin 17.0.17+10, Apple M4 and release+mimalloc
+configuration as the raw-array fixture.
+
+| Boundary | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | 1.234 | 1.333 | 1.225 | 0.952 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | 4.277 | 23.029 | 6.939 | 2.749 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | 34.455 | 43.411 | 35.058 | 19.229 |
+
+Prepared runs preserve seven warmups and seven measured trials and match
+output checksums. The complete jobs retain both row/Arrow transposes and use
+one warmup and three alternating trials. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=raw_json_object` for the complete jobs.
+The prepared runs use the raw-array input `SF_INTEGRAL_CORPUS=json-raw`
+with `SF_INTEGRAL_EXPRESSION="JSON_OBJECT('x' VALUE JSON(v))"`.
+
 ## Runtime paths in JSON_VALUE
 
 The `runtime_json_path` workload evaluates `JSON_VALUE(s, p)` with separate
