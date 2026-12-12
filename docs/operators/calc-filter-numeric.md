@@ -1244,6 +1244,10 @@ released compact or wide decimal conversion. These workers skip JVM
 evaluator registration for the expressions. The plan carries Flink's evaluator for other
 worker profiles. POWER preserves the released NaN results for unit bases with infinite
 exponents and for 1 with a NaN exponent.
+Verified DOUBLE arithmetic inputs also use these kernels. The native producer
+evaluates same-width addition, subtraction, multiplication and division, and
+widening approximate-numeric casts. The worker kernel and generated evaluator
+receive the same DOUBLE operands.
 
 The Arm comparison used 200,000 seeded pairs and 650,000 edge-biased pairs, including signed
 zero, subnormals, inputs close to pi/2, overflow, and fractional or integer exponents.

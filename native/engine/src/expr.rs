@@ -801,7 +801,8 @@ pub(crate) fn build_expr(
                         .map(|child| {
                             use datafusion::prelude::Expr;
                             let Expr::Column(column) = &child else {
-                                unreachable!("Arm math inputs are direct numeric columns");
+                                // Computed operands enter the certificate as DOUBLE.
+                                return child;
                             };
                             match schema.field_with_name(&column.name).unwrap().data_type() {
                                 DataType::Float64 => child,

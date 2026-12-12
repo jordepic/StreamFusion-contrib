@@ -133,7 +133,7 @@ final class NumericExpressionSemantics {
     return call.getOperands().stream().allMatch(NumericExpressionSemantics::nativeFloatingPredicateOperand);
   }
 
-  private static boolean nativeFloatingPredicateOperand(RexNode operand) {
+  static boolean nativeFloatingPredicateOperand(RexNode operand) {
     if (!SqlTypeFamily.APPROXIMATE_NUMERIC.contains(operand.getType())) return false;
     if (operand instanceof RexInputRef || operand instanceof RexLiteral) return true;
     if (!(operand instanceof RexCall)) return false;

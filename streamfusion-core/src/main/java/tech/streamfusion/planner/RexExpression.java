@@ -5401,9 +5401,18 @@ final class RexExpression implements EncodedExpression {
     List<RexNode> arguments = new ArrayList<>();
     List<org.apache.flink.table.types.logical.LogicalType> types = new ArrayList<>();
     List<Integer> codes = new ArrayList<>();
+    int armMath = certifiedArmMath(call);
     RexNode expression;
     try {
-      expression = hostExpressionArguments(call, arguments, types, codes, fuseConsumers);
+      if (armMath == 0) {
+        expression = hostExpressionArguments(call, arguments, types, codes, fuseConsumers);
+      } else {
+        List<RexNode> operands = new ArrayList<>();
+        for (RexNode operand : call.getOperands()) {
+          operands.add(hostExpressionInput(operand, arguments, types, codes));
+        }
+        expression = call.clone(call.getType(), operands);
+      }
     } catch (IllegalArgumentException e) {
       return reject(e.getMessage());
     }
@@ -5462,7 +5471,6 @@ final class RexExpression implements EncodedExpression {
     for (org.apache.flink.table.functions.ScalarFunction dependency : function.functions()) {
       if (!claimUdfEvaluation(dependency)) return false;
     }
-    int armMath = certifiedArmMath(call, arguments);
     int halfPower = exactHalfPower(call, arguments);
     int certified = armMath != 0 ? armMath : rawJson;
     boolean localJsonValue = directRuntimeJsonValue(call);
@@ -5534,12 +5542,16 @@ final class RexExpression implements EncodedExpression {
     return true;
   }
 
-  private static int certifiedArmMath(RexCall call, List<RexNode> arguments) {
-    // The worker receives the operands of Flink's direct numeric overload in the same order.
-    if (!arguments.equals(call.getOperands()) || call.getType().getSqlTypeName() != SqlTypeName.DOUBLE
-        || arguments.stream().anyMatch(arg -> !(arg instanceof RexInputRef)
-            || arg.getType().getSqlTypeName() != SqlTypeName.DOUBLE
-                && !SqlTypeFamily.EXACT_NUMERIC.contains(arg.getType()))
+  private static int certifiedArmMath(RexCall call) {
+    // Compute only total IEEE arithmetic here. Its verified DOUBLE result can
+    // feed the worker kernel or the released evaluator for the same overload.
+    List<RexNode> arguments = call.getOperands();
+    if (call.getType().getSqlTypeName() != SqlTypeName.DOUBLE
+        || !arguments.stream().allMatch(arg -> arg instanceof RexInputRef
+            && (arg.getType().getSqlTypeName() == SqlTypeName.DOUBLE
+                || SqlTypeFamily.EXACT_NUMERIC.contains(arg.getType()))
+            || arg instanceof RexCall && arg.getType().getSqlTypeName() == SqlTypeName.DOUBLE
+                && nativeFloatingPredicateOperand(arg))
         || NativeConfig.allowsIncompatible(call.getOperator().getName())) return 0;
     if (call.getOperator() == FlinkSqlOperatorTable.EXP && arguments.size() == 1)
       return CertifiedOp.ARM_EXP;

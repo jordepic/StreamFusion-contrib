@@ -213,6 +213,25 @@ class FlinkExactFloatingMathSqlHarnessTest {
   }
 
   @Test
+  void computedDoubleInputsFeedVerifiedWorkerMath() throws Exception {
+    String sql = "SELECT id,EXP(x+y),TAN(x-y),COT(x*y),POWER(x+y,x-y),"
+        + "LN(x/y),LOG10(x+y),LOG2(x+y),LOG(x-y,x+y) FROM src";
+    var table = input(true);
+    var scan = NativePlanner.install(table);
+    assertTrue(table.explainSql(sql).contains("NativeCalc"));
+    var routes = scan.functionExecutions().stream()
+        .filter(route -> route.contains("native=["))
+        .map(route -> route.split("jvm=\\[", 2)[0])
+        .collect(java.util.stream.Collectors.joining(" "));
+    for (String function : List.of("EXP", "TAN", "COT", "POWER", "LN", "LOG", "LOG10", "LOG2")) {
+      assertTrue(java.util.regex.Pattern.compile("\\b" + function + "\\b").matcher(routes).find(),
+          scan.explainSummary());
+    }
+    compare(() -> input(true), sql);
+    compare(() -> input(true), sql + " WHERE id<0");
+  }
+
+  @Test
   void qualifiedArmWorkersDoNotRegisterTheMathEvaluator() throws Exception {
     var function = new ArmMathFallback();
     var descriptor = NativeUdf.Descriptor.forArmMathFallback(function,
