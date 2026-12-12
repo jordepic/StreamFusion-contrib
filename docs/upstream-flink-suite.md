@@ -676,8 +676,9 @@ contributes no rows.
 
 For direct summary calls, use `--sql-inventory <directory> --flink-line 2.2` (or `1.18`).
 The normal hosted runtime shards collect this evidence on both Flink lines and upload the
-per-invocation audit for every shard. The exact route requirements still apply to the
-versioned fixture scope below.
+per-invocation audit. Each shard checks the exact route requirements for its assigned
+classes. The aggregate gate checks that the shard reports cover the entire versioned
+fixture scope exactly once.
 Add repeatable `--require-runtime-route-prefix <class#method-prefix>` options to declare the
 scope that must have classified runtime evidence. Every matching parameterized case must be
 classified; an empty prefix, a prefix matching no cases, missing inventory or an unclassified
