@@ -55,6 +55,7 @@ class FlinkLegacyBasicCastSqlHarnessTest {
         "SELECT id,CAST(CAST(n AS STRING) AS CHAR(8)),TRY_CAST(CAST(n AS STRING) AS VARCHAR(6)),"
             + "CHAR_LENGTH(TRY_CAST(CAST(n AS STRING) AS CHAR(4))),"
             + "TRY_CAST(CAST(b AS STRING) AS VARCHAR(3)),"
+            + "TRY_CAST(CAST(n AS STRING) AS CHAR(2147483647)),"
             + "CASE WHEN n<0 THEN TRY_CAST(CAST(n AS STRING) AS CHAR(4)) END FROM src",
         legacy, type, rows);
   }
@@ -69,7 +70,8 @@ class FlinkLegacyBasicCastSqlHarnessTest {
     }
     FlinkBooleanStringCastSqlHarnessTest.assertRuntimeCasts(
         "SELECT id,TRY_CAST(s AS CHAR(2)),TRY_CAST(s AS VARCHAR(2)),"
-            + "TRY_CAST(c AS VARCHAR(8)),TRY_CAST(c AS STRING) FROM src",
+            + "TRY_CAST(c AS VARCHAR(8)),TRY_CAST(c AS STRING),"
+            + "CAST(s AS CHAR(2147483647)),TRY_CAST(c AS CHAR(2147483647)) FROM src",
         legacy, ROW(FIELD("id", INT()), FIELD("s", STRING()), FIELD("c", VARCHAR(6))), rows);
   }
 

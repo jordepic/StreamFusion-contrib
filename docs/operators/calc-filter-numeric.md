@@ -710,7 +710,8 @@ use Rust for CAST and TRY_CAST to STRING/VARCHAR/CHAR.
 Legacy character casts preserve the original text without applying default
 projection trimming or padding, including empty, overlength and surrogate-containing
 strings. Direct character TRY_CAST uses the same identity rule in legacy mode and
-for verified modern widening. Modern CHAR/VARCHAR casts also apply width and padding
+for verified modern widening. A target length of 2,147,483,647 preserves the text
+in either mode. Modern bounded CHAR/VARCHAR casts apply width and padding
 in Rust to verified ASCII numeric and Boolean formatters. The same proofs cover
 those casts in CASE branches and length expressions. Sink length and NOT NULL
 enforcement remain separate downstream contracts.

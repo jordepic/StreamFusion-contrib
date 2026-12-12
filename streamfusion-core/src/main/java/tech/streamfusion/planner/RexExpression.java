@@ -4737,6 +4737,7 @@ final class RexExpression implements EncodedExpression {
         && Boolean.FALSE.equals(legacyCastBehaviour)
         && SqlTypeFamily.CHARACTER.contains(sourceType)
         && SqlTypeFamily.CHARACTER.contains(resultType)
+        && resultType.getPrecision() != Integer.MAX_VALUE
         && (targetType == SqlTypeName.CHAR || resultType.getPrecision() < sourceType.getPrecision())
         && !org.apache.calcite.sql.type.SqlTypeUtil.equalSansNullability(sourceType, resultType)
         && (call.getOperands().get(0) instanceof RexInputRef
@@ -4753,7 +4754,8 @@ final class RexExpression implements EncodedExpression {
       RexNode operand = call.getOperands().get(0);
       boolean plainAscii = nativePrimitiveAsciiResult(operand)
           && !requiresRowShortCircuit(operand);
-      boolean identity = Boolean.TRUE.equals(legacyCastBehaviour)
+      boolean identity = resultType.getPrecision() == Integer.MAX_VALUE
+          || Boolean.TRUE.equals(legacyCastBehaviour)
           || targetType == SqlTypeName.VARCHAR && resultType.getPrecision() >= sourceType.getPrecision()
           || org.apache.calcite.sql.type.SqlTypeUtil.equalSansNullability(sourceType, resultType);
       if (plainAscii && !identity && Boolean.FALSE.equals(legacyCastBehaviour)) {
