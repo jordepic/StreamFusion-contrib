@@ -107,6 +107,38 @@ for array selectors. The batch-size, loop, warmup and trial arguments are
 `16 512 7 7` or `1024 64 7 7`. Use the preceding release encoder and binary
 with `SF_INTEGRAL_PREVIOUS=1` for the preceding controls.
 
+## Computed predicates in Boolean character casts
+
+The FLOAT/DOUBLE and nullable DECIMAL predicate changes in `d368944b7b`
+reuse the same native runtime as `19b3b012ae`. The comparison uses released
+Flink 2.2.1, Temurin 17.0.17, UTC and release+mimalloc on Apple M4.
+The preceding plan evaluates the CAST and TRY_CAST expressions through
+Flink inside NativeCalc. The candidate lowers the arithmetic, predicates
+and character formatting to the existing Rust kernels.
+
+| Boundary | Workload | Preceding stock | Preceding StreamFusion | Candidate stock | Candidate StreamFusion |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Complete job, 1,000,000 rows (s) | Floating predicates | 0.735 | 0.629 | 0.718 | 0.571 |
+| Complete job, 1,000,000 rows (s) | DECIMAL predicates | 0.741 | 0.592 | 0.733 | 0.580 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | Floating predicates | 0.409 | 16.900 | 0.269 | 1.474 |
+| Prepared, 16 rows per batch, 8,192 rows (ms) | DECIMAL predicates | 0.258 | 7.134 | 0.540 | 0.963 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | Floating predicates | 2.356 | 11.033 | 2.285 | 0.953 |
+| Prepared, 1,024 rows per batch, 65,536 rows (ms) | DECIMAL predicates | 2.095 | 3.842 | 3.280 | 1.443 |
+
+Complete jobs retain both Arrow transposes, with one warmup and three
+alternating trials. The prepared driver verifies native CAST execution
+with an empty evaluator list and compares equal output checksums. It uses
+seven warmups and seven measured trials. Stock Flink is faster at 16 rows
+per batch for both workloads. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
+Select `-Dnative.scalar.cases=floating_predicate_cast,decimal_predicate_cast`
+for the complete jobs. For prepared runs, use DOUBLE with a secondary
+DOUBLE column for
+`CAST((v+n)/n > v AS STRING),TRY_CAST((v-n) <= (v*n) AS VARCHAR(4))`.
+Use DECIMAL(18,3) without a secondary column for
+`CAST((v+v) <= (v-v) AS STRING),TRY_CAST(((v*v)*v) IS NULL AS VARCHAR(4))`.
+Use the nullable binary-row setup and trial sizes described above.
+
 ## Verified Arm elementary math
 
 The five-projection workload evaluates EXP, TAN, POWER, LOG10 and two-argument LOG
