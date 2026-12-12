@@ -1,5 +1,6 @@
 use super::json_path::{
-    with_reader, write_container, write_scalar, write_selection, Path, Selection, Value,
+    with_reader, write_container, write_scalar, write_selection, Path, Selection, SelectionWrite,
+    Value,
 };
 use super::json_serialize::{finish, write_error};
 use super::json_value::{empty_result, escaped_document, literal};
@@ -89,7 +90,10 @@ impl ScalarUDFImpl for JsonQuery {
                         .unwrap_or((document, &[]));
                     let members = matches!(selection, Selection::Members(_));
                     let length = matches!(selection, Selection::Length);
-                    let filter = matches!(selection, Selection::ExistsFilter(_));
+                    let filter = matches!(
+                        selection,
+                        Selection::ExistsFilter(_) | Selection::NumericFilter(_, _, _)
+                    );
                     let wrapped = wrapper == "UNCONDITIONAL_ARRAY"
                         || members && wrapper == "CONDITIONAL_ARRAY";
                     let accepts_object = members
@@ -111,10 +115,15 @@ impl ScalarUDFImpl for JsonQuery {
                             if (raw.starts_with('[') && !members)
                                 || (raw.starts_with('{') && accepts_object) =>
                         {
-                            write_selection(raw, selection, legacy, wrapped, &mut output)
-                                .map_err(write_error)?;
-                            super::check_string_capacity(output.values_slice().len(), 0)?;
-                            output.append_value("");
+                            match write_selection(raw, selection, legacy, wrapped, &mut output)
+                                .map_err(write_error)?
+                            {
+                                SelectionWrite::Written => {
+                                    super::check_string_capacity(output.values_slice().len(), 0)?;
+                                    output.append_value("");
+                                }
+                                SelectionWrite::FilterError => error.write(&mut output, legacy)?,
+                            }
                         }
                         Ok(Some(_)) if members || length => {
                             if path.lax { empty } else { error }.write(&mut output, legacy)?;

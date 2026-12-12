@@ -161,6 +161,8 @@ public final class IntegralExpressionBenchmarkFunctions {
     rows = new RowData[count];
     boolean runtimeJsonPath = "json-runtime-path".equals(System.getenv("SF_INTEGRAL_CORPUS"));
     boolean runtimeJsonQuery = "json-runtime-query".equals(System.getenv("SF_INTEGRAL_CORPUS"));
+    boolean jsonNumericFilter = "json-numeric-filter".equals(System.getenv("SF_INTEGRAL_CORPUS"));
+    boolean runtimeNumericFilter = jsonNumericFilter && !secondary.isEmpty();
     for (int i = 0; i < count; i++) {
       Object primary = nullable && i % 7 == 0 ? null : value(type, i);
       RowData row;
@@ -168,6 +170,8 @@ public final class IntegralExpressionBenchmarkFunctions {
         row = GenericRowData.of(primary);
       } else {
         Object second = nullable && i % 11 == 0 ? null
+            : runtimeNumericFilter
+                ? StringData.fromString(RUNTIME_JSON_NUMERIC_PATHS[(i + 3) % RUNTIME_JSON_NUMERIC_PATHS.length])
             : runtimeJsonPath || runtimeJsonQuery
                 ? StringData.fromString(runtimeJsonPath(i + 3, runtimeJsonQuery))
             : value(secondary, i + 3);
@@ -187,7 +191,7 @@ public final class IntegralExpressionBenchmarkFunctions {
     if (!previous) {
       if (rawJson) hybridJson = "JSON_ARRAY";
       else if (runtimeJsonPath) hybridJson = "JSON_VALUE";
-      else if (runtimeJsonQuery) hybridJson = "JSON_QUERY";
+      else if (runtimeJsonQuery || runtimeNumericFilter) hybridJson = "JSON_QUERY";
     }
     if (!workerArmMath && hybridJson == null
         && (previous && !previousNative) == encoded.jvmFunctionCalls().isEmpty())
@@ -400,6 +404,9 @@ public final class IntegralExpressionBenchmarkFunctions {
       return "{\"z\":" + row + ",\"a\":[true,1.2300,null],\"p\":\"text\"}";
     if ("json-runtime-path".equals(corpus) || "json-runtime-query".equals(corpus))
       return "{\"n\":" + row + ",\"b\":[false,\"text\"],\"u\":{\"z\":12.30}}";
+    if ("json-numeric-filter".equals(corpus))
+      return "{\"a\":[{\"z\":" + row + ".25},{\"z\":-" + row
+          + "},{\"z\":\"2\"},{\"n\":true}],\"p\":\"text\"}";
     if ("cast-text".equals(corpus)) {
       switch (row % 7) {
         case 0: return "-1.005";
@@ -446,6 +453,10 @@ public final class IntegralExpressionBenchmarkFunctions {
   };
   private static final String[] RUNTIME_JSON_QUERY_PATHS = {
       "strict $.b", "lax $.u", "$.b", "$.missing", "$.u"
+  };
+  private static final String[] RUNTIME_JSON_NUMERIC_PATHS = {
+      "$.a[?(@.z > 0)]", "$.a[?(@.z <= 0)]", "strict $.a[?(@.z >= 1)]",
+      "lax $.a[?(@.z < -1)]", "$.missing[?(@.z>0)]"
   };
 
   public static long temporalMillis(long row) {

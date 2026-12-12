@@ -412,6 +412,15 @@ fn main() {
                         } else if corpus == "json-runtime-query" {
                             ["strict $.b", "lax $.u", "$.b", "$.missing", "$.u"][(row + 3) % 5]
                                 .into()
+                        } else if corpus == "json-numeric-filter" {
+                            [
+                                "$.a[?(@.z > 0)]",
+                                "$.a[?(@.z <= 0)]",
+                                "strict $.a[?(@.z >= 1)]",
+                                "lax $.a[?(@.z < -1)]",
+                                "$.missing[?(@.z>0)]",
+                            ][(row + 3) % 5]
+                                .into()
                         } else {
                             json_text(row + 3, &corpus)
                         }
@@ -644,6 +653,11 @@ fn json_text(row: usize, corpus: &str) -> String {
         "json-raw" => format!(r#"{{"z":{row},"a":[true,1.2300,null],"p":"text"}}"#),
         "json-runtime-path" | "json-runtime-query" => {
             format!(r#"{{"n":{row},"b":[false,"text"],"u":{{"z":12.30}}}}"#)
+        }
+        "json-numeric-filter" => {
+            format!(
+                r#"{{"a":[{{"z":{row}.25}},{{"z":-{row}}},{{"z":"2"}},{{"n":true}}],"p":"text"}}"#
+            )
         }
         "cast-text" => match row % 7 {
             0 => "-1.005".into(),

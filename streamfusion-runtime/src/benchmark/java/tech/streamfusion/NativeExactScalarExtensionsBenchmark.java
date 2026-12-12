@@ -30,17 +30,23 @@ class NativeExactScalarExtensionsBenchmark {
         new String[] {"arm_stddev", "STDDEV(y),STDDEV_POP(y),STDDEV_SAMP(y)"},
         new String[] {"raw_json", "JSON_ARRAY(JSON(document))"},
         new String[] {"runtime_json_path", "JSON_VALUE(document,s)"},
-        new String[] {"runtime_json_query", "JSON_QUERY(document,s)"});
+        new String[] {"runtime_json_query", "JSON_QUERY(document,s)"},
+        new String[] {"json_numeric_filter", "JSON_QUERY(document,'$.a[?(@.z > 0)]')"},
+        new String[] {"runtime_json_numeric_filter", "JSON_QUERY(document,s)"});
     String selection = System.getProperty("native.scalar.cases");
     List<String> runtimePaths = List.of("strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]");
     List<String> runtimeQueryPaths = List.of("strict $.b", "lax $.u", "$.b", "$.missing", "$.u");
+    List<String> numericFilterPaths = List.of("$.a[?(@.z > 0)]", "$.a[?(@.z <= 0)]",
+        "strict $.a[?(@.z >= 1)]", "lax $.a[?(@.z < -1)]", "$.missing[?(@.z>0)]");
     for (String[] entry : cases) {
       if (selection != null && !List.of(selection.split(",")).contains(entry[0])) continue;
       boolean rawJson = entry[0].equals("raw_json");
       boolean runtimePath = entry[0].equals("runtime_json_path");
       boolean runtimeQuery = entry[0].equals("runtime_json_query");
+      boolean runtimeNumericFilter = entry[0].equals("runtime_json_numeric_filter");
+      boolean numericFilter = runtimeNumericFilter || entry[0].equals("json_numeric_filter");
       boolean standardDeviation = entry[0].equals("arm_stddev");
-      if (selection == null && (rawJson || runtimePath || runtimeQuery || standardDeviation
+      if (selection == null && (rawJson || runtimePath || runtimeQuery || numericFilter || standardDeviation
           || entry[0].equals("arm_decimal_math") || entry[0].equals("arm_half_power")
           || entry[0].endsWith("_predicate_cast"))) continue;
       String sql = standardDeviation
@@ -60,6 +66,8 @@ class NativeExactScalarExtensionsBenchmark {
               text = runtimePaths.get((int) (index % runtimePaths.size()));
             } else if (runtimeQuery && index % 11 != 0) {
               text = runtimeQueryPaths.get((int) (index % runtimeQueryPaths.size()));
+            } else if (runtimeNumericFilter && index % 11 != 0) {
+              text = numericFilterPaths.get((int) (index % numericFilterPaths.size()));
             }
             String object = null;
             if (index % 13 != 0) {
@@ -67,6 +75,9 @@ class NativeExactScalarExtensionsBenchmark {
                 object = "{\"z\":" + index + ",\"a\":[true,1.2300,null],\"p\":\"text\"}";
               } else if (runtimePath || runtimeQuery) {
                 object = "{\"n\":" + index + ",\"b\":[false,\"text\"],\"u\":{\"z\":12.30}}";
+              } else if (numericFilter) {
+                object = "{\"a\":[{\"z\":" + index + ".25},{\"z\":-" + index
+                    + "},{\"z\":\"2\"},{\"n\":true}],\"p\":\"text\"}";
               } else if (index % 13 == 1) {
                 object = "bad";
               } else {

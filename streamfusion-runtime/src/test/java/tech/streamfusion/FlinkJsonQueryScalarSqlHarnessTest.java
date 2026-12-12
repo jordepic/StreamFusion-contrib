@@ -101,6 +101,17 @@ class FlinkJsonQueryScalarSqlHarnessTest {
         true);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"> 0", ">= 1", "< -1", "<= 0", "> 1"})
+  void numericFiltersPreserveReleasedPrecisionAndPolicies(String comparison) throws Exception {
+    String path = "$.a[?(@.z " + comparison + ")]";
+    verify(true, true, "SELECT id,JSON_QUERY(s,'strict " + path
+        + "' EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR),"
+        + "JSON_QUERY(s,'lax " + path
+        + "' WITH UNCONDITIONAL ARRAY WRAPPER EMPTY OBJECT ON EMPTY EMPTY ARRAY ON ERROR) FROM src",
+        true);
+  }
+
   @Test
   void caseSelectedPathsKeepPerRowModeAndParserState() throws Exception {
     String path = "CASE WHEN MOD(id,3)=0 THEN 'lax $.a' WHEN MOD(id,3)=1 THEN '$.a[-1]' "
@@ -158,7 +169,12 @@ class FlinkJsonQueryScalarSqlHarnessTest {
           + "\"p0\":0,\"p1\":1,\"p2\":2,\"p3\":3,\"p4\":4,\"p5\":5,\"p6\":6,\"p7\":7}",
       "{\"a\":{\"text\":\"" + "x".repeat(40000) + "\"}}",
       "{\"a\":{\"n\":1e2147483648}}", "{\"a\":{\"n\":" + "1".repeat(1001) + "}}",
-      "{\"a\":{\"n\":" + "[".repeat(1001) + "0" + "]".repeat(1001) + "}}"
+      "{\"a\":{\"n\":" + "[".repeat(1001) + "0" + "]".repeat(1001) + "}}",
+      "{\"a\":[{\"z\":1.00000000000000000001},{\"z\":0.99999999999999999999},"
+          + "{\"z\":-1.00000000000000000001},{\"z\":-0.0},{\"z\":null},{\"z\":\"2\"},{},"
+          + "{\"z\":1e-9999},{\"z\":2147483648}]}",
+      "{\"a\":[{\"z\":1},{\"z\":1e9999},{\"z\":-1e9999}]}",
+      "{\"a\":{\"z\":1.25}}"
   };
 
   private void verify(boolean nullable, boolean binary, String sql, boolean pure)

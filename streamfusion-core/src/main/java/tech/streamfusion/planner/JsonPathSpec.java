@@ -11,6 +11,8 @@ final class JsonPathSpec {
       Pattern.compile("^\\s*(strict|lax)\\s+(.+)$", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
   private static final String ESCAPE = "\\\\(?:u[0-9a-fA-F]{4}|[^u])";
   private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*");
+  private static final Pattern RELATIONAL_FILTER = Pattern.compile(
+      "\\[\\?\\(@\\.(" + IDENTIFIER.pattern() + ") *(<=|>=|<|>) *(-?[0-9]+) *\\)\\]$");
   private static final Pattern SLICE =
       Pattern.compile("\\[ *(-?[0-9]+)? *: *(-?[0-9]+)? *\\]");
   private static final Pattern WILDCARD_MEMBERS =
@@ -90,6 +92,18 @@ final class JsonPathSpec {
       if (IDENTIFIER.matcher(name).matches()) {
         String prefix = normalizeDefinite(trimmed.substring(0, filter));
         if (prefix != null) return prefix + "[?(@." + name + ")]";
+      }
+    }
+    var relation = RELATIONAL_FILTER.matcher(trimmed);
+    if (relation.find()) {
+      String prefix = normalizeDefinite(trimmed.substring(0, relation.start()));
+      if (prefix != null) {
+        try {
+          int literal = Integer.parseInt(relation.group(3));
+          return prefix + "[?(@." + relation.group(1) + relation.group(2) + literal + ")]";
+        } catch (NumberFormatException ignored) {
+          return null;
+        }
       }
     }
     int start = path.lastIndexOf('[', end - 1);

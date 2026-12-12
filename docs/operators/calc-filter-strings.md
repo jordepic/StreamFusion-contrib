@@ -1174,8 +1174,10 @@ quoted member-name union. A member union returns an object with the found names,
 JSON null values. It keeps selector order on 1.18 and sorts by Java UTF-16 order on 2.2.
 Terminal recursive member and wildcard selectors visit descendants in source order.
 A terminal member-existence filter includes matching objects even when the member contains
-JSON null. Terminal `length()` and `size()` read array or object size and apply the scalar
-wrapper policy.
+JSON null. Terminal numeric filters such as `$.a[?(@.n >= 1)]` support `<`, `<=`, `>` and
+`>=` on a named member and a signed INT literal. They compare JSON numbers, including
+the released 1.18 double conversion and the exact 2.2 decimal comparison. Terminal
+`length()` and `size()` read array or object size and apply the scalar wrapper policy.
 Object wildcards traverse values in original insertion order. A wildcard can be followed by
 a chain of named members, skipping branches without the requested member and retaining
 explicit JSON null matches. Index unions retain duplicates,
@@ -1223,12 +1225,12 @@ computed/conditional readers; compatible direct reader projections can share the
 Mixed expressions whose kernels cannot consume the represented string carrier stay generated;
 their types are checked during encoding, before physical-plan substitution.
 
-On Flink 2.2, `JSON_QUERY(s,p)` over direct character columns can use the same runtime
-path grammar as [JSON_VALUE](#json_value). The certified projection uses WITHOUT ARRAY
-WRAPPER and both NULL policies. It serializes selected arrays and objects and applies
-the NULL policies to missing paths and scalar results. It reads ordinary and represented
-Arrow string columns, checking cached Java text before evaluation. Other batches retain
-the generated evaluator.
+On Flink 2.2, `JSON_QUERY(s,p)` over direct character columns can use the runtime
+path grammar of [JSON_VALUE](#json_value), including a terminal numeric filter on a definite
+path. The certified projection uses WITHOUT ARRAY WRAPPER and both NULL policies. It
+serializes selected arrays and objects and applies the released strict/lax mode to missing
+paths and scalar results. It reads ordinary and represented Arrow string columns, checking
+cached Java text before evaluation. Other batches retain the generated evaluator.
 
 Unrestricted runtime paths, literal NULL paths, unverified continuations after branching selectors,
 additional filter and function arguments, ERROR ON ERROR, computed document inputs, ARRAY return types,

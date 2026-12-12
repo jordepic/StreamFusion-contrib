@@ -1,5 +1,6 @@
 use super::{number_text, unescape_utf16, Value};
 use simd_json::{Node as TapeNode, StaticNode};
+use std::cmp::Ordering;
 use std::fmt::{self, Write};
 
 pub(super) fn write_tape(
@@ -124,9 +125,28 @@ pub(crate) enum Selection {
     Length,
     Descendants(Option<String>),
     ExistsFilter(String),
+    NumericFilter(String, NumericRelation, i32),
     Members(Vec<String>),
     Indexes(Vec<i32>),
     Slice(Option<i32>, Option<i32>),
+}
+
+pub(crate) enum NumericRelation {
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+impl NumericRelation {
+    fn matches(&self, ordering: Ordering) -> bool {
+        match self {
+            Self::Less => ordering.is_lt(),
+            Self::LessOrEqual => !ordering.is_gt(),
+            Self::Greater => ordering.is_gt(),
+            Self::GreaterOrEqual => !ordering.is_lt(),
+        }
+    }
 }
 
 impl Selection {
@@ -152,11 +172,13 @@ impl Selection {
             }
         }
         if let Some((prefix, filter)) = path.rsplit_once("[?(@.") {
-            if let Some(name) = filter
-                .strip_suffix(")]")
-                .filter(|name| super::is_identifier(name))
-            {
-                return (prefix, Some(Self::ExistsFilter(name.into())));
+            if let Some(expression) = filter.strip_suffix(")]") {
+                if super::is_identifier(expression) {
+                    return (prefix, Some(Self::ExistsFilter(expression.into())));
+                }
+                if let Some(filter) = Self::numeric_filter(expression) {
+                    return (prefix, Some(filter));
+                }
             }
         }
         for (position, _) in path.rmatch_indices("[\"") {
@@ -176,6 +198,34 @@ impl Selection {
             return (path, None);
         };
         (prefix, Some(selection))
+    }
+
+    fn numeric_filter(expression: &str) -> Option<Self> {
+        let position = expression.find(['<', '>'])?;
+        let (name, relation) = expression.split_at(position);
+        let name = name.trim_end_matches(' ');
+        if !super::is_identifier(name) {
+            return None;
+        }
+        let (relation, literal) = if let Some(literal) = relation.strip_prefix("<=") {
+            (NumericRelation::LessOrEqual, literal)
+        } else if let Some(literal) = relation.strip_prefix(">=") {
+            (NumericRelation::GreaterOrEqual, literal)
+        } else if let Some(literal) = relation.strip_prefix('<') {
+            (NumericRelation::Less, literal)
+        } else {
+            (NumericRelation::Greater, relation.strip_prefix('>')?)
+        };
+        let literal = literal.trim_matches(' ');
+        let digits = literal.strip_prefix('-').unwrap_or(literal);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        Some(Self::NumericFilter(
+            name.into(),
+            relation,
+            literal.parse().ok()?,
+        ))
     }
 
     fn parse(selector: &str) -> Option<Self> {
@@ -201,13 +251,18 @@ impl Selection {
     }
 }
 
+pub(crate) enum SelectionWrite {
+    Written,
+    FilterError,
+}
+
 pub(crate) fn write_selection(
     raw: &str,
     selection: &Selection,
     legacy: bool,
     wrapped: bool,
     out: &mut impl Write,
-) -> fmt::Result {
+) -> Result<SelectionWrite, fmt::Error> {
     let mut parser = TreeParser {
         raw,
         position: 0,
@@ -226,7 +281,8 @@ pub(crate) fn write_selection(
         child = parser.nodes[child].next;
     }
     if matches!(selection, Selection::Length) {
-        return write!(out, "[{}]", children.len());
+        write!(out, "[{}]", children.len())?;
+        return Ok(SelectionWrite::Written);
     }
     if let Selection::Members(names) = selection {
         if !object {
@@ -262,7 +318,32 @@ pub(crate) fn write_selection(
         if wrapped {
             out.write_char(']')?;
         }
-        return Ok(());
+        return Ok(SelectionWrite::Written);
+    }
+    if let Selection::NumericFilter(member, relation, literal) = selection {
+        // Jayway evaluates a predicate once for an object and once per element for an array.
+        if object {
+            children.clear();
+            children.push(root);
+        }
+        let mut keep = 0;
+        for index in 0..children.len() {
+            let node = children[index];
+            let Some(member) = parser.find_member(node, member) else {
+                continue;
+            };
+            let NodeValue::Scalar(Value::Number(number)) = parser.nodes[member].value else {
+                continue;
+            };
+            let Ok(ordering) = compare_numeric_literal(number, *literal, legacy) else {
+                return Ok(SelectionWrite::FilterError);
+            };
+            if relation.matches(ordering) {
+                children[keep] = node;
+                keep += 1;
+            }
+        }
+        children.truncate(keep);
     }
     let position = |index: i32| {
         if index < 0 {
@@ -299,6 +380,11 @@ pub(crate) fn write_selection(
                         write_child(child)?;
                     }
                 }
+            }
+        }
+        Selection::NumericFilter(_, _, _) => {
+            for child in children {
+                write_child(child)?;
             }
         }
         Selection::Wildcard | Selection::WildcardMembers(_) => {
@@ -355,7 +441,61 @@ pub(crate) fn write_selection(
     if wrapped {
         out.write_char(']')?;
     }
-    Ok(())
+    Ok(SelectionWrite::Written)
+}
+
+fn compare_numeric_literal(raw: &str, literal: i32, legacy: bool) -> Result<Ordering, ()> {
+    if let Ok(integer) = raw.parse::<i64>() {
+        return Ok(integer.cmp(&i64::from(literal)));
+    }
+    let number = raw.parse::<f64>().map_err(|_| ())?;
+    let rounded_order = number.partial_cmp(&f64::from(literal)).ok_or(())?;
+    if legacy && raw.contains(['.', 'e', 'E']) {
+        // Jackson 2.14 materializes these values as double. Jayway cannot build
+        // its numeric comparison node from a non-finite double.
+        return number.is_finite().then_some(rounded_order).ok_or(());
+    }
+    if rounded_order != Ordering::Equal {
+        return Ok(rounded_order);
+    }
+
+    // A rounded tie can hide a difference in an exact JSON number. Compare
+    // significant digits without allocating a power of ten for large exponents.
+    let negative = raw.starts_with('-');
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let exponent = exponent.parse::<i64>().map_err(|_| ())?;
+    let mut digits = mantissa.bytes().filter(u8::is_ascii_digit).peekable();
+    let mut leading_zeros = 0i64;
+    while digits.peek() == Some(&b'0') {
+        digits.next();
+        leading_zeros += 1;
+    }
+    if digits.peek().is_none() {
+        return Ok(0.cmp(&literal));
+    }
+    if literal == 0 {
+        return Ok(if negative {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    let whole_digits =
+        mantissa.find('.').unwrap_or(mantissa.len()) as i64 + exponent - leading_zeros;
+    let target = literal.unsigned_abs().to_string();
+    let magnitude = whole_digits.cmp(&(target.len() as i64)).then_with(|| {
+        let width = mantissa.len().max(target.len());
+        digits
+            .chain(std::iter::repeat(b'0'))
+            .take(width)
+            .cmp(target.bytes().chain(std::iter::repeat(b'0')).take(width))
+    });
+    Ok(if negative {
+        magnitude.reverse()
+    } else {
+        magnitude
+    })
 }
 
 pub(crate) fn write_scalar(value: Value<'_>, legacy: bool, out: &mut impl Write) -> fmt::Result {
@@ -721,6 +861,36 @@ impl<'a> TreeParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_filters_preserve_exact_ties_and_legacy_floating_conversion() {
+        for (number, literal, exact, legacy) in [
+            (
+                "1.00000000000000000001",
+                1,
+                Ordering::Greater,
+                Ordering::Equal,
+            ),
+            ("0.99999999999999999999", 1, Ordering::Less, Ordering::Equal),
+            (
+                "-1.00000000000000000001",
+                -1,
+                Ordering::Less,
+                Ordering::Equal,
+            ),
+            ("1e-9999", 0, Ordering::Greater, Ordering::Equal),
+            ("-0.00", 0, Ordering::Equal, Ordering::Equal),
+            ("0.00", -1, Ordering::Greater, Ordering::Greater),
+        ] {
+            assert_eq!(compare_numeric_literal(number, literal, false), Ok(exact));
+            assert_eq!(compare_numeric_literal(number, literal, true), Ok(legacy));
+        }
+        assert_eq!(
+            compare_numeric_literal("1e9999", 0, false),
+            Ok(Ordering::Greater)
+        );
+        assert!(compare_numeric_literal("1e9999", 0, true).is_err());
+    }
 
     #[test]
     fn legacy_objects_keep_insertion_positions_and_last_values() {

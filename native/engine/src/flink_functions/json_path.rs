@@ -14,7 +14,7 @@ pub(super) use runtime::scheduled;
 pub(crate) use runtime::with_projection_readers;
 pub(super) use runtime::with_reader;
 mod query;
-pub(super) use query::{write_container, write_scalar, write_selection, Selection};
+pub(super) use query::{write_container, write_scalar, write_selection, Selection, SelectionWrite};
 
 pub(super) const INITIAL_TOKEN_BUFFER: usize = 4000;
 
@@ -88,11 +88,12 @@ pub(crate) fn runtime_json_path(
     };
     let documents = RuntimeStringColumn::new(document, caches.first())?;
     let paths = RuntimeStringColumn::new(path, caches.get(1))?;
+    let query = matches!(projection, RuntimeJsonProjection::Query);
     let mut resolved = PathInputs {
         literal: None,
         values: Some(paths.text),
         parsed: ahash::HashMap::default(),
-        parse: runtime_definite_path,
+        parse: |path| runtime_projection_path(path, query),
     };
     let legacy = matches!(projection, RuntimeJsonProjection::LegacyValue);
     let mut reader = Reader::new(INITIAL_TOKEN_BUFFER).with_legacy_semantics(legacy);
@@ -106,8 +107,22 @@ pub(crate) fn runtime_json_path(
         if !documents.is_supported(row, document) || !paths.is_supported(row, path) {
             return None;
         }
-        let path = resolved.path(row).ok()??;
-        if matches!(projection, RuntimeJsonProjection::Query) {
+        let (path, selection) = resolved.path(row).ok()??;
+        if let Some(selection) = selection {
+            match reader.read_selection_parent(path, document, &[]) {
+                Ok(Some(Value::CapturedContainer(raw))) => {
+                    match write_selection(raw, selection, false, false, &mut output).ok()? {
+                        SelectionWrite::Written => {
+                            super::check_string_capacity(output.values_slice().len(), 0).ok()?;
+                            output.append_value("");
+                        }
+                        SelectionWrite::FilterError => output.append_null(),
+                    }
+                }
+                Ok(Some(Value::Missing)) => output.append_value("[]"),
+                _ => output.append_null(),
+            }
+        } else if query {
             append_runtime_query(&mut reader, path, document, &mut output)?;
         } else {
             let value = reader.read(path, document).ok();
@@ -121,6 +136,19 @@ pub(crate) fn runtime_json_path(
         }
     }
     Some(Arc::new(output.finish()))
+}
+
+fn runtime_projection_path(path: &str, query: bool) -> Option<(Path<'_>, Option<Selection>)> {
+    let (prefix, selection) = if query && path.contains("[?(@.") {
+        let (prefix, Some(selection @ Selection::NumericFilter(..))) = Selection::split(path)
+        else {
+            return None;
+        };
+        (prefix, Some(selection))
+    } else {
+        (path, None)
+    };
+    runtime_definite_path(prefix).map(|path| (path, selection))
 }
 
 fn runtime_definite_path(path: &str) -> Option<Path<'_>> {
@@ -156,6 +184,47 @@ fn append_runtime_query(
     super::check_string_capacity(out.values_slice().len(), 0).ok()?;
     out.append_value("");
     Some(())
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_query_numeric_filter_qualifies_only_verified_paths() {
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"a":[{"n":2},{"n":1.00000000000000000001},{"n":1},{"n":"2"}]}"#,
+        "{}",
+        "{}",
+        r#"{"a":{"n":-1}}"#,
+        r#"{"a":3}"#,
+    ]));
+    let paths: ArrayRef = Arc::new(StringArray::from(vec![
+        "$.a[?(@.n > 1)]",
+        "lax $.a[?(@.n > 1)]",
+        "strict $.a[?(@.n > 1)]",
+        "$.a[?(@.n<=-1)]",
+        "$.a[?(@.n > 1)]",
+    ]));
+    let actual = runtime_json_path(&[documents, paths], &[], RuntimeJsonProjection::Query).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        &StringArray::from(vec![
+            Some(r#"[{"n":2},{"n":1.00000000000000000001}]"#),
+            Some("[]"),
+            None,
+            Some(r#"[{"n":-1}]"#),
+            None,
+        ])
+    );
+
+    let documents: ArrayRef = Arc::new(StringArray::from(vec!["{}"]));
+    for path in ["$.a[?(@.n==1)]", "$.a[?(@.n>0)].n", "$.a[?(@.n>1.5)]"] {
+        let paths: ArrayRef = Arc::new(StringArray::from(vec![path]));
+        assert!(runtime_json_path(
+            &[documents.clone(), paths],
+            &[],
+            RuntimeJsonProjection::Query
+        )
+        .is_none());
+    }
 }
 
 /// Parse each selected path once per batch and retain its borrowed text. The
