@@ -225,7 +225,10 @@ Native, unconditionally, with no host involvement:
   resolved precision/scale, and overflow stays SQL NULL. CAST admits nullable computed operands
   and NOT NULL trees whose resolved precision covers every addition carry and product and whose
   scales preserve all fractional digits. The range proof also covers ABS, negation and same-scale
-  widening of those trees. TRY_CAST admits verified trees whose arithmetic can overflow and exposes
+  widening of those trees, and exact integer inputs at their declared signed width. Division and
+  remainder by a nonzero DECIMAL literal can feed these character consumers when their full result
+  range fits the declared precision after Flink's rounding. The remainder proof also verifies that
+  the intermediate integral quotient fits Flink's 38-digit context. TRY_CAST admits verified trees whose arithmetic can overflow and exposes
   that overflow as NULL.
   TRY_CAST additionally admits verified ABS/unary-minus wrappers over these arithmetic trees,
   including alternating unary trees and arithmetic containing those wrappers. Its nullable

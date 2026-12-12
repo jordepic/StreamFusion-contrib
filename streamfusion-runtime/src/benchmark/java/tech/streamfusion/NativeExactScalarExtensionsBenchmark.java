@@ -25,6 +25,9 @@ class NativeExactScalarExtensionsBenchmark {
             "CAST(CAST(id AS STRING) AS CHAR(8)),TRY_CAST(CAST(id AS STRING) AS VARCHAR(4))"},
         new String[] {"non_null_decimal_text",
             "CAST(-ABS(d*d) AS STRING),CHAR_LENGTH(CAST(-ABS(d*d) AS CHAR(12)))"},
+        new String[] {"non_null_decimal_divisor",
+            "CONCAT(CAST(d/3.0 AS STRING),'!'),CHAR_LENGTH(CAST(MOD(d,3.0) AS VARCHAR(9)))"},
+        new String[] {"non_null_mixed_decimal", "CONCAT(CAST(d*(id-1) AS STRING),'!')"},
         new String[] {"json_selection", "JSON_QUERY(document,'$.a[0,3,1]' WITH UNCONDITIONAL ARRAY WRAPPER)"},
         new String[] {"json_constructor", "JSON_ARRAY(JSON_OBJECT('x' VALUE d),JSON_ARRAY(id))"},
         new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"},
@@ -66,7 +69,9 @@ class NativeExactScalarExtensionsBenchmark {
       boolean runtimeTerminalSelector = entry[0].equals("runtime_json_terminal_query");
       boolean runtimeMember = entry[0].equals("runtime_json_member_query");
       boolean runtimeFloatingRound = entry[0].equals("floating_runtime_round");
-      boolean nonNullDecimal = entry[0].equals("non_null_decimal_text");
+      boolean nonNullMixedDecimal = entry[0].equals("non_null_mixed_decimal");
+      boolean nonNullDecimal = nonNullMixedDecimal || entry[0].equals("non_null_decimal_text")
+          || entry[0].equals("non_null_decimal_divisor");
       boolean standardDeviation = entry[0].equals("arm_stddev");
       if (selection == null && (rawJson || runtimePath || runtimeQuery || numericFilter || standardDeviation
           || runtimeFloatingRound || runtimeTerminalSelector || runtimeMember || nonNullDecimal
@@ -77,7 +82,8 @@ class NativeExactScalarExtensionsBenchmark {
           ? "SELECT MOD(id,64) AS k," + entry[1] + " FROM src GROUP BY MOD(id,64)"
           : "SELECT " + entry[1] + " FROM src";
       var inputType = nonNullDecimal
-          ? ROW(FIELD("id", INT()), FIELD("s", STRING()), FIELD("document", STRING()),
+          ? ROW(FIELD("id", nonNullMixedDecimal ? INT().notNull() : INT()), FIELD("s", STRING()),
+              FIELD("document", STRING()),
               FIELD("d", DECIMAL(18, 3).notNull()), FIELD("x", DOUBLE()), FIELD("y", DOUBLE()))
           : type;
       BasicTypeBenchmark.run(entry[0], sql,

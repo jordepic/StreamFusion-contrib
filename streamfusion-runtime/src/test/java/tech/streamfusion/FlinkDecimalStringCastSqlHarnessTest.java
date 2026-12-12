@@ -32,6 +32,25 @@ class FlinkDecimalStringCastSqlHarnessTest {
   }
 
   @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void nonNullDecimalDivisionWithProvenCapacityUsesNativeCharacterConsumers(boolean legacy)
+      throws Exception {
+    String sql = "SELECT id,CHAR_LENGTH(CAST(d/3.0 AS CHAR(24))),"
+        + "CONCAT(CAST(MOD(d,3.0) AS STRING),'!'),"
+        + "CASE WHEN id>=0 THEN CAST((d/3.0)+(d/7.0) AS VARCHAR(18)) END FROM src";
+    assertRuntimeCasts(sql, 18, 3, legacy, false);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void nonNullMixedExactArithmeticUsesNativeCharacterConsumers(boolean legacy) throws Exception {
+    String sql = "SELECT id,CHAR_LENGTH(CAST(d+id AS CHAR(24))),"
+        + "CONCAT(CAST(d*(id-1) AS STRING),'!'),"
+        + "CASE WHEN id>=0 THEN CAST((id-d)*d AS VARCHAR(18)) END FROM src";
+    assertRuntimeCasts(sql, 18, 3, legacy, false);
+  }
+
+  @ParameterizedTest
   @CsvSource({"1,1", "4,3", "18,0", "18,3", "18,18", "19,0", "38,18", "38,38"})
   void nullableDecimalArithmeticCastConsumesOnlyNativeWork(int precision, int scale)
       throws Exception {

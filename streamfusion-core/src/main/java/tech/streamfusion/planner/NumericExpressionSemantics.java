@@ -3,6 +3,8 @@ package tech.streamfusion.planner;
 import static tech.streamfusion.planner.ExpressionTypeSemantics.*;
 
 import java.math.BigDecimal;
+import java.math.MathContext;
+import java.math.RoundingMode;
 import java.util.List;
 import org.apache.calcite.rel.core.Calc;
 import org.apache.calcite.rel.type.RelDataType;
@@ -258,25 +260,20 @@ final class NumericExpressionSemantics {
         || call.getType().getSqlTypeName() != SqlTypeName.DECIMAL) return null;
     RexNode integer = nativeIntegerTextProducer(call.getOperands().get(0));
     if (integer == null) return null;
-    int digits;
-    switch (integer.getType().getSqlTypeName()) {
-      case TINYINT:
-        digits = 3;
-        break;
-      case SMALLINT:
-        digits = 5;
-        break;
-      case INTEGER:
-        digits = 10;
-        break;
-      case BIGINT:
-        digits = 19;
-        break;
-      default:
-        return null;
-    }
+    int digits = integerDigits(integer.getType().getSqlTypeName());
     // Full-width capacity makes parsing total; integer text has no extra leading zeros.
-    return call.getType().getPrecision() - call.getType().getScale() >= digits ? integer : null;
+    return digits > 0 && call.getType().getPrecision() - call.getType().getScale() >= digits
+        ? integer : null;
+  }
+
+  private static int integerDigits(SqlTypeName type) {
+    switch (type) {
+      case TINYINT: return 3;
+      case SMALLINT: return 5;
+      case INTEGER: return 10;
+      case BIGINT: return 19;
+      default: return -1;
+    }
   }
 
   static int nativePrimitiveCase(RexCall call) {
@@ -838,18 +835,30 @@ final class NumericExpressionSemantics {
     if (operands.size() != 2) return false;
     var left = operands.get(0).getType();
     var right = operands.get(1).getType();
+    if (call.getKind() == SqlKind.DIVIDE || call.getKind() == SqlKind.MOD) {
+      return hasNonNullDecimalDivision(call)
+          && operands.stream().allMatch(NumericExpressionSemantics::nonNullDecimalArithmetic);
+    }
+    if (!operands.stream().allMatch(NumericExpressionSemantics::nonNullExactArithmeticOperand)) {
+      return false;
+    }
+    int leftScale = left.getSqlTypeName() == SqlTypeName.DECIMAL ? left.getScale() : 0;
+    int rightScale = right.getSqlTypeName() == SqlTypeName.DECIMAL ? right.getScale() : 0;
+    int leftInteger = left.getSqlTypeName() == SqlTypeName.DECIMAL
+        ? left.getPrecision() - leftScale : integerDigits(left.getSqlTypeName());
+    int rightInteger = right.getSqlTypeName() == SqlTypeName.DECIMAL
+        ? right.getPrecision() - rightScale : integerDigits(right.getSqlTypeName());
     int scale;
     int integerDigits;
     switch (call.getKind()) {
       case PLUS:
       case MINUS:
-        scale = Math.max(left.getScale(), right.getScale());
-        integerDigits = Math.max(left.getPrecision() - left.getScale(),
-            right.getPrecision() - right.getScale()) + 1;
+        scale = Math.max(leftScale, rightScale);
+        integerDigits = Math.max(leftInteger, rightInteger) + 1;
         break;
       case TIMES:
-        scale = left.getScale() + right.getScale();
-        integerDigits = left.getPrecision() + right.getPrecision() - scale;
+        scale = leftScale + rightScale;
+        integerDigits = leftInteger + rightInteger;
         break;
       default:
         return false;
@@ -858,8 +867,31 @@ final class NumericExpressionSemantics {
     // expression with a NULL overflow result. Account for every operand's
     // integral digits and the carry without reducing its fractional scale.
     return result.getScale() >= scale
-        && result.getPrecision() - result.getScale() >= integerDigits
-        && operands.stream().allMatch(NumericExpressionSemantics::nonNullDecimalArithmetic);
+        && result.getPrecision() - result.getScale() >= integerDigits;
+  }
+
+  private static boolean nonNullExactArithmeticOperand(RexNode operand) {
+    var type = operand.getType();
+    if (type.getSqlTypeName() == SqlTypeName.DECIMAL) return nonNullDecimalArithmetic(operand);
+    return !type.isNullable() && integerDigits(type.getSqlTypeName()) > 0
+        && nativeIntegralOperand(operand);
+  }
+
+  private static boolean hasNonNullDecimalDivision(RexCall call) {
+    if (!hasTotalDecimalDivision(call)) return false;
+    var left = call.getOperands().get(0).getType();
+    var divisor = ((RexLiteral) call.getOperands().get(1)).getValueAs(BigDecimal.class).abs();
+    BigDecimal largestDividend = BigDecimal.ONE
+        .scaleByPowerOfTen(left.getPrecision() - left.getScale())
+        .subtract(BigDecimal.ONE.scaleByPowerOfTen(-left.getScale()));
+    // Flink rounds division to 38 significant digits before rounding to the declared scale.
+    // Both operations are monotone in magnitude for a fixed divisor. Remainder is bounded by
+    // the smaller operand in absolute value, and hasTotalDecimalDivision checks its quotient.
+    BigDecimal bound = call.getKind() == SqlKind.DIVIDE
+        ? largestDividend.divide(divisor, new MathContext(38, RoundingMode.HALF_UP))
+        : largestDividend.min(divisor);
+    var result = call.getType();
+    return bound.setScale(result.getScale(), RoundingMode.HALF_UP).precision() <= result.getPrecision();
   }
 
   static boolean hasTotalDecimalDivision(RexCall call) {
