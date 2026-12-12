@@ -819,6 +819,49 @@ final class NumericExpressionSemantics {
             node, org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.UNARY_MINUS);
   }
 
+  static boolean nonNullDecimalArithmetic(RexNode node) {
+    var result = node.getType();
+    if (result.getSqlTypeName() != SqlTypeName.DECIMAL || result.isNullable()) return false;
+    if (node instanceof RexInputRef || node instanceof RexLiteral) return true;
+    if (!(node instanceof RexCall)) return false;
+    var call = (RexCall) node;
+    var operands = call.getOperands();
+    if (nativeDecimalAbs(call) || nativeDecimalNegate(call)) {
+      return nonNullDecimalArithmetic(operands.get(0));
+    }
+    if (call.getKind() == SqlKind.CAST && operands.size() == 1) {
+      var input = operands.get(0).getType();
+      return result.getPrecision() >= input.getPrecision()
+          && result.getScale() == input.getScale()
+          && nonNullDecimalArithmetic(operands.get(0));
+    }
+    if (operands.size() != 2) return false;
+    var left = operands.get(0).getType();
+    var right = operands.get(1).getType();
+    int scale;
+    int integerDigits;
+    switch (call.getKind()) {
+      case PLUS:
+      case MINUS:
+        scale = Math.max(left.getScale(), right.getScale());
+        integerDigits = Math.max(left.getPrecision() - left.getScale(),
+            right.getPrecision() - right.getScale()) + 1;
+        break;
+      case TIMES:
+        scale = left.getScale() + right.getScale();
+        integerDigits = left.getPrecision() + right.getPrecision() - scale;
+        break;
+      default:
+        return false;
+    }
+    // Released precision caps can leave a nominally NOT NULL arithmetic
+    // expression with a NULL overflow result. Account for every operand's
+    // integral digits and the carry without reducing its fractional scale.
+    return result.getScale() >= scale
+        && result.getPrecision() - result.getScale() >= integerDigits
+        && operands.stream().allMatch(NumericExpressionSemantics::nonNullDecimalArithmetic);
+  }
+
   static boolean hasTotalDecimalDivision(RexCall call) {
     RexNode right = call.getOperands().get(1);
     if (!(right instanceof RexLiteral) || ((RexLiteral) right).isNull()
@@ -1048,6 +1091,7 @@ final class NumericExpressionSemantics {
       RexNode operand = call.getOperands().get(0);
       if (operand.getType().getSqlTypeName() == SqlTypeName.DECIMAL
           && !operand.getType().isNullable()
+          && !nonNullDecimalArithmetic(operand)
           && !nativeDecimalUnaryOperand(
               operand, org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.ABS)
           && !nativeDecimalUnaryOperand(
@@ -1086,6 +1130,7 @@ final class NumericExpressionSemantics {
       return false;
     }
     return isDecimalArithmetic(call) && !call.getType().isNullable()
+            && !nonNullDecimalArithmetic(call)
         || call.getOperands().stream()
             .anyMatch(NumericExpressionSemantics::containsNonNullableDecimalArithmetic);
   }

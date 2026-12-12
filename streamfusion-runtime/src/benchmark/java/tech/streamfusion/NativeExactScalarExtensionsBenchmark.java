@@ -23,6 +23,8 @@ class NativeExactScalarExtensionsBenchmark {
             "CAST((d+d) <= (d-d) AS STRING),TRY_CAST(((d*d)*d) IS NULL AS VARCHAR(4))"},
         new String[] {"ascii_character_width",
             "CAST(CAST(id AS STRING) AS CHAR(8)),TRY_CAST(CAST(id AS STRING) AS VARCHAR(4))"},
+        new String[] {"non_null_decimal_text",
+            "CAST(-ABS(d*d) AS STRING),CHAR_LENGTH(CAST(-ABS(d*d) AS CHAR(12)))"},
         new String[] {"json_selection", "JSON_QUERY(document,'$.a[0,3,1]' WITH UNCONDITIONAL ARRAY WRAPPER)"},
         new String[] {"json_constructor", "JSON_ARRAY(JSON_OBJECT('x' VALUE d),JSON_ARRAY(id))"},
         new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"},
@@ -49,16 +51,21 @@ class NativeExactScalarExtensionsBenchmark {
       boolean runtimeNumericFilter = entry[0].equals("runtime_json_numeric_filter");
       boolean numericFilter = runtimeNumericFilter || entry[0].equals("json_numeric_filter");
       boolean runtimeFloatingRound = entry[0].equals("floating_runtime_round");
+      boolean nonNullDecimal = entry[0].equals("non_null_decimal_text");
       boolean standardDeviation = entry[0].equals("arm_stddev");
       if (selection == null && (rawJson || runtimePath || runtimeQuery || numericFilter || standardDeviation
-          || runtimeFloatingRound
+          || runtimeFloatingRound || nonNullDecimal
           || entry[0].equals("arm_decimal_math") || entry[0].equals("arm_half_power")
           || entry[0].equals("ascii_character_width") || entry[0].endsWith("_predicate_cast"))) continue;
       String sql = standardDeviation
           ? "SELECT MOD(id,64) AS k," + entry[1] + " FROM src GROUP BY MOD(id,64)"
           : "SELECT " + entry[1] + " FROM src";
+      var inputType = nonNullDecimal
+          ? ROW(FIELD("id", INT()), FIELD("s", STRING()), FIELD("document", STRING()),
+              FIELD("d", DECIMAL(18, 3).notNull()), FIELD("x", DOUBLE()), FIELD("y", DOUBLE()))
+          : type;
       BasicTypeBenchmark.run(entry[0], sql,
-          false, false, standardDeviation ? "NativeColumnarGroupAggregate" : "NativeCalc", type, index -> {
+          false, false, standardDeviation ? "NativeColumnarGroupAggregate" : "NativeCalc", inputType, index -> {
             double x = (index % 2001 - 1000) / 1000.0;
             double y = (index % 7341 - 3670) / 3.33;
             String text;

@@ -222,9 +222,11 @@ Native, unconditionally, with no host involvement:
   computed-operand proof excludes failures while evaluating the operand; TRY_CAST does not catch
   such failures. Both casts additionally admit DECIMAL-only addition, subtraction and
   multiplication trees, including already verified unary inputs. Every arithmetic node keeps its
-  resolved precision/scale, and overflow stays SQL NULL. CAST requires a nullable computed source
-  and character result. TRY_CAST's character result is nullable, so it also admits NOT NULL
-  arithmetic inputs and retains overflow NULL instead of CAST's empty projection default.
+  resolved precision/scale, and overflow stays SQL NULL. CAST admits nullable computed operands
+  and NOT NULL trees whose resolved precision covers every addition carry and product and whose
+  scales preserve all fractional digits. The range proof also covers ABS, negation and same-scale
+  widening of those trees. TRY_CAST admits verified trees whose arithmetic can overflow and exposes
+  that overflow as NULL.
   TRY_CAST additionally admits verified ABS/unary-minus wrappers over these arithmetic trees,
   including alternating unary trees and arithmetic containing those wrappers. Its nullable
   character result normalizes arithmetic NULLs before consumers such as IS NULL observe them;
@@ -233,7 +235,8 @@ Native, unconditionally, with no host involvement:
   Arithmetic failures propagate before conversion, and CASE selects the rows to evaluate.
   A final NOT NULL character CAST over verified arithmetic writes Flink's empty string
   when the arithmetic overflows. The default is applied after width handling. Intermediate
-  consumers retain the NULL flag through the generated projection contract below.
+  consumers of potentially overflowing arithmetic retain the NULL flag through the generated
+  projection contract below.
   Unknown length configuration and other computed DECIMAL operands retain their existing
   evaluator/admission rules. In particular,
   rounding-result metadata guards still apply;

@@ -4650,6 +4650,7 @@ final class RexExpression implements EncodedExpression {
                 org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.ABS)
             || nativeDecimalUnaryOperand(call.getOperands().get(0),
                 org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.UNARY_MINUS)
+            || nonNullDecimalArithmetic(call.getOperands().get(0))
             || (tryCast || sourceType.isNullable()) && resultType.isNullable()
                 && nativeDecimalFormattingArithmetic(call.getOperands().get(0), tryCast))) {
       return emitDecimalCharacterCast(call);

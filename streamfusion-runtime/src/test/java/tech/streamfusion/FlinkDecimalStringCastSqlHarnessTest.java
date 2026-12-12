@@ -22,6 +22,16 @@ import tech.streamfusion.runtime.common.NativeParity;
 
 class FlinkDecimalStringCastSqlHarnessTest {
   @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void nonNullDecimalTreesUseNativeCharacterConsumersWhenPrecisionCannotOverflow(boolean legacy)
+      throws Exception {
+    String sql = "SELECT id,CAST(-ABS(d*d) AS STRING),CAST(ABS(-(d+d)) AS CHAR(20)),"
+        + "CHAR_LENGTH(CAST(-ABS(d*d) AS CHAR(10))),"
+        + "CASE WHEN id>=0 THEN CAST(ABS((d-d)*(-d)) AS VARCHAR(6)) END FROM src";
+    assertRuntimeCasts(sql, 18, 3, legacy, false);
+  }
+
+  @ParameterizedTest
   @CsvSource({"1,1", "4,3", "18,0", "18,3", "18,18", "19,0", "38,18", "38,38"})
   void nullableDecimalArithmeticCastConsumesOnlyNativeWork(int precision, int scale)
       throws Exception {
