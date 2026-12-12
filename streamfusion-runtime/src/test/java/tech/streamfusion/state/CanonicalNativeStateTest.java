@@ -6,14 +6,25 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.IntStream;
+import org.apache.arrow.c.ArrowArray;
+import org.apache.arrow.c.ArrowSchema;
+import org.apache.arrow.c.Data;
 import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.core.fs.CloseableRegistry;
 import org.apache.flink.runtime.checkpoint.OperatorSubtaskState;
 import org.apache.flink.runtime.state.CheckpointableKeyedStateBackend;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.util.KeyedOneInputStreamOperatorTestHarness;
+import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.types.logical.BigIntType;
+import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
+import tech.streamfusion.Native;
+import tech.streamfusion.operator.NativeAllocator;
+import tech.streamfusion.operator.RowDataArrowConverter;
+import tech.streamfusion.operator.TaskOffHeapMemory;
 
 class CanonicalNativeStateTest {
   static final String OPERATOR = "chunk-copy-test";
@@ -43,6 +54,61 @@ class CanonicalNativeStateTest {
     for (int i = Integer.BYTES; i < partition.length; i++)
       partition[i] = (byte) (i * 31 + keyGroup);
     return partition;
+  }
+
+  @Test
+  void abortedSubsumedAndCanceledHeapCapturesReleaseTheirReservations() throws Exception {
+    var operator = new Operator();
+    try (var harness = harness(operator); var cancelables = new CloseableRegistry()) {
+      harness.open();
+      long handle = Native.createGroupAggregator(
+          new int[] {0}, new int[] {0}, new int[] {-1}, new int[] {0}, new int[] {-1},
+          new int[] {-1}, new int[] {-1}, new int[] {-1}, -1, true, false, 0, 1 << 24);
+      try {
+        insertGroup(handle);
+        var snapshots = new CanonicalNativeState.HeapSnapshots(cancelables);
+        java.util.function.LongSupplier view = () ->
+            Native.captureGroupAggregatorSnapshot(handle, 128);
+        long reserved = TaskOffHeapMemory.reservedBytes();
+        for (long id : new long[] {1, 2, 3}) {
+          assertTrue(CanonicalNativeState.captureAndWriteAsyncHeap(
+              operator.backend(), OPERATOR, Long.MIN_VALUE, 4096, snapshots, id, view));
+        }
+        assertEquals(3, cancelables.getNumberOfRegisteredCloseables());
+        assertEquals(reserved + 3 * 4096, TaskOffHeapMemory.reservedBytes());
+
+        snapshots.abort(1);
+        snapshots.abort(1);
+        snapshots.complete(2);
+        assertEquals(1, cancelables.getNumberOfRegisteredCloseables());
+        assertEquals(reserved + 4096, TaskOffHeapMemory.reservedBytes());
+
+        cancelables.close();
+        snapshots.complete(3);
+        assertEquals(0, cancelables.getNumberOfRegisteredCloseables());
+        assertEquals(reserved, TaskOffHeapMemory.reservedBytes());
+      } finally {
+        Native.closeGroupAggregator(handle);
+      }
+    }
+  }
+
+  private static void insertGroup(long handle) {
+    var allocator = NativeAllocator.SHARED;
+    var dictionaries = NativeAllocator.DICTIONARIES;
+    try (var input = RowDataArrowConverter.write(List.of(GenericRowData.of(42L)),
+            RowType.of(new BigIntType()), allocator, true);
+        var array = ArrowArray.allocateNew(allocator);
+        var schema = ArrowSchema.allocateNew(allocator);
+        var output = ArrowArray.allocateNew(allocator);
+        var outputSchema = ArrowSchema.allocateNew(allocator)) {
+      Data.exportVectorSchemaRoot(allocator, input, dictionaries, array, schema);
+      Native.updateGroupAggregator(handle, array.memoryAddress(), schema.memoryAddress(), 0L,
+          output.memoryAddress(), outputSchema.memoryAddress());
+      try (var imported = Data.importVectorSchemaRoot(allocator, output, outputSchema, dictionaries)) {
+        assertEquals(1, imported.getRowCount());
+      }
+    }
   }
 
   @Test

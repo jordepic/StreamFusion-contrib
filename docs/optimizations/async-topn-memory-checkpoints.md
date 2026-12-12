@@ -52,5 +52,40 @@ cover native state operations. Reproduce them with `cargo bench --locked --manif
 native/Cargo.toml -p streamfusion --bench keys_and_checkpoints --features mimalloc --
 engine/heap_capture --warm-up-time 1 --measurement-time 2 --sample-size 20`.
 
+### Complete GROUP BY jobs
+
+Apple M4, Flink 2.2.1, Temurin 17.0.17, release+mimalloc and parallelism 1. Each job used
+350,000 row-source records, BIGINT keys, DECIMAL SUM and STRING COUNT(DISTINCT), and a
+rowwise collect sink. One warmup per configuration preceded three alternating trials.
+Checkpointed jobs used 200 ms aligned checkpoints while input continued. All final
+per-key counts and sums matched the generated input. Native results required consumed
+GROUP BY work and retained both row/Arrow transposes.
+
+| Keys | Engine and checkpoint mode | Flink sync p50/p95 (ms) | Median rows/s | Median collect p95 (ms) | Peak native reservation (MiB, median) | Process RSS rise (MiB, range) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | Flink, checkpoints | 3/5 | 106,110 | 744 | 0 | 59–634 |
+| 1,024 | Native, synchronous | 4/5 | 105,863 | 840 | 44.8 | 7–380 |
+| 1,024 | Native, asynchronous | 3/6 | 105,610 | 890 | 42.8 | 4–6 |
+| 1,024 | Flink, no checkpoints | — | 142,681 | 162 | 0 | 3–33 |
+| 1,024 | Native, no checkpoints | — | 148,320 | 178 | 22.2 | 3–8 |
+| 16,384 | Flink, checkpoints | 3/5 | 108,444 | 787 | 0 | 5–8 |
+| 16,384 | Native, synchronous | 5/7 | 110,798 | 827 | 76.0 | 3–35 |
+| 16,384 | Native, asynchronous | 5/6 | 110,070 | 832 | 76.0 | 9–29 |
+| 16,384 | Flink, no checkpoints | — | 144,469 | 156 | 0 | 5–17 |
+| 16,384 | Native, no checkpoints | — | 144,702 | 187 | 38.0 | 2–21 |
+
+Flink reports synchronous time for the group aggregate task in whole milliseconds.
+Collection latency includes the source, aggregate, result transport and client polling.
+The sampled process RSS includes the shared MiniCluster and allocator retention between jobs.
+Native reservation is off-heap accounting, including buffers retained through a checkpoint.
+Throughput was close for both native checkpoint modes. Collection p95 increased in both
+asynchronous medians. The native synchronous control uses the same operator binary and
+sets the diagnostic property below to false.
+
+Run with the `bench,benchmarks` Maven profiles, `SF_BENCHMARK=true`,
+`-Dtest=HeapCheckpointJobBenchmark -Dheap.warmups=1 -Dheap.trials=3`.
+The [individual trials](../benchmarks/heap-checkpoint-group-by-2026-12-12.csv)
+include elapsed time, checkpoint pauses, RSS and native reservation.
+
 The diagnostic property `streamfusion.state.asyncMemorySnapshots.enabled=false` selects the legacy
 synchronous path for matched profiling; production defaults to the asynchronous path.
