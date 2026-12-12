@@ -395,7 +395,7 @@ mod tests {
         assert!(invoke(input, "ERROR", "DEFAULT")
             .unwrap_err()
             .to_string()
-            .contains("JSON_VALUE EMPTY"));
+            .contains("Empty result of JSON_VALUE function is not allowed"));
         assert!(function().coerce_types(&[]).is_err());
     }
 }
