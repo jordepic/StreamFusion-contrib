@@ -3807,6 +3807,8 @@ final class RexExpression implements EncodedExpression {
     if ("JSON_EXISTS".equals(name) && args.size() == 3 && "ERROR".equals(jsonSymbol(args.get(2)))) {
       return true;
     }
+    if ("JSON_QUERY".equals(name) && args.size() == 5
+        && "ERROR".equals(jsonSymbol(args.get(3)))) return true;
     return false;
   }
 
@@ -3838,10 +3840,10 @@ final class RexExpression implements EncodedExpression {
     String error = jsonSymbol(args.get(4));
     if (wrapper == null || empty == null || error == null
         || !List.of("WITHOUT_ARRAY", "CONDITIONAL_ARRAY", "UNCONDITIONAL_ARRAY").contains(wrapper)
-        || !List.of("NULL", "EMPTY_ARRAY", "EMPTY_OBJECT").contains(empty)
+        || !List.of("NULL", "EMPTY_ARRAY", "EMPTY_OBJECT", "ERROR").contains(empty)
         || !List.of("NULL", "EMPTY_ARRAY", "EMPTY_OBJECT").contains(error)) {
       return reject(
-          "JSON_QUERY retains generated evaluation for unverified paths or ERROR policies");
+          "JSON_QUERY retains generated evaluation for unverified paths or ERROR ON ERROR");
     }
     preserveCollections = true;
     add(KIND_CALL, ScalarOp.JSON_QUERY, 6);
@@ -3920,8 +3922,8 @@ final class RexExpression implements EncodedExpression {
         return reject("JSON_VALUE has an unsupported behavior target");
       }
     }
-    if ("ERROR".equals(empty) || "ERROR".equals(error)) {
-      return reject("JSON_VALUE ERROR policies require Flink's generated exception handling");
+    if ("ERROR".equals(error)) {
+      return reject("JSON_VALUE ERROR ON ERROR requires Flink's generated exception handling");
     }
     if (returnType == SqlTypeName.BOOLEAN
         && ("NULL".equals(empty) || "NULL".equals(error))

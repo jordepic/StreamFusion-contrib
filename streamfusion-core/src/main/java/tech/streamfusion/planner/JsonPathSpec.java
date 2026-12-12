@@ -13,6 +13,8 @@ final class JsonPathSpec {
   private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*");
   private static final Pattern SLICE =
       Pattern.compile("\\[ *(-?[0-9]+)? *: *(-?[0-9]+)? *\\]");
+  private static final Pattern WILDCARD_MEMBERS =
+      Pattern.compile("(?:\\.\\*|\\[ *\\* *\\])((?:\\.[\\p{L}_][\\p{L}\\p{N}_]*)+)$");
   private static final String SINGLE_MEMBER = "'(?:[^'\\\\\\x00-\\x1f]|" + ESCAPE + ")*'";
   private static final String DOUBLE_MEMBER = "\"(?:[^\"\\\\\\x00-\\x1f]|" + ESCAPE + ")*\"";
   private static final Pattern MEMBER = Pattern.compile(SINGLE_MEMBER + "|" + DOUBLE_MEMBER);
@@ -63,6 +65,11 @@ final class JsonPathSpec {
     int end = path.length();
     while (end > 0 && path.charAt(end - 1) == ' ') end--;
     String trimmed = path.substring(0, end);
+    var wildcard = WILDCARD_MEMBERS.matcher(trimmed);
+    if (wildcard.find()) {
+      String prefix = normalizeDefinite(trimmed.substring(0, wildcard.start()));
+      if (prefix != null) return prefix + "[*]" + wildcard.group(1);
+    }
     for (String function : new String[] {".length()", ".size()"}) {
       if (trimmed.endsWith(function)) {
         String prefix = normalizeDefinite(trimmed.substring(0, end - function.length()));

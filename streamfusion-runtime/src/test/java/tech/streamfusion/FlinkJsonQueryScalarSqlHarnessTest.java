@@ -74,7 +74,9 @@ class FlinkJsonQueryScalarSqlHarnessTest {
   void terminalSelectionsPreserveMatchesAndWrapperPolicies(String path) throws Exception {
     verify(true, false, "SELECT id,JSON_QUERY(s,'strict " + path
         + "' EMPTY OBJECT ON EMPTY EMPTY ARRAY ON ERROR),JSON_QUERY(s,'lax " + path
-        + "' WITH UNCONDITIONAL ARRAY WRAPPER EMPTY OBJECT ON EMPTY EMPTY ARRAY ON ERROR) FROM src",
+        + "' WITH UNCONDITIONAL ARRAY WRAPPER EMPTY OBJECT ON EMPTY EMPTY ARRAY ON ERROR),"
+        + "JSON_QUERY(s,'strict " + path
+        + "' WITH UNCONDITIONAL ARRAY WRAPPER EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR) FROM src",
         true);
   }
 
@@ -88,7 +90,8 @@ class FlinkJsonQueryScalarSqlHarnessTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"$..a", "$.a..z", "$.a..*", "$.a[?(@.z)]", "$.a.length()", "$.a.size()"})
+  @ValueSource(strings = {"$..a", "$.a..z", "$.a..*", "$.a[?(@.z)]", "$.a.length()", "$.a.size()",
+      "$.a[*].z", "$.a.*.z", "$.a[*].z.v"})
   void recursiveSelectionExistenceFiltersAndContainerLengthsMatchFlink(String path)
       throws Exception {
     verify(true, true, "SELECT id,JSON_QUERY(s,'strict " + path
@@ -111,9 +114,9 @@ class FlinkJsonQueryScalarSqlHarnessTest {
 
   @Test
   void consumersNestedBranchingAndErrorPoliciesRetainTheirGeneratedRoutes() throws Exception {
-    for (String expression : List.of("JSON_QUERY(s,'$.a[*].z')", "JSON_QUERY(s,'$.a[:]')",
+    for (String expression : List.of("JSON_QUERY(s,'$.a[*].z[*]')", "JSON_QUERY(s,'$.a[:]')",
         "JSON_QUERY(s,'$.a' ERROR ON ERROR)",
-        "JSON_QUERY(s,'$.a' ERROR ON EMPTY)", "CHAR_LENGTH(JSON_QUERY(s,'$.a'))",
+        "CHAR_LENGTH(JSON_QUERY(s,'$.a'))",
         "JSON_QUERY(CONCAT(s,''),'$.a')")) {
       // The ERROR controls must not select malformed/missing values in this retained-route test.
       String where = expression.contains("ERROR ON")
@@ -122,7 +125,22 @@ class FlinkJsonQueryScalarSqlHarnessTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"JSON_QUERY", "JSON_VALUE"})
+  void errorOnEmptyKeepsTheReleasedExceptionAndSkipsFilteredRows(String function) throws Exception {
+    String sql = "SELECT id," + function + "(s,'lax $.missing' ERROR ON EMPTY) FROM src";
+    var failure = NativeFailureParity.run(() -> TextTimeFunctionTestInputs.textRows("{}"),
+        "SELECT " + function + "(s,'lax $.missing' ERROR ON EMPTY) FROM inputs");
+    assertNotNull(failure.host().rootCause(), failure.toString());
+    failure.assertFailure(failure.host().rootCause().getClass(),
+        "Empty result of " + function + " function is not allowed",
+        NativeFailureParity.Phase.ROW_EVALUATION, NativeFailureParity.Route.NATIVE);
+    verify(true, false, sql + " WHERE id<0", true);
+  }
+
   private static final String[] DOCUMENTS = {
+      "{\"a\":[{\"z\":1},{},null,2,{\"z\":null},{\"z\":{\"v\":4}}]}",
+      "{\"a\":{\"x\":{\"z\":1},\"y\":{\"z\":2},\"other\":7}}",
       "{\"a\":{\"z\":1,\"a\":2}}", "{\"a\":[1,2.5000,-0,1e10,1e-8]}",
       "{\"a\":null}", "{}", "{\"a\":true}", "{\"a\":\"/\\\"\\\\\\n\\u0000\"}",
       "{\"a\":[]} trailing", "{\"a\":{}}", "null", "true", "17", "\"text\"", "[1,2]",

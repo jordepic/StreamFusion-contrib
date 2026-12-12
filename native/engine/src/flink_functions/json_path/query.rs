@@ -120,6 +120,7 @@ pub(crate) fn write_container(raw: &str, legacy: bool, out: &mut impl Write) -> 
 
 pub(crate) enum Selection {
     Wildcard,
+    WildcardMembers(Vec<String>),
     Length,
     Descendants(Option<String>),
     ExistsFilter(String),
@@ -130,6 +131,15 @@ pub(crate) enum Selection {
 
 impl Selection {
     pub fn split(path: &str) -> (&str, Option<Self>) {
+        if let Some((prefix, members)) = path.rsplit_once("[*].") {
+            let members = members.split('.');
+            if members.clone().all(super::is_identifier) {
+                return (
+                    prefix,
+                    Some(Self::WildcardMembers(members.map(str::to_owned).collect())),
+                );
+            }
+        }
         if let Some(prefix) = path.strip_suffix(".length()") {
             return (prefix, Some(Self::Length));
         }
@@ -291,14 +301,23 @@ pub(crate) fn write_selection(
                 }
             }
         }
-        Selection::Wildcard => {
+        Selection::Wildcard | Selection::WildcardMembers(_) => {
+            let members = match selection {
+                Selection::WildcardMembers(members) => members.as_slice(),
+                _ => &[],
+            };
             if object {
                 // Jayway traverses object values in insertion order. The arena retains the
                 // position of the first occurrence of each name after last-value deduplication.
                 children.sort_unstable();
             }
             for child in children {
-                write_child(child)?;
+                if let Some(selected) = members
+                    .iter()
+                    .try_fold(child, |node, member| parser.find_member(node, member))
+                {
+                    write_child(selected)?;
+                }
             }
         }
         Selection::Indexes(indexes) => {

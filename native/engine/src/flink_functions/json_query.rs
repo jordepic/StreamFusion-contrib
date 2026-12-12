@@ -2,7 +2,7 @@ use super::json_path::{
     with_reader, write_container, write_scalar, write_selection, Path, Selection, Value,
 };
 use super::json_serialize::{finish, write_error};
-use super::json_value::{escaped_document, literal};
+use super::json_value::{empty_result, escaped_document, literal};
 use arrow::array::{Array, StringBuilder, StructArray};
 use arrow::datatypes::DataType;
 use datafusion::common::{cast::as_string_array, exec_err, Result};
@@ -53,8 +53,8 @@ impl ScalarUDFImpl for JsonQuery {
         ) {
             return exec_err!("Unverified JSON_QUERY wrapper");
         }
-        let empty = policy(empty)?;
-        let error = policy(error)?;
+        let empty = Policy::parse(empty, true)?;
+        let error = Policy::parse(error, false)?;
         let scalar = matches!(input, ColumnarValue::Scalar(_))
             && matches!(path, ColumnarValue::Scalar(_))
             && !super::json_path::scheduled();
@@ -95,12 +95,17 @@ impl ScalarUDFImpl for JsonQuery {
                     let accepts_object = members
                         || length
                         || filter
-                        || matches!(selection, Selection::Wildcard | Selection::Descendants(_));
+                        || matches!(
+                            selection,
+                            Selection::Wildcard
+                                | Selection::WildcardMembers(_)
+                                | Selection::Descendants(_)
+                        );
                     match reader.read_selection_parent(path, text, escapes) {
-                        Err(()) => output.append_option(error),
-                        Ok(None) => output.append_option(empty),
+                        Err(()) => error.write(&mut output, legacy)?,
+                        Ok(None) => empty.write(&mut output, legacy)?,
                         Ok(Some(_)) if length && wrapper == "WITHOUT_ARRAY" => {
-                            output.append_option(if path.lax { empty } else { error });
+                            if path.lax { empty } else { error }.write(&mut output, legacy)?;
                         }
                         Ok(Some(Value::CapturedContainer(raw)))
                             if (raw.starts_with('[') && !members)
@@ -112,13 +117,19 @@ impl ScalarUDFImpl for JsonQuery {
                             output.append_value("");
                         }
                         Ok(Some(_)) if members || length => {
-                            output.append_option(if path.lax { empty } else { error });
+                            if path.lax { empty } else { error }.write(&mut output, legacy)?;
                         }
                         Ok(Some(value)) if filter && !matches!(value, Value::Missing) => {
-                            output.append_option(error);
+                            error.write(&mut output, legacy)?;
                         }
-                        Ok(Some(Value::CapturedContainer(_))) if !path.lax => {
-                            output.append_option(error);
+                        Ok(Some(_))
+                            if !path.lax
+                                && matches!(
+                                    selection,
+                                    Selection::Indexes(_) | Selection::Slice(_, _)
+                                ) =>
+                        {
+                            error.write(&mut output, legacy)?;
                         }
                         Ok(Some(_)) => output.append_value(if wrapped { "[[]]" } else { "[]" }),
                     }
@@ -139,8 +150,8 @@ impl ScalarUDFImpl for JsonQuery {
                     None => reader.read_query(path, document, &[]),
                 };
                 match value {
-                    Err(()) => output.append_option(error),
-                    Ok(Value::Missing | Value::Null) => output.append_option(empty),
+                    Err(()) => error.write(&mut output, legacy)?,
+                    Ok(Value::Missing | Value::Null) => empty.write(&mut output, legacy)?,
                     Ok(Value::CapturedContainer(raw)) => {
                         let wrap = wrapper == "UNCONDITIONAL_ARRAY"
                             || wrapper == "CONDITIONAL_ARRAY" && raw.starts_with('{');
@@ -161,7 +172,7 @@ impl ScalarUDFImpl for JsonQuery {
                         super::check_string_capacity(output.values_slice().len(), 0)?;
                         output.append_value("");
                     }
-                    Ok(_) => output.append_option(if path.lax { empty } else { error }),
+                    Ok(_) => if path.lax { empty } else { error }.write(&mut output, legacy)?,
                 }
             }
             finish(output, scalar)
@@ -169,12 +180,31 @@ impl ScalarUDFImpl for JsonQuery {
     }
 }
 
-fn policy(value: &ColumnarValue) -> Result<Option<&'static str>> {
-    match literal(value)? {
-        Some("NULL") => Ok(None),
-        Some("EMPTY_ARRAY") => Ok(Some("[]")),
-        Some("EMPTY_OBJECT") => Ok(Some("{}")),
-        _ => exec_err!("JSON_QUERY retains generated evaluation for ERROR policies"),
+#[derive(Clone, Copy)]
+enum Policy {
+    Value(Option<&'static str>),
+    EmptyError,
+}
+
+impl Policy {
+    fn parse(value: &ColumnarValue, allow_empty_error: bool) -> Result<Self> {
+        match literal(value)? {
+            Some("NULL") => Ok(Self::Value(None)),
+            Some("EMPTY_ARRAY") => Ok(Self::Value(Some("[]"))),
+            Some("EMPTY_OBJECT") => Ok(Self::Value(Some("{}"))),
+            Some("ERROR") if allow_empty_error => Ok(Self::EmptyError),
+            _ => exec_err!("Unverified JSON_QUERY policy"),
+        }
+    }
+
+    fn write(self, output: &mut StringBuilder, legacy: bool) -> Result<()> {
+        match self {
+            Self::Value(value) => {
+                output.append_option(value);
+                Ok(())
+            }
+            Self::EmptyError => Err(empty_result("JSON_QUERY", legacy)),
+        }
     }
 }
 

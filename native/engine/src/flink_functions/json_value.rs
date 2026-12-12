@@ -121,9 +121,9 @@ impl ScalarUDFImpl for JsonValue {
                     None => reader.read(path, document),
                 };
                 let value = match parsed {
-                    Ok(Value::Missing | Value::Null) => empty.apply("EMPTY")?,
-                    Ok(Value::Container) if path.lax => empty.apply("EMPTY")?,
-                    Ok(Value::Container) | Err(()) => error.apply("ERROR")?,
+                    Ok(Value::Missing | Value::Null) => empty.apply("EMPTY", legacy)?,
+                    Ok(Value::Container) if path.lax => empty.apply("EMPTY", legacy)?,
+                    Ok(Value::Container) | Err(()) => error.apply("ERROR", legacy)?,
                     Ok(value) => value,
                 };
                 // Flink casts the returned Java object after applying EMPTY/ERROR policies.
@@ -167,13 +167,24 @@ impl<'a> Behavior<'a> {
         }
     }
 
-    fn apply(&self, mode: &str) -> Result<Value<'_>> {
+    fn apply(&self, mode: &str, legacy: bool) -> Result<Value<'_>> {
         match self {
             Self::Null => Ok(Value::Null),
+            Self::Error if mode == "EMPTY" => Err(empty_result("JSON_VALUE", legacy)),
             Self::Error => exec_err!("JSON_VALUE {mode} result is not allowed"),
             Self::Default(value) => Ok(*value),
         }
     }
+}
+
+pub(super) fn empty_result(function: &str, legacy: bool) -> datafusion::common::DataFusionError {
+    let message = format!("Empty result of {function} function is not allowed");
+    let exception = if legacy {
+        streamfusion_bridge::FlinkException::flink_runtime(message)
+    } else {
+        streamfusion_bridge::FlinkException::table_runtime(message)
+    };
+    datafusion::common::DataFusionError::External(Box::new(exception))
 }
 
 enum Output {

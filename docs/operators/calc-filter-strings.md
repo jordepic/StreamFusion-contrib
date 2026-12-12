@@ -1073,8 +1073,8 @@ The generated route covers unrestricted runtime paths, invalid paths and selecto
 filters and path functions outside the native projection coverage below.
 It also admits additional JSON constructor value types, JSON(value), dynamic defaults,
 nullable-boolean consumers, and short-circuited error or
-typed-conversion expressions that the native encoder declines. JSON_VALUE with `ERROR ON EMPTY`
-or `ERROR ON ERROR` always uses this generated route, including direct projections, so its
+typed-conversion expressions that the native encoder declines. JSON_VALUE with `ERROR ON ERROR`
+uses this generated route, including direct projections, so its
 exception class, message and policy precedence match Flink. A mixed Calc moves together
 to preserve Flink's row order, shared UDF instances, filter-before-projection behavior and
 Jackson buffer history. There is one JSON JVM callback per Arrow batch per Calc; row
@@ -1176,11 +1176,15 @@ Terminal recursive member and wildcard selectors visit descendants in source ord
 A terminal member-existence filter includes matching objects even when the member contains
 JSON null. Terminal `length()` and `size()` read array or object size and apply the scalar
 wrapper policy.
-Object wildcards traverse values in original insertion order. Index unions retain duplicates,
+Object wildcards traverse values in original insertion order. A wildcard can be followed by
+a chain of named members, skipping branches without the requested member and retaining
+explicit JSON null matches. Index unions retain duplicates,
 and slices follow Jayway's signed-index rules, including its separate handling of one-sided
 negative bounds. Array selectors return arrays. The SQL wrapper applies to the selected array or object.
 The default WITHOUT ARRAY WRAPPER, CONDITIONAL ARRAY WRAPPER and UNCONDITIONAL ARRAY WRAPPER are
 native, with NULL, EMPTY ARRAY or EMPTY OBJECT independently specified ON EMPTY and ON ERROR.
+ERROR ON EMPTY raises the exception class and message from the selected Flink release.
+ERROR ON ERROR retains generated Flink evaluation.
 Strict/lax mode, SQL NULLs, JSON null, missing selections, wrong-type selections, duplicate members
 and validation of unselected values retain the released Flink behavior. Empty filtered batches
 do not evaluate the projection.
@@ -1219,8 +1223,8 @@ computed/conditional readers; compatible direct reader projections can share the
 Mixed expressions whose kernels cannot consume the represented string carrier stay generated;
 their types are checked during encoding, before physical-plan substitution.
 
-Unrestricted runtime paths, NULL paths, continuations after branching selectors, additional
-filter and function arguments, ERROR policies, computed document inputs, ARRAY return types,
+Unrestricted runtime paths, NULL paths, unverified continuations after branching selectors,
+additional filter and function arguments, ERROR ON ERROR, computed document inputs, ARRAY return types,
 unverified container boundaries in other projections, and non-final string consumers use the
 generated route. The intermediate STRING identity restriction remains the
 same as JSON_VALUE, including non-final operator boundaries. Non-Calc expression encoders do not
@@ -1332,8 +1336,8 @@ opt-in is needed. This validates the document directly, without applying JSON pa
 ### JSON_VALUE {#json_value}
 
 The direct Rust kernel is enabled by default for the following verified shapes; no compatibility
-opt-in is needed. `ERROR ON EMPTY` and `ERROR ON ERROR` use the generated Calc so failures retain
-Flink's exact exception class and message. Outside a Calc, these throwing policies stay on the host.
+opt-in is needed. `ERROR ON EMPTY` preserves the released exception class and message.
+`ERROR ON ERROR` uses the generated Calc. Outside a Calc, these throwing policies stay on the host.
 The fused JVM consumer path below retains Flink's own selector and policy rules.
 
 Character input with a non-null literal path is native for the following selectors.
