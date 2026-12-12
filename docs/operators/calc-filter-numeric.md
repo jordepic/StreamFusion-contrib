@@ -224,9 +224,11 @@ Native, unconditionally, with no host involvement:
   including alternating unary trees and arithmetic containing those wrappers. Its nullable
   character result normalizes arithmetic NULLs before consumers such as IS NULL observe them;
   this verified boundary does not require the whole projection's default-value evaluator.
-  Ordinary CAST keeps its existing arithmetic/unary producer and final-default rules.
-  NOT NULL arithmetic CAST retains the generated projection contract described below;
-  division/remainder, mixed numeric operands and other producers keep their preceding routes.
+  Mixed integral operands and verified decimal division and remainder use the same formatter.
+  Arithmetic failures propagate before conversion, and CASE selects the rows to evaluate.
+  A final NOT NULL character CAST over verified arithmetic writes Flink's empty string
+  when the arithmetic overflows. The default is applied after width handling. Intermediate
+  consumers retain the NULL flag through the generated projection contract below.
   Unknown length configuration and other computed DECIMAL operands retain their existing
   evaluator/admission rules. In particular,
   rounding-result metadata guards still apply;
@@ -626,15 +628,12 @@ filters, conditional consumers, grouping and aggregation across multiple batches
 Direct DECIMAL input references and literals also format to STRING/VARCHAR/CHAR through the
 native formatter described above. It preserves scale, plain notation and NULLs in modern
 and legacy modes without a JVM evaluator. Modern bounded targets truncate/pad; legacy ignores length.
-Verified ABS/unary-minus trees and same-scale precision widening also stay native. Direct
-formatting of verified decimal arithmetic admits mixed integral operands and division or
-remainder by a nonzero decimal literal. The arithmetic proof formats through TRY_CAST
-with nullable or NOT NULL
-sources, including verified ABS/unary-minus wrappers over those arithmetic trees. Its character
-result remains nullable and arithmetic overflow remains SQL NULL. Other
-computed DECIMAL operands keep their previous rules; in particular, TRY_CAST does not catch an
-error raised while computing its input. See the direct [TRY_CAST comparison](../benchmarks/scalar-functions.md#decimal-to-string-try_cast)
-and [arithmetic qualification](../benchmarks/scalar-functions.md#decimal-arithmetic-try_cast-to-character).
+Verified ABS/unary-minus trees, same-scale precision widening and arithmetic producers use
+the native formatter described above. Division and remainder propagate the released
+ArithmeticException for a zero divisor or an unrepresentable integral quotient, including
+as operands of TRY_CAST. Nullable arithmetic results preserve overflow NULL. See the direct
+[TRY_CAST comparison](../benchmarks/scalar-functions.md#decimal-to-string-try_cast) and
+[arithmetic qualification](../benchmarks/scalar-functions.md#decimal-arithmetic-try_cast-to-character).
 
 Already-evaluated internal Flink decimals cross Arrow without another precision check. Flink's
 compact text parser can retain a rounding carry (`999.995` to DECIMAL(5,2) yields `1000.00`);
@@ -645,41 +644,16 @@ compact-decimal output pattern; the host-specific contract is recorded in
 
 ### The host-exact JVM upcall {#the-host-exact-jvm-upcall}
 
-A second group of casts is **native by default, and this is not a fallback** — it's a real JNI call
-back into Flink's own cast machinery (`CastExecutor`/`CastRuleProvider`) for the one column being
-cast, with the rest of the expression tree still evaluated natively around it:
+Conversions outside the verified scalar gates can use the columnar JVM bridge. It calls
+Flink's `CastExecutor` or `CastRuleProvider` for the cast column while native Calc
+evaluates surrounding expressions. Computed STRING identity, worker-dependent floating
+rendering and certain NOT NULL projection defaults still require released Flink evaluation.
 
-- **FLOAT/DOUBLE ↔ string**, **string → DECIMAL**, and **computed DECIMAL → character**.
-  Direct DECIMAL inputs/literals use the native formatter for CAST and TRY_CAST to STRING/VARCHAR/CHAR.
-  Both casts also keep verified ABS/unary-minus trees and same-scale precision widening native;
-  CAST also keeps the nullable DECIMAL-only addition/subtraction/multiplication proof above native;
-  TRY_CAST admits the same arithmetic proof with nullable or NOT NULL inputs.
-  TRY_CAST also admits verified ABS/unary-minus wrappers over that arithmetic and resolves
-  overflow NULLs before basic consumers; ordinary CAST keeps its separate default/producer rules.
-  Other computed DECIMAL producers retain the host route or their existing fallback.
-  For CAST of an unverified NOT NULL computed DECIMAL, the complete enclosing projection or
-  condition stays in one generated evaluator. This retains Flink's separate value and NULL flag
-  until the original consumer observes them. For example, overflowing `DECIMAL(38,18)` multiplication
-  followed by a final `CAST(d*d AS STRING)` writes an empty string, while the same cast in a
-  WHERE comparison still carries a NULL flag. A nullable source or TRY_CAST returns SQL NULL.
-  Modern bounded CHAR/VARCHAR casts also retain the empty default on overflow, without padding
-  it. A nested CONCAT can instead produce an actual NULL and still reaches the sink's ERROR/DROP
-  constraint enforcer. These are generated Flink behaviors, not a global NULL-to-empty rewrite.
-  This correctness path uses the existing columnar JVM bridge; unrelated projections and verified
-  unary expressions keep their existing execution routes. It does not add JVM-free arithmetic formatting coverage
-  or make a performance claim. See [the overflow reproducer](https://github.com/datafusion-contrib/StreamFusion/issues/577).
-- **Narrowing a `VARCHAR`** (truncation).
-- **String to `CHAR(n)`** (space-padding).
-- **`→ DECIMAL` from a `float`/`double`.**
-
-These four are deliberately routed through the host rather than reimplemented, because the host's
-output isn't just "a reasonable float-to-string conversion" — it's a specific, JDK-version-dependent
-rendering (trailing-zero handling, the scientific-notation threshold, trim semantics), and an
-unparsable string input must fail the job exactly the way the host's default cast does. Running the
-upcall makes the result byte-identical to Flink by construction instead of by reimplementation, at
-the cost of one JNI round-trip per cast column rather than per row family. (The Kafka text sinks
-already carry a probed native port of the legacy `Double.toString` spelling; moving the
-float-to-string `CAST` onto that port instead of the upcall is a separate, tracked follow-up.)
+For CAST of an unverified NOT NULL computed DECIMAL, one generated evaluator retains
+Flink's independent value and NULL flag through the consumer. A WHERE comparison still
+observes the NULL flag. A nullable source or TRY_CAST returns SQL NULL. A nested CONCAT
+can produce a NULL that reaches the sink's ERROR/DROP constraint enforcer.
+[Overflow reproducer](https://github.com/datafusion-contrib/StreamFusion/issues/577).
 
 NOT NULL BOOLEAN, integer, approximate numeric and character projections containing
 NOT NULL DECIMAL arithmetic, potentially overflowing exact-numeric DECIMAL casts or
@@ -1242,7 +1216,7 @@ infinity. [OpenJDK x86 pow stub](https://github.com/openjdk/jdk17u/blob/master/s
 
 ## Exact floating math {#exact-floating-math}
 
-EXP, LN, LOG10, SIN, COS, TAN, COSH, SINH, TANH, COT, LOG and LOG2 run through
+EXP, LN, LOG10, SIN, COS, TAN, COT, LOG and LOG2 run through
 the selected Flink line's generated evaluation. The native Calc preserves released
 numeric coercions and the host's floating-point output.
 
@@ -1251,9 +1225,28 @@ multiply. Direct ASIN, ACOS, ATAN and ATAN2 use fdlibm-derived Rust kernels with
 Flink's double coercion, including the compact and wide DECIMAL paths. ATAN2
 preserves the JDK's signed-zero and extreme-quadrant results. Computed inputs
 outside the verified coercion rules use generated evaluation.
+Direct SINH, COSH and TANH use the released StrictMath evaluation order on JDK
+11 and 17, including signed zero, subnormals and overflow boundaries. The
+seeded comparison matched 200,000 values per function on Temurin 11 and 17
+on Apple Silicon and Temurin 17 under x86-64 translation in both interpreted
+and warmed JVM executions.
+[OpenJDK StrictMath hyperbolic functions](https://github.com/openjdk/jdk17u/tree/master/src/java.base/share/native/libfdlibm).
+
+On direct DOUBLE columns, POWER with literal exponents 0, 1 or 2
+preserves the released NULL, NaN, infinity and signed-zero outcomes. A
+500,000-value comparison per exponent matched all three cases on both
+architectures. The equivalent reciprocal expression for exponent -1
+differed on 226 x86-64 inputs, so that exponent uses released evaluation.
+
+The same Temurin 17.0.17 input corpus also produced architecture-dependent
+results for general EXP, LN, LOG10, SIN, COS, TAN and POWER. Differences
+ranged from 3,328 LN values to 13,417 SIN values in 200,000 samples. Those
+signatures use the worker's Flink evaluation.
+[Temurin 17.0.17+10 release](https://github.com/adoptium/temurin17-binaries/releases/tag/jdk-17.0.17%2B10).
 
 FLOAT and DOUBLE ROUND and TRUNCATE use the released decimal conversions on
-JDK 11 and 17 when the scale is omitted or a literal from -38 through 38.
+JDK 11 and 17 when the scale is omitted, a literal from -32,768 through 32,767,
+or a direct TINYINT or SMALLINT column.
 ROUND applies HALF_UP to the decimal spelling of the widened input. TRUNCATE
 first converts to DECIMAL(38,18), truncates toward zero, then converts back to
 the requested width. Non-finite or overflowing inputs retain their released error
@@ -1272,9 +1265,8 @@ control, both Arrow transposes and a rowwise blackhole sink remain in the measur
 
 A [grouped integer-SUM benchmark](../optimizations/host-exact-builtins-upcall.md#composition-with-grouped-integer-sums) shows 16–24% less native elapsed time than Flink at 2M and 5M rows for TAN, COSH and floating TRUNCATE, retaining both transposes. This gain applies to those composed queries; standalone math remains slower. A separate admission ablation confirms that these compositions previously fell back entirely to Flink and were slower than the current native plans. Grouped nullable/extreme-value parity cases pass on Flink 1.18 and 2.2.
 
-The original measurements below are historical. A subsequent [CPU-profile investigation](../optimizations/host-exact-builtins-upcall.md#exact-floating-math-remaining-performance-limits) tested borrowed inputs, primitive batch evaluation and simplified rounding. None established a whole-job improvement; the prototypes were removed. The current default
-retains released Flink evaluation inside native Calc, with standalone costs reported separately
-from the composed-query improvements above.
+The original measurements below are historical. A subsequent [CPU-profile investigation](../optimizations/host-exact-builtins-upcall.md#exact-floating-math-remaining-performance-limits) tested borrowed inputs, primitive batch evaluation and simplified rounding. None established a whole-job improvement; the prototypes were removed. The measurements use the earlier released evaluator route inside native Calc. They report
+standalone costs separately from the composed-query improvements above.
 
 
 | Expression | Flink median (s) | Native median (s) | Flink/native ratio |

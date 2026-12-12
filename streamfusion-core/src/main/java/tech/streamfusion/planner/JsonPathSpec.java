@@ -62,6 +62,29 @@ final class JsonPathSpec {
   static String normalizeQuery(String path) {
     int end = path.length();
     while (end > 0 && path.charAt(end - 1) == ' ') end--;
+    String trimmed = path.substring(0, end);
+    for (String function : new String[] {".length()", ".size()"}) {
+      if (trimmed.endsWith(function)) {
+        String prefix = normalizeDefinite(trimmed.substring(0, end - function.length()));
+        return prefix == null ? null : prefix + ".length()";
+      }
+    }
+    int descent = trimmed.lastIndexOf("..");
+    if (descent >= 0) {
+      String name = trimmed.substring(descent + 2);
+      if (name.equals("*") || IDENTIFIER.matcher(name).matches()) {
+        String prefix = normalizeDefinite(trimmed.substring(0, descent));
+        if (prefix != null) return prefix + ".." + name;
+      }
+    }
+    int filter = trimmed.lastIndexOf("[?(@.");
+    if (filter >= 0 && trimmed.endsWith(")]")) {
+      String name = trimmed.substring(filter + 5, end - 2);
+      if (IDENTIFIER.matcher(name).matches()) {
+        String prefix = normalizeDefinite(trimmed.substring(0, filter));
+        if (prefix != null) return prefix + "[?(@." + name + ")]";
+      }
+    }
     int start = path.lastIndexOf('[', end - 1);
     if (start >= 0) {
       var slice = SLICE.matcher(path).region(start, end);

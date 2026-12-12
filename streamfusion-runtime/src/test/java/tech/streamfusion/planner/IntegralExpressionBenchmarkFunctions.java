@@ -357,6 +357,16 @@ public final class IntegralExpressionBenchmarkFunctions {
 
   public static String jsonInputText(int row) {
     String corpus = System.getenv("SF_INTEGRAL_CORPUS");
+    if ("cast-text".equals(corpus)) {
+      switch (row % 7) {
+        case 0: return "-1.005";
+        case 1: return "bad";
+        case 2: return "00.00999e+2";
+        case 3: return "0x1.3p-9";
+        case 4: return "  .3  ";
+        default: return row + ".005";
+      }
+    }
     if ("base64".equals(corpus)) return BASE64_SAMPLES[row % BASE64_SAMPLES.length];
     if ("regex-prefix".equals(corpus)) return REGEX_PREFIX_SAMPLES[row % REGEX_PREFIX_SAMPLES.length];
     if (corpus == null || !corpus.startsWith("json-query")) return jsonScalarText(row);

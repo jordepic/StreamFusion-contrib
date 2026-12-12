@@ -28,6 +28,7 @@ pub(crate) mod floating_round;
 pub(crate) mod floating_text;
 pub(crate) mod from_unixtime;
 mod integral_round;
+mod jdk_hyperbolic;
 pub(crate) mod json_quote;
 pub(crate) mod json_unquote;
 pub(crate) mod left;
@@ -407,6 +408,9 @@ pub(crate) fn function(op: i64, arity: usize) -> Option<ScalarUDF> {
         scalar_op::EXACT_ASIN => exact_double_unary("flink_asin", libm::asin),
         scalar_op::EXACT_ACOS => exact_double_unary("flink_acos", libm::acos),
         scalar_op::EXACT_ATAN => exact_double_unary("flink_atan", libm::atan),
+        scalar_op::EXACT_SINH => exact_double_unary("flink_sinh", jdk_hyperbolic::sinh),
+        scalar_op::EXACT_COSH => exact_double_unary("flink_cosh", jdk_hyperbolic::cosh),
+        scalar_op::EXACT_TANH => exact_double_unary("flink_tanh", jdk_hyperbolic::tanh),
         scalar_op::EXACT_ATAN2 => udf(
             "flink_atan2",
             vec![DataType::Float64; 2],

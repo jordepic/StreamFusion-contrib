@@ -130,10 +130,12 @@ class FlinkExactFloatingMathSqlHarnessTest {
 
   @ParameterizedTest
   @MethodSource("angleInputs")
-  void directAngleAndInverseTrigUseExactNativeMath(org.apache.flink.table.types.DataType type,
+  void directAnglesInverseTrigAndHyperbolicUseExactNativeMath(org.apache.flink.table.types.DataType type,
       java.util.function.LongFunction<Object> value) throws Exception {
     long[] edges = {0, Long.MIN_VALUE, 1, 0x0010000000000000L, 0x7fefffffffffffffL,
-        0x7ff0000000000000L, 0xfff0000000000000L, 0x7ff8000000000000L};
+        0x7ff0000000000000L, 0xfff0000000000000L, 0x7ff8000000000000L,
+        0x408633ce8fb9f87cL, 0x408633ce8fb9f87dL, 0x408633ce8fb9f87eL,
+        0x3fd62e42ffffffffL, 0x3fd62e4300000000L, 0x4036000000000000L};
     var rows = new ArrayList<Row>();
     var random = new java.util.Random(8123721L);
     for (int id = 0; id < 5003; id++) {
@@ -142,8 +144,11 @@ class FlinkExactFloatingMathSqlHarnessTest {
       rows.add(Row.of(id, id % 37 == 36 ? null : value.apply(bits),
           id % 41 == 40 ? null : value.apply(second)));
     }
+    String powers = type.getLogicalType().is(org.apache.flink.table.types.logical.LogicalTypeRoot.DOUBLE)
+        ? ",POWER(v,0),POWER(v,1),POWER(v,2)" : "";
     FlinkBooleanStringCastSqlHarnessTest.assertRuntimeCasts(
-        "SELECT id,DEGREES(v),RADIANS(v),ASIN(v),ACOS(v),ATAN(v),ATAN2(v,w) FROM src",
+        "SELECT id,DEGREES(v),RADIANS(v),ASIN(v),ACOS(v),ATAN(v),ATAN2(v,w),SINH(v),COSH(v),TANH(v)"
+            + powers + " FROM src",
         false, ROW(FIELD("id", INT()), FIELD("v", type), FIELD("w", type)), rows);
   }
 
@@ -202,6 +207,25 @@ class FlinkExactFloatingMathSqlHarnessTest {
         "SELECT id,ROUND(v),ROUND(v,-2),ROUND(v,2),ROUND(v,38),ROUND(v,-38),"
             + "TRUNCATE(v),TRUNCATE(v,-2),TRUNCATE(v,18),TRUNCATE(v,-38) FROM src",
         false, ROW(FIELD("id", INT()), FIELD("v", single ? FLOAT() : DOUBLE())), rows);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void narrowRuntimeScalesUseExactNativeRounding(boolean single) throws Exception {
+    double[] values = {0, -0.0, 0.5, 1.005, -2.675, 999.5, 9.9e19, Double.MIN_VALUE};
+    var rows = new ArrayList<Row>();
+    for (int id = 0; id < 256; id++) {
+      double value = values[id % values.length];
+      int scale = id == 0 ? Short.MIN_VALUE : id == 1 ? Short.MAX_VALUE : (id / 3) % 41 - 20;
+      Object floatingValue = single ? (Object) (float) value : value;
+      Object scaleValue = single ? (Object) (byte) scale : (short) scale;
+      rows.add(Row.of(id, id % 29 == 28 ? null : floatingValue,
+          id % 17 == 16 ? null : scaleValue));
+    }
+    FlinkBooleanStringCastSqlHarnessTest.assertRuntimeCasts(
+        "SELECT id,ROUND(v,p),TRUNCATE(v,p),CASE WHEN id<100 THEN ROUND(v,p) ELSE v END FROM src",
+        false, ROW(FIELD("id", INT()), FIELD("v", single ? FLOAT() : DOUBLE()),
+            FIELD("p", single ? TINYINT() : SMALLINT())), rows);
   }
 
   @ParameterizedTest

@@ -34,6 +34,13 @@ class FlinkDecimalStringCastSqlHarnessTest {
   }
 
   @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void nonnullableDirectCharacterProjectionsUseTheirEmptyDefault(boolean legacy) throws Exception {
+    assertRuntimeCasts("SELECT id,CAST(d*d AS STRING),CAST((d+d)*d AS CHAR(12)),"
+        + "CAST(d+d AS VARCHAR(4)),CAST(d*d AS CHAR(48)) FROM src", 38, 18, legacy, false);
+  }
+
+  @ParameterizedTest
   @CsvSource({"1,1", "4,3", "18,0", "18,3", "18,18", "19,0", "38,18", "38,38"})
   void decimalArithmeticTryCastPreservesOverflowNullsWithoutAnEvaluator(int precision, int scale)
       throws Exception {
@@ -46,6 +53,41 @@ class FlinkDecimalStringCastSqlHarnessTest {
         assertRuntimeCasts(sql, precision, scale, legacy, nullable);
       }
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void runtimeDecimalDivisorsAndConditionalCastsConsumeNativeWork(boolean legacy) throws Exception {
+    var type = ROW(FIELD("id", INT()), FIELD("d", DECIMAL(18, 3)), FIELD("n", DECIMAL(16, 6)));
+    var input = new ArrayList<Row>();
+    for (int id = 0; id < 5003; id++) {
+      BigDecimal dividend = id % 59 == 0 ? null : BigDecimal.valueOf(id - 2189, 3);
+      BigDecimal divisor = id % 41 == 0 ? BigDecimal.ZERO : id % 47 == 0 ? null
+          : BigDecimal.valueOf(id % 2 == 0 ? id : -id, 6);
+      input.add(Row.of(id, dividend, divisor));
+    }
+    FlinkBooleanStringCastSqlHarnessTest.assertRuntimeCasts(
+        "SELECT id,CASE WHEN n=0 THEN 'zero' ELSE CAST(d/n AS STRING) END,"
+            + "CASE WHEN n=0 THEN 'zero' ELSE TRY_CAST(MOD(d,n) AS VARCHAR(9)) END FROM src",
+        legacy, type, input);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"CAST(d/n AS STRING)", "TRY_CAST(MOD(d,n) AS STRING)"})
+  void surroundingCastRetainsArithmeticFailure(String expression) {
+    java.util.function.Supplier<TableEnvironment> source = () -> {
+      var env = org.apache.flink.streaming.api.environment.StreamExecutionEnvironment.getExecutionEnvironment();
+      env.setParallelism(1);
+      var table = StreamTableEnvironment.create(env);
+      var type = ROW(FIELD("d", DECIMAL(18, 3)), FIELD("n", DECIMAL(16, 6)));
+      table.createTemporaryView("src", tech.streamfusion.compat.FlinkTestSources.fromData(env,
+          List.of(Row.of(BigDecimal.ZERO, BigDecimal.ZERO)), ExternalTypeInfo.<Row>of(type)),
+          org.apache.flink.table.api.Schema.newBuilder().fromRowDataType(type).build());
+      return table;
+    };
+    var comparison = NativeFailureParity.run(source, "SELECT " + expression + " FROM src");
+    comparison.assertFailure(ArithmeticException.class, "Division undefined",
+        NativeFailureParity.Phase.ROW_EVALUATION, NativeFailureParity.Route.NATIVE);
   }
 
   @ParameterizedTest
@@ -303,7 +345,7 @@ class FlinkDecimalStringCastSqlHarnessTest {
     var comparison = NativeFailureParity.run(() -> environment(18, 3, false),
         "SELECT CAST(d/(id-id) AS STRING) FROM src");
     assertInstanceOf(ArithmeticException.class, comparison.host().rootCause());
-    assertInstanceOf(NativeException.class, comparison.nativeRun().rootCause());
+    assertInstanceOf(ArithmeticException.class, comparison.nativeRun().rootCause());
     for (var outcome : List.of(comparison.host(), comparison.nativeRun())) {
       assertTrue(outcome.rootCause().getMessage().contains("zero"), outcome.toString());
       assertEquals(NativeFailureParity.Phase.ROW_EVALUATION, outcome.phase());
@@ -331,7 +373,7 @@ class FlinkDecimalStringCastSqlHarnessTest {
   }
 
   @Test
-  void tryCastDoesNotCatchErrorsComputingAnUnverifiedOperand() {
+  void tryCastDoesNotCatchErrorsComputingItsOperand() {
     for (String operand : List.of("d/(id-id)", "ABS(d/(id-id))", "-(d/(id-id))")) {
       var comparison = NativeFailureParity.run(() -> environment(18, 3, false),
           "SELECT TRY_CAST(" + operand + " AS STRING) FROM src");
@@ -339,16 +381,18 @@ class FlinkDecimalStringCastSqlHarnessTest {
         assertInstanceOf(ArithmeticException.class, outcome.rootCause());
         assertEquals(NativeFailureParity.Phase.ROW_EVALUATION, outcome.phase());
       }
-      assertEquals(NativeFailureParity.Route.FALLBACK, comparison.nativeRun().route());
+      var expectedRoute = operand.equals("d/(id-id)")
+          ? NativeFailureParity.Route.NATIVE : NativeFailureParity.Route.FALLBACK;
+      assertEquals(expectedRoute, comparison.nativeRun().route());
     }
   }
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void boundedTryCastUnverifiedComputedDecimalsRetainTheirExistingFallback(boolean legacy)
+  void boundedTryCastWithMixedOperandsConsumesNativeWork(boolean legacy)
       throws Exception {
-    NativeParity.assertFallback(() -> environment(18, 3, legacy),
-        "SELECT TRY_CAST(d+id AS CHAR(2)),TRY_CAST(d+id AS VARCHAR(2)) FROM src");
+    assertRuntimeCasts("SELECT id,TRY_CAST(d+id AS CHAR(2)),TRY_CAST(d+id AS VARCHAR(2)) FROM src",
+        18, 3, legacy, true);
   }
 
   private static TableEnvironment environment(int precision, int scale, boolean legacy) {

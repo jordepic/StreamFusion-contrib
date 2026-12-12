@@ -1,0 +1,43 @@
+package tech.streamfusion;
+
+import static org.apache.flink.table.api.DataTypes.*;
+
+import java.math.BigDecimal;
+import java.util.List;
+import org.apache.flink.types.Row;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+
+@EnabledIfEnvironmentVariable(named = "SF_BENCHMARK", matches = "true")
+class NativeExactScalarExtensionsBenchmark {
+  @Test
+  void releasedComparisonJobs() throws Exception {
+    var type = ROW(FIELD("id", INT()), FIELD("s", STRING()), FIELD("document", STRING()),
+        FIELD("d", DECIMAL(18, 3)), FIELD("x", DOUBLE()), FIELD("y", DOUBLE()));
+    List<String[]> cases = List.of(
+        new String[] {"text_decimal", "TRY_CAST(s AS DECIMAL(18,3)),TRY_CAST(s AS DECIMAL(38,9))"},
+        new String[] {"float_cast", "TRY_CAST(s AS DOUBLE),CAST(x AS CHAR(18)),TRY_CAST(y AS DECIMAL(18,6))"},
+        new String[] {"json_selection", "JSON_QUERY(document,'$.a[0,3,1]' WITH UNCONDITIONAL ARRAY WRAPPER)"},
+        new String[] {"json_constructor", "JSON_ARRAY(JSON_OBJECT('x' VALUE d),JSON_ARRAY(id))"},
+        new String[] {"fixed_math", "DEGREES(x),ASIN(x),ATAN2(x,y),SINH(x),ROUND(y,2),TRUNCATE(y,3)"});
+    String selection = System.getProperty("native.scalar.cases");
+    for (String[] entry : cases) {
+      if (selection != null && !List.of(selection.split(",")).contains(entry[0])) continue;
+      BasicTypeBenchmark.run(entry[0], "SELECT " + entry[1] + " FROM src",
+          false, false, "NativeCalc", type, index -> {
+            double x = (index % 2001 - 1000) / 1000.0;
+            double y = (index % 7341 - 3670) / 3.33;
+            String text;
+            if (index % 11 == 0) text = null;
+            else if (index % 11 == 1) text = "bad";
+            else if (index % 11 == 2) text = Double.toHexString(y);
+            else if (index % 11 == 3) text = "00.00999e+2";
+            else text = index % 50000 + ".005";
+            String object = index % 13 == 0 ? null : index % 13 == 1 ? "bad"
+                : "{\"a\":[" + index + ",null,\"中\",{\"color\":\"blue\"}],\"padding\":\""
+                    + "abc".repeat(32) + "\"}";
+            return Row.of(index.intValue(), text, object, BigDecimal.valueOf(index % 99999, 3), x, y);
+          });
+    }
+  }
+}

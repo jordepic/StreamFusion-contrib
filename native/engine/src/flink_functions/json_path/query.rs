@@ -120,6 +120,9 @@ pub(crate) fn write_container(raw: &str, legacy: bool, out: &mut impl Write) -> 
 
 pub(crate) enum Selection {
     Wildcard,
+    Length,
+    Descendants(Option<String>),
+    ExistsFilter(String),
     Members(Vec<String>),
     Indexes(Vec<i32>),
     Slice(Option<i32>, Option<i32>),
@@ -127,6 +130,25 @@ pub(crate) enum Selection {
 
 impl Selection {
     pub fn split(path: &str) -> (&str, Option<Self>) {
+        if let Some(prefix) = path.strip_suffix(".length()") {
+            return (prefix, Some(Self::Length));
+        }
+        if let Some((prefix, name)) = path.rsplit_once("..") {
+            if name == "*" || super::is_identifier(name) {
+                return (
+                    prefix,
+                    Some(Self::Descendants((name != "*").then(|| name.into()))),
+                );
+            }
+        }
+        if let Some((prefix, filter)) = path.rsplit_once("[?(@.") {
+            if let Some(name) = filter
+                .strip_suffix(")]")
+                .filter(|name| super::is_identifier(name))
+            {
+                return (prefix, Some(Self::ExistsFilter(name.into())));
+            }
+        }
         for (position, _) in path.rmatch_indices("[\"") {
             let Ok(mut names) = serde_json::from_str::<Vec<String>>(&path[position..]) else {
                 continue;
@@ -193,6 +215,9 @@ pub(crate) fn write_selection(
         children.push(child);
         child = parser.nodes[child].next;
     }
+    if matches!(selection, Selection::Length) {
+        return write!(out, "[{}]", children.len());
+    }
     if let Selection::Members(names) = selection {
         if !object {
             return Err(fmt::Error);
@@ -249,7 +274,23 @@ pub(crate) fn write_selection(
         parser.write(node, out, 0)
     };
     match selection {
-        Selection::Members(_) => unreachable!("member unions are written above"),
+        Selection::Length | Selection::Members(_) => unreachable!("selection handled above"),
+        Selection::Descendants(member) => {
+            parser.walk_descendants(root, member.as_deref(), write_child)?;
+        }
+        Selection::ExistsFilter(member) => {
+            if object {
+                if parser.find_member(root, member).is_some() {
+                    write_child(root)?;
+                }
+            } else {
+                for child in children {
+                    if parser.find_member(child, member).is_some() {
+                        write_child(child)?;
+                    }
+                }
+            }
+        }
         Selection::Wildcard => {
             if object {
                 // Jayway traverses object values in insertion order. The arena retains the
@@ -564,6 +605,64 @@ impl<'a> TreeParser<'a> {
         }
         self.nodes[*members.last().unwrap()].next = END;
         members[0]
+    }
+
+    fn find_member(&self, node: usize, name: &str) -> Option<usize> {
+        let NodeValue::Object(mut child) = self.nodes[node].value else {
+            return None;
+        };
+        let name = Key::Text(name);
+        while child != END {
+            if self.nodes[child]
+                .key
+                .as_ref()
+                .expect("object member")
+                .compare(&name)
+                .is_eq()
+            {
+                return Some(child);
+            }
+            child = self.nodes[child].next;
+        }
+        None
+    }
+
+    fn walk_descendants(
+        &self,
+        root: usize,
+        member: Option<&str>,
+        mut emit: impl FnMut(usize) -> fmt::Result,
+    ) -> fmt::Result {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            let value = self.nodes[node].value;
+            let mut child = match value {
+                NodeValue::Array(first) | NodeValue::Object(first) => first,
+                NodeValue::Scalar(_) => continue,
+            };
+            if let Some(name) = member {
+                if let Some(child) = self.find_member(node, name) {
+                    emit(child)?;
+                }
+            }
+            let from = pending.len();
+            while child != END {
+                pending.push(child);
+                child = self.nodes[child].next;
+            }
+            if matches!(value, NodeValue::Object(_)) && !self.legacy {
+                // Object serialization sorts names on 2.2. Jayway's descent visits the
+                // source member order, retained as the nodes' arena positions.
+                pending[from..].sort_unstable();
+            }
+            if member.is_none() {
+                for &child in &pending[from..] {
+                    emit(child)?;
+                }
+            }
+            pending[from..].reverse();
+        }
+        Ok(())
     }
 
     fn write(&self, node: usize, out: &mut impl Write, depth: usize) -> fmt::Result {

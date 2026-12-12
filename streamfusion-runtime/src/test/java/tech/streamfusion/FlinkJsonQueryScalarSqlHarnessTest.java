@@ -87,6 +87,17 @@ class FlinkJsonQueryScalarSqlHarnessTest {
         true);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"$..a", "$.a..z", "$.a..*", "$.a[?(@.z)]", "$.a.length()", "$.a.size()"})
+  void recursiveSelectionExistenceFiltersAndContainerLengthsMatchFlink(String path)
+      throws Exception {
+    verify(true, true, "SELECT id,JSON_QUERY(s,'strict " + path
+        + "' EMPTY OBJECT ON EMPTY EMPTY ARRAY ON ERROR),"
+        + "JSON_QUERY(s,'lax " + path
+        + "' WITH UNCONDITIONAL ARRAY WRAPPER EMPTY OBJECT ON EMPTY EMPTY ARRAY ON ERROR) FROM src",
+        true);
+  }
+
   @Test
   void caseSelectedPathsKeepPerRowModeAndParserState() throws Exception {
     String path = "CASE WHEN MOD(id,3)=0 THEN 'lax $.a' WHEN MOD(id,3)=1 THEN '$.a[-1]' "

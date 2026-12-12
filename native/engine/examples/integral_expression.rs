@@ -447,6 +447,7 @@ fn main() {
                 Some("SMALLINT") => &DataType::Int16,
                 Some("INTEGER") => &DataType::Int32,
                 Some("BIGINT") => &DataType::Int64,
+                Some("DOUBLE") => &DataType::Float64,
                 Some("TIMESTAMP_WITH_LOCAL_TIME_ZONE") => &timestamp_output,
                 _ => batch.column(0).data_type(),
             }
@@ -616,6 +617,14 @@ fn json_text(row: usize, corpus: &str) -> String {
     ];
 
     match corpus {
+        "cast-text" => match row % 7 {
+            0 => "-1.005".into(),
+            1 => "bad".into(),
+            2 => "00.00999e+2".into(),
+            3 => "0x1.3p-9".into(),
+            4 => "  .3  ".into(),
+            _ => format!("{row}.005"),
+        },
         "base64" => ["YWJj", "/w==", "7aCA", "AA==", "YQ==", ""][row % 6].into(),
         "regex-prefix" => ["plain suffix", "no plain", "\nplain", "plain", ""][row % 5].into(),
         "json-query-wide" => {

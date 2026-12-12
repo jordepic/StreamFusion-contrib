@@ -148,6 +148,7 @@ class CanonicalNativeStateTest {
             .collect(tech.streamfusion.compat.ListCollectors.toList());
         insertGroups(handle, rows, type);
         expected = Native.snapshotGroupAggregatorPartitions(handle, 128, new int[] {-1});
+        CanonicalNativeState.write(writer.backend(), expected, OPERATOR, 12000);
         var captures = new CanonicalNativeState.HeapSnapshots(cancelables);
         assertTrue(CanonicalNativeState.captureAndWriteAsyncHeap(
             writer.backend(), OPERATOR, 12345, 1 << 18, captures, 1,

@@ -233,4 +233,7 @@ public final class ScalarOp {
   public static final int EXACT_ATAN2 = 270;
   public static final int JSON_SERIALIZE_LEGACY = 271;
   public static final int CHARACTER_CAST_WIDTH = 272;
+  public static final int EXACT_SINH = 273;
+  public static final int EXACT_COSH = 274;
+  public static final int EXACT_TANH = 275;
 }

@@ -430,6 +430,9 @@ pub(crate) mod scalar_op {
     pub(crate) const EXACT_ATAN2: i64 = 270;
     pub(crate) const JSON_SERIALIZE_LEGACY: i64 = 271;
     pub(crate) const CHARACTER_CAST_WIDTH: i64 = 272;
+    pub(crate) const EXACT_SINH: i64 = 273;
+    pub(crate) const EXACT_COSH: i64 = 274;
+    pub(crate) const EXACT_TANH: i64 = 275;
 }
 
 #[allow(dead_code)]

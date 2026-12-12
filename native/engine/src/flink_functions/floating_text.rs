@@ -15,15 +15,18 @@ use streamfusion_bridge::FlinkException;
 
 pub(super) fn decimal_spelling(value: f64, buffer: &mut Vec<u8>) -> Result<&str> {
     if !value.is_finite() {
-        let initial = if value.is_nan() { 'N' } else { 'I' };
-        let error = FlinkException::number_format(format!(
-            "Character {initial} is neither a decimal digit number, decimal point, nor \"e\" notation exponential mark."
-        ));
-        return Err(DataFusionError::External(Box::new(error)));
+        return Err(nonfinite_decimal(value));
     }
     buffer.clear();
     jdk_double_to_string(value, buffer);
     Ok(std::str::from_utf8(buffer).expect("Java floating spelling is ASCII"))
+}
+
+pub(super) fn nonfinite_decimal(value: f64) -> DataFusionError {
+    let initial = if value.is_nan() { 'N' } else { 'I' };
+    DataFusionError::External(Box::new(FlinkException::number_format(format!(
+        "Character {initial} is neither a decimal digit number, decimal point, nor \"e\" notation exponential mark."
+    ))))
 }
 
 pub(crate) fn parse(single: bool, null_on_error: bool) -> ScalarUDF {

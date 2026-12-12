@@ -27,7 +27,7 @@ final class ScalarFunctionSemantics {
     return 0.0;
   }
 
-  static int nativeInverseTrigOperation(RexCall call) {
+  static int nativeExactFloatingOperation(RexCall call) {
     if (call.getOperator() == FlinkSqlOperatorTable.ATAN2)
       return directNumericDoubleResult(call, 2) ? ScalarOp.EXACT_ATAN2 : 0;
     if (!directNumericDoubleResult(call, 1)
@@ -35,23 +35,44 @@ final class ScalarFunctionSemantics {
     if (call.getOperator() == FlinkSqlOperatorTable.ASIN) return ScalarOp.EXACT_ASIN;
     if (call.getOperator() == FlinkSqlOperatorTable.ACOS) return ScalarOp.EXACT_ACOS;
     if (call.getOperator() == FlinkSqlOperatorTable.ATAN) return ScalarOp.EXACT_ATAN;
+    if (Runtime.version().feature() == 11 || Runtime.version().feature() == 17) {
+      if (call.getOperator() == FlinkSqlOperatorTable.SINH) return ScalarOp.EXACT_SINH;
+      if (call.getOperator() == FlinkSqlOperatorTable.COSH) return ScalarOp.EXACT_COSH;
+      if (call.getOperator() == FlinkSqlOperatorTable.TANH) return ScalarOp.EXACT_TANH;
+    }
     return 0;
   }
 
   static Integer nativeFloatingRoundPosition(RexCall call) {
-    if (call.getOperator() != FlinkSqlOperatorTable.ROUND
-        && call.getOperator() != FlinkSqlOperatorTable.TRUNCATE) return null;
-    if (Runtime.version().feature() != 11 && Runtime.version().feature() != 17
-        || call.getOperands().isEmpty()
-        || !ScalarCastRules.floating(call.getType().getSqlTypeName())
-        || call.getType().getSqlTypeName() != call.getOperands().get(0).getType().getSqlTypeName()
-        || call.getOperator() == FlinkSqlOperatorTable.ROUND && NativeConfig.allowsIncompatible("ROUND"))
-      return null;
+    if (!nativeFloatingRound(call)) return null;
     if (call.getOperands().size() == 1) return 0;
-    if (call.getOperands().size() != 2 || !(call.getOperands().get(1) instanceof RexLiteral))
-      return null;
-    Integer position = ((RexLiteral) call.getOperands().get(1)).getValueAs(Integer.class);
-    return position != null && position >= -38 && position <= 38 ? position : null;
+    RexNode scale = call.getOperands().get(1);
+    if (!(scale instanceof RexLiteral)) return null;
+    Integer position = ((RexLiteral) scale).getValueAs(Integer.class);
+    return position != null && position >= Short.MIN_VALUE && position <= Short.MAX_VALUE
+        ? position : null;
+  }
+
+  static boolean nativeFloatingRoundRuntimePosition(RexCall call) {
+    if (!nativeFloatingRound(call) || call.getOperands().size() != 2) return false;
+    RexNode scale = call.getOperands().get(1);
+    if (scale instanceof RexCall && scale.getKind() == SqlKind.CAST
+        && scale.getType().getSqlTypeName() == SqlTypeName.INTEGER) {
+      scale = ((RexCall) scale).getOperands().get(0);
+    }
+    return scale instanceof RexInputRef && (scale.getType().getSqlTypeName() == SqlTypeName.SMALLINT
+        || scale.getType().getSqlTypeName() == SqlTypeName.TINYINT);
+  }
+
+  private static boolean nativeFloatingRound(RexCall call) {
+    if (call.getOperator() != FlinkSqlOperatorTable.ROUND
+        && call.getOperator() != FlinkSqlOperatorTable.TRUNCATE) return false;
+    return (Runtime.version().feature() == 11 || Runtime.version().feature() == 17)
+        && !call.getOperands().isEmpty()
+        && call.getOperands().size() <= 2
+        && ScalarCastRules.floating(call.getType().getSqlTypeName())
+        && call.getType().getSqlTypeName() == call.getOperands().get(0).getType().getSqlTypeName()
+        && (call.getOperator() != FlinkSqlOperatorTable.ROUND || !NativeConfig.allowsIncompatible("ROUND"));
   }
 
   private static boolean directNumericDoubleResult(RexCall call, int arity) {
@@ -125,17 +146,19 @@ final class ScalarFunctionSemantics {
       case "ATAN":
         return SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType())
             && !NativeConfig.allowsIncompatible(call.getOperator().getName())
-            && nativeInverseTrigOperation(call) == 0;
+            && nativeExactFloatingOperation(call) == 0;
       case "COSH":
       case "SINH":
       case "TANH":
+        return SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType())
+            && nativeExactFloatingOperation(call) == 0;
       case "COT":
       case "LOG":
       case "LOG2":
         return SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType());
       case "ATAN2":
         return SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType())
-            && nativeInverseTrigOperation(call) == 0;
+            && nativeExactFloatingOperation(call) == 0;
       case "DEGREES":
       case "RADIANS":
         return SqlTypeFamily.NUMERIC.contains(call.getOperands().get(0).getType())

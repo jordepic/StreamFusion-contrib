@@ -1,6 +1,8 @@
 package tech.streamfusion;
 
 import static org.apache.flink.table.api.DataTypes.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static tech.streamfusion.compat.FlinkTestSources.fromData;
 
 import java.math.BigDecimal;
@@ -135,10 +137,16 @@ class FlinkLegacyBasicCastSqlHarnessTest {
         "SELECT CAST(s AS DECIMAL(18,2)) FROM src")
         .assertFailure(NumberFormatException.class, NativeFailureParity.Phase.ROW_EVALUATION,
             NativeFailureParity.Route.NATIVE);
-    NativeFailureParity.run(() -> stringRows(false, false, "1e-44"),
-        "SELECT CAST(s AS DECIMAL(18,2)) FROM src")
-        .assertFailure(ArrayIndexOutOfBoundsException.class, NativeFailureParity.Phase.ROW_EVALUATION,
-            NativeFailureParity.Route.NATIVE);
+    var exponent = NativeFailureParity.run(() -> stringRows(false, false, "1e-44"),
+        "SELECT CAST(s AS DECIMAL(18,2)) FROM src");
+    assertInstanceOf(ArrayIndexOutOfBoundsException.class, exponent.host().rootCause());
+    assertInstanceOf(ArrayIndexOutOfBoundsException.class, exponent.nativeRun().rootCause());
+    assertEquals(NativeFailureParity.Phase.ROW_EVALUATION, exponent.nativeRun().phase());
+    assertEquals(NativeFailureParity.Route.NATIVE, exponent.nativeRun().route());
+    if (exponent.host().rootCause().getStackTrace().length > 0) {
+      // HotSpot can omit the stock exception's stack after many failed parses in this JVM.
+      assertEquals(NativeFailureParity.Phase.ROW_EVALUATION, exponent.host().phase());
+    }
     NativeFailureParity.run(() -> stringRows(false, false, "bad"),
         "SELECT CAST(s AS DECIMAL(38,2)) FROM src")
         .assertFailure(NumberFormatException.class, NativeFailureParity.Phase.ROW_EVALUATION,

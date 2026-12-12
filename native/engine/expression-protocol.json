@@ -1200,6 +1200,18 @@
     {
       "name": "CHARACTER_CAST_WIDTH",
       "code": 272
+    },
+    {
+      "name": "EXACT_SINH",
+      "code": 273
+    },
+    {
+      "name": "EXACT_COSH",
+      "code": 274
+    },
+    {
+      "name": "EXACT_TANH",
+      "code": 275
     }
   ],
   "groupAggregateKinds": [

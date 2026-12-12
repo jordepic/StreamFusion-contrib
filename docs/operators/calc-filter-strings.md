@@ -1069,8 +1069,8 @@ remain unchanged; new grammar does not require another Rust parser extension. EX
 marks the generated route with `jsonEvaluation=[JVM]`. A native Calc marker identifies the
 columnar operator, not the language evaluating its JSON expressions.
 
-The generated route covers unrestricted runtime paths, recursive descent, filters, path
-functions, invalid paths and selectors outside the native projection coverage below.
+The generated route covers unrestricted runtime paths, invalid paths and selectors,
+filters and path functions outside the native projection coverage below.
 It also admits additional JSON constructor value types, JSON(value), dynamic defaults,
 nullable-boolean consumers, and short-circuited error or
 typed-conversion expressions that the native encoder declines. JSON_VALUE with `ERROR ON EMPTY`
@@ -1172,6 +1172,10 @@ the released planner to accept the expression.
 A definite prefix can end in a wildcard, array-index union, one- or two-sided array slice, or
 quoted member-name union. A member union returns an object with the found names, including
 JSON null values. It keeps selector order on 1.18 and sorts by Java UTF-16 order on 2.2.
+Terminal recursive member and wildcard selectors visit descendants in source order.
+A terminal member-existence filter includes matching objects even when the member contains
+JSON null. Terminal `length()` and `size()` read array or object size and apply the scalar
+wrapper policy.
 Object wildcards traverse values in original insertion order. Index unions retain duplicates,
 and slices follow Jayway's signed-index rules, including its separate handling of one-sided
 negative bounds. Array selectors return arrays. The SQL wrapper applies to the selected array or object.
@@ -1215,8 +1219,8 @@ computed/conditional readers; compatible direct reader projections can share the
 Mixed expressions whose kernels cannot consume the represented string carrier stay generated;
 their types are checked during encoding, before physical-plan substitution.
 
-Unrestricted runtime paths, NULL paths, continuations after branching selectors, recursive
-descent, filters, path functions, ERROR policies, computed document inputs, ARRAY return types,
+Unrestricted runtime paths, NULL paths, continuations after branching selectors, additional
+filter and function arguments, ERROR policies, computed document inputs, ARRAY return types,
 unverified container boundaries in other projections, and non-final string consumers use the
 generated route. The intermediate STRING identity restriction remains the
 same as JSON_VALUE, including non-final operator boundaries. Non-Calc expression encoders do not
@@ -1388,9 +1392,9 @@ The native readers track that collection result without allocating its elements,
 JSON_VALUE nor JSON_EXISTS exposes them. SQL parity covers empty/single/multiple matches,
 scalar/null inputs, nested signed indexes, duplicate ancestors, escaped names, typed defaults,
 all error policies, predicates and independent definite/wildcard projections. Retained operator
-metrics verify 5,003 rows entering and leaving native Calc. Recursive descent, filters, slices,
-member-name unions, path functions and JSON_QUERY paths with further steps after a branching
-selector use the generated Calc described above.
+metrics verify 5,003 rows entering and leaving native Calc. JSON_VALUE and JSON_EXISTS
+use generated evaluation for recursive descent, filters, slices, member-name unions and path
+functions. JSON_QUERY covers the terminal selectors described above.
 
 The wildcard benchmark reads `$.a[*]` from 32-element arrays with 264 bytes of padding.
 Release/mimalloc on an Apple M1 Max, one million rowwise inputs, two warmups and five alternating

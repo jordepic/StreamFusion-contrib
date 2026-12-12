@@ -88,23 +88,34 @@ impl ScalarUDFImpl for JsonQuery {
                         .map(|input| (input.text.as_str(), input.escapes.as_slice()))
                         .unwrap_or((document, &[]));
                     let members = matches!(selection, Selection::Members(_));
+                    let length = matches!(selection, Selection::Length);
+                    let filter = matches!(selection, Selection::ExistsFilter(_));
                     let wrapped = wrapper == "UNCONDITIONAL_ARRAY"
                         || members && wrapper == "CONDITIONAL_ARRAY";
+                    let accepts_object = members
+                        || length
+                        || filter
+                        || matches!(selection, Selection::Wildcard | Selection::Descendants(_));
                     match reader.read_selection_parent(path, text, escapes) {
                         Err(()) => output.append_option(error),
                         Ok(None) => output.append_option(empty),
+                        Ok(Some(_)) if length && wrapper == "WITHOUT_ARRAY" => {
+                            output.append_option(if path.lax { empty } else { error });
+                        }
                         Ok(Some(Value::CapturedContainer(raw)))
-                            if matches!(selection, Selection::Wildcard)
-                                || members && raw.starts_with('{')
-                                || !members && raw.starts_with('[') =>
+                            if (raw.starts_with('[') && !members)
+                                || (raw.starts_with('{') && accepts_object) =>
                         {
                             write_selection(raw, selection, legacy, wrapped, &mut output)
                                 .map_err(write_error)?;
                             super::check_string_capacity(output.values_slice().len(), 0)?;
                             output.append_value("");
                         }
-                        Ok(Some(_)) if members => {
-                            output.append_option(if path.lax { empty } else { error })
+                        Ok(Some(_)) if members || length => {
+                            output.append_option(if path.lax { empty } else { error });
+                        }
+                        Ok(Some(value)) if filter && !matches!(value, Value::Missing) => {
+                            output.append_option(error);
                         }
                         Ok(Some(Value::CapturedContainer(_))) if !path.lax => {
                             output.append_option(error);

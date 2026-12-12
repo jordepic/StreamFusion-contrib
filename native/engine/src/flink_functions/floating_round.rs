@@ -1,21 +1,65 @@
-use arrow::array::{ArrayRef, Float32Array, Float64Array};
+use arrow::array::{Array, ArrayRef, Float32Array, Float64Array};
+use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use datafusion::common::{
-    cast::{as_float32_array, as_float64_array},
+    cast::{as_float32_array, as_float64_array, as_int32_array},
     DataFusionError, Result,
 };
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
+use std::fmt::Write;
 use std::sync::Arc;
-use streamfusion_bridge::flink_text::{parse_flink_decimal, parse_java_big_decimal};
+use streamfusion_bridge::jdk_double::jdk_double_decimal_parts;
 use streamfusion_bridge::FlinkException;
 
-pub(crate) fn function(position: i32, truncate: bool, enhanced_npe: bool) -> ScalarUDF {
+const POWERS_OF_TEN: [i128; 39] = {
+    let mut powers = [1; 39];
+    let mut position = 1;
+    while position < powers.len() {
+        powers[position] = powers[position - 1] * 10;
+        position += 1;
+    }
+    powers
+};
+
+fn round_coefficient(coefficient: i128, digits: i32) -> i128 {
+    if let Some(&divisor) = POWERS_OF_TEN.get(digits as usize) {
+        (coefficient.abs() + divisor / 2) / divisor * coefficient.signum()
+    } else {
+        0
+    }
+}
+
+fn decimal_text(coefficient: i128, scale: i32, buffer: &mut String) -> &str {
+    buffer.clear();
+    write!(buffer, "{coefficient}e{}", -scale).expect("writing rounded decimal to String");
+    buffer
+}
+
+fn decimal_double(coefficient: i128, scale: i32, buffer: &mut String) -> f64 {
+    if coefficient == 0 || scale == 0 {
+        return coefficient as f64;
+    }
+    // Both operands are exactly representable through 2^53 and 10^22 respectively.
+    // One IEEE multiply or divide rounds the decimal result directly to double.
+    if coefficient.unsigned_abs() <= 1 << 53 && scale.unsigned_abs() <= 22 {
+        let power = POWERS_OF_TEN[scale.unsigned_abs() as usize] as f64;
+        return if scale > 0 {
+            coefficient as f64 / power
+        } else {
+            coefficient as f64 * power
+        };
+    }
+    decimal_text(coefficient, scale, buffer)
+        .parse()
+        .expect("valid rounded decimal")
+}
+
+pub(crate) fn function(position: Option<i32>, truncate: bool, enhanced_npe: bool) -> ScalarUDF {
     ScalarUDF::new_from_impl(FloatingRound {
-        signature: Signature::uniform(
-            1,
-            vec![DataType::Float32, DataType::Float64],
+        signature: Signature::any(
+            if position.is_some() { 1 } else { 2 },
             Volatility::Immutable,
         ),
         position,
@@ -27,24 +71,32 @@ pub(crate) fn function(position: i32, truncate: bool, enhanced_npe: bool) -> Sca
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct FloatingRound {
     signature: Signature,
-    position: i32,
+    position: Option<i32>,
     truncate: bool,
     enhanced_npe: bool,
 }
 
 impl FloatingRound {
-    fn evaluate<T: std::str::FromStr>(
+    fn evaluate<T>(
         &self,
         value: f64,
-        buffer: &mut Vec<u8>,
-        original: impl FnOnce() -> T,
+        position: i32,
+        buffer: &mut String,
+        original: T,
+        from_decimal: impl FnOnce(i128, i32, &mut String) -> T,
         from_double: impl FnOnce(f64) -> T,
     ) -> Result<T> {
         // The released FLOAT helpers widen to double before BigDecimal.valueOf.
-        let text = super::floating_text::decimal_spelling(value, buffer)?;
+        let (coefficient, scale) = jdk_double_decimal_parts(value)
+            .ok_or_else(|| super::floating_text::nonfinite_decimal(value))?;
         if self.truncate {
-            let value = parse_flink_decimal(text, 38, 18)
-                .expect("finite Java double fits the BigDecimal parser")
+            let value = if scale > 18 {
+                Some(round_coefficient(coefficient, scale - 18))
+            } else {
+                POWERS_OF_TEN.get((18 - scale) as usize)
+                    .and_then(|factor| coefficient.checked_mul(*factor))
+            }
+                .filter(|value| value.unsigned_abs() < POWERS_OF_TEN[38] as u128)
                 .ok_or_else(|| {
                     let message = if self.enhanced_npe {
                         "Cannot invoke \"org.apache.flink.table.data.DecimalData.scale()\" because \"b0\" is null".into()
@@ -53,50 +105,62 @@ impl FloatingRound {
                     };
                     DataFusionError::External(Box::new(FlinkException::null_pointer(message)))
                 })?;
-            let target_scale = self.position.min(18);
+            let target_scale = position.min(18);
             let digits = 18 - target_scale;
-            let unscaled = if digits > 38 {
-                0
-            } else {
-                value / 10i128.pow(digits as u32)
-            };
+            let unscaled = POWERS_OF_TEN
+                .get(digits as usize)
+                .map_or(0, |divisor| value / divisor);
             // TRUNCATE returns DecimalData.doubleValue before narrowing to FLOAT.
-            let decimal = format!("{unscaled}e{}", -target_scale);
-            return Ok(from_double(
-                decimal.parse().expect("valid truncated decimal"),
-            ));
+            return Ok(from_double(decimal_double(unscaled, target_scale, buffer)));
         }
 
-        let (unscaled, scale) = parse_java_big_decimal(text).expect("finite Java double decimal");
-        let unscaled = i128::try_from(unscaled).expect("Java double significant digits fit i128");
-        if unscaled == 0 {
+        if coefficient == 0 {
             return Ok(from_double(0.0));
         }
-        let digits = scale - i64::from(self.position);
+        let digits = scale - position;
         if digits <= 0 {
-            return Ok(original());
+            return Ok(original);
         }
-        let rounded = if digits > 38 {
-            0
-        } else {
-            let divisor = 10i128.pow(digits as u32);
-            let magnitude = (unscaled.abs() + divisor / 2) / divisor;
-            magnitude * unscaled.signum()
-        };
-        let decimal = format!("{rounded}e{}", -self.position);
-        Ok(decimal.parse().ok().expect("valid rounded decimal"))
+        Ok(from_decimal(
+            round_coefficient(coefficient, digits),
+            position,
+            buffer,
+        ))
     }
 
     fn evaluate_array(&self, args: &[ArrayRef]) -> Result<ArrayRef> {
         let input = &args[0];
-        let mut buffer = Vec::with_capacity(32);
+        let position_array = args
+            .get(1)
+            .map(|arg| cast(arg, &DataType::Int32))
+            .transpose()?;
+        let positions = position_array.as_deref().map(as_int32_array).transpose()?;
+        let position = |row| match positions {
+            Some(positions) if !positions.is_null(row) => Some(positions.value(row)),
+            Some(_) => None,
+            None => self.position,
+        };
+        let mut buffer = String::with_capacity(48);
         if input.data_type() == &DataType::Float32 {
             let output = as_float32_array(input)?
                 .iter()
-                .map(|value| {
+                .enumerate()
+                .map(|(row, value)| {
                     value
-                        .map(|value| {
-                            self.evaluate(value as f64, &mut buffer, || value, |value| value as f32)
+                        .zip(position(row))
+                        .map(|(value, position)| {
+                            self.evaluate(
+                                value as f64,
+                                position,
+                                &mut buffer,
+                                value,
+                                |value, scale, buffer| {
+                                    decimal_text(value, scale, buffer)
+                                        .parse()
+                                        .expect("valid rounded decimal")
+                                },
+                                |value| value as f32,
+                            )
                         })
                         .transpose()
                 })
@@ -105,9 +169,20 @@ impl FloatingRound {
         } else {
             let output = as_float64_array(input)?
                 .iter()
-                .map(|value| {
+                .enumerate()
+                .map(|(row, value)| {
                     value
-                        .map(|value| self.evaluate(value, &mut buffer, || value, |value| value))
+                        .zip(position(row))
+                        .map(|(value, position)| {
+                            self.evaluate(
+                                value,
+                                position,
+                                &mut buffer,
+                                value,
+                                decimal_double,
+                                |value| value,
+                            )
+                        })
                         .transpose()
                 })
                 .collect::<Result<Float64Array>>()?;

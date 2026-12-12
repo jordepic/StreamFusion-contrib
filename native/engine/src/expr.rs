@@ -140,22 +140,26 @@ pub(crate) fn build_expr(
                 .call(children)
         }
         ExpressionKind::FloatingRound => {
-            let child = build_expr(
-                schema,
-                kinds,
-                payload,
-                child_counts,
-                longs,
-                doubles,
-                strings,
-                cursor,
-            );
+            let children = (0..child_counts[node])
+                .map(|_| {
+                    build_expr(
+                        schema,
+                        kinds,
+                        payload,
+                        child_counts,
+                        longs,
+                        doubles,
+                        strings,
+                        cursor,
+                    )
+                })
+                .collect();
             crate::flink_functions::floating_round::function(
-                (arg >> 2) as i32 - 38,
+                (child_counts[node] == 1).then(|| (arg >> 2) as i32 + i32::from(i16::MIN)),
                 arg & 1 != 0,
                 arg & 2 != 0,
             )
-            .call(vec![child])
+            .call(children)
         }
         ExpressionKind::TextFloat | ExpressionKind::FloatToString => {
             let child = build_expr(
@@ -2469,7 +2473,9 @@ pub(crate) fn remainder_38_digits(
         .is_none_or(|value| value >= 10_u128.pow(38))
         && q.magnitude().to_str_radix(10).trim_end_matches('0').len() > 38
     {
-        return datafusion::common::exec_err!("Division impossible");
+        return Err(datafusion::error::DataFusionError::External(Box::new(
+            streamfusion_bridge::FlinkException::arithmetic("Division impossible".into()),
+        )));
     }
     let sm = s1.max(s2) as i64;
     let r = BigInt::from(a) * BigInt::from(10u8).pow((sm - s1 as i64) as u32)
@@ -2519,9 +2525,14 @@ impl datafusion::logical_expr::ScalarUDFImpl for DecimalDivide {
             check_legacy_integer_cast(a, limits[0])?;
             check_legacy_integer_cast(b, limits[1])?;
             if b == 0 {
-                return Err(datafusion::error::DataFusionError::Execution(
-                    "Division by zero".to_string(),
-                ));
+                let message = if a == 0 {
+                    "Division undefined"
+                } else {
+                    "Division by zero"
+                };
+                return Err(datafusion::error::DataFusionError::External(Box::new(
+                    streamfusion_bridge::FlinkException::arithmetic(message.into()),
+                )));
             }
             if !self.modulo {
                 if let Some((value, scale)) = compact_quotient_38(a, s1, b, s2) {
