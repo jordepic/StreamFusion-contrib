@@ -43,7 +43,8 @@ class NativeExactScalarExtensionsBenchmark {
         new String[] {"json_numeric_filter", "JSON_QUERY(document,'$.a[?(@.z > 0)]')"},
         new String[] {"json_filter_projection", "JSON_QUERY(document,'$.a[?(@.z==2)].z')"},
         new String[] {"runtime_json_numeric_filter", "JSON_QUERY(document,s)"},
-        new String[] {"runtime_json_terminal_query", "JSON_QUERY(document,s)"});
+        new String[] {"runtime_json_terminal_query", "JSON_QUERY(document,s)"},
+        new String[] {"runtime_json_member_query", "JSON_QUERY(document,s)"});
     String selection = System.getProperty("native.scalar.cases");
     List<String> runtimePaths = List.of("strict $.n", "lax $.b[-1]", "$.u.z", "$.missing", "$.b[0]");
     List<String> runtimeQueryPaths = List.of("strict $.b", "lax $.u", "$.b", "$.missing", "$.u");
@@ -51,6 +52,8 @@ class NativeExactScalarExtensionsBenchmark {
         "strict $.a[?(@.z >= 1)]", "lax $.a[?(@.z < -1)]", "$.missing[?(@.z>0)]");
     List<String> terminalPaths = List.of("$.a[*]", "$.a[0,-1,1]", "lax $.a[-3:]", "$.a[*].z",
         "$.a[?(@.z)]", "$.a..z");
+    List<String> memberPaths = List.of("$.a['n','z']", "$.a[\"z\",\"n\",\"n\",\"absent\"]",
+        "$.a['absent','missing']", "lax $.a.length()", "$.a.size()");
     for (String[] entry : cases) {
       if (selection != null && !List.of(selection.split(",")).contains(entry[0])) continue;
       boolean rawJsonArray = entry[0].equals("raw_json_array_multi");
@@ -61,11 +64,12 @@ class NativeExactScalarExtensionsBenchmark {
       boolean numericFilter = runtimeNumericFilter || entry[0].equals("json_numeric_filter")
           || entry[0].equals("json_filter_projection");
       boolean runtimeTerminalSelector = entry[0].equals("runtime_json_terminal_query");
+      boolean runtimeMember = entry[0].equals("runtime_json_member_query");
       boolean runtimeFloatingRound = entry[0].equals("floating_runtime_round");
       boolean nonNullDecimal = entry[0].equals("non_null_decimal_text");
       boolean standardDeviation = entry[0].equals("arm_stddev");
       if (selection == null && (rawJson || runtimePath || runtimeQuery || numericFilter || standardDeviation
-          || runtimeFloatingRound || runtimeTerminalSelector || nonNullDecimal
+          || runtimeFloatingRound || runtimeTerminalSelector || runtimeMember || nonNullDecimal
           || entry[0].equals("arm_decimal_math") || entry[0].equals("arm_half_power")
           || entry[0].equals("arm_computed_math")
           || entry[0].equals("ascii_character_width") || entry[0].endsWith("_predicate_cast"))) continue;
@@ -94,6 +98,8 @@ class NativeExactScalarExtensionsBenchmark {
               text = numericFilterPaths.get((int) (index % numericFilterPaths.size()));
             } else if (runtimeTerminalSelector && index % 11 != 0) {
               text = terminalPaths.get((int) (index % terminalPaths.size()));
+            } else if (runtimeMember && index % 11 != 0) {
+              text = memberPaths.get((int) (index % memberPaths.size()));
             } else if (rawJsonArray && index % 11 != 0) {
               text = "[" + index + ",null,true]";
             }
@@ -103,6 +109,8 @@ class NativeExactScalarExtensionsBenchmark {
                 object = "{\"z\":" + index + ",\"a\":[true,1.2300,null],\"p\":\"text\"}";
               } else if (runtimePath || runtimeQuery) {
                 object = "{\"n\":" + index + ",\"b\":[false,\"text\"],\"u\":{\"z\":12.30}}";
+              } else if (runtimeMember) {
+                object = "{\"a\":{\"z\":[" + index + ",null],\"n\":1.25}}";
               } else if (numericFilter || runtimeTerminalSelector) {
                 object = "{\"a\":[{\"z\":" + index + ".25},{\"z\":-" + index
                     + "},{\"z\":\"2\"},{\"n\":true}],\"p\":\"text\"}";

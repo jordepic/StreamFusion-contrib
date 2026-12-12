@@ -429,6 +429,15 @@ fn main() {
                             "$.missing[?(@.z>0)]",
                         ][(row + 3) % 5]
                             .into()
+                    } else if corpus == "json-runtime-member" {
+                        [
+                            "$.a['n','z']",
+                            r#"$.a["z","n","n","absent"]"#,
+                            "$.a['absent','missing']",
+                            "lax $.a.length()",
+                            "$.a.size()",
+                        ][(row + 3) % 5]
+                            .into()
                     } else if corpus == "json-terminal-selector" {
                         [
                             "$.a[*]",
@@ -671,6 +680,7 @@ fn json_text(row: usize, corpus: &str) -> String {
         "json-runtime-path" | "json-runtime-query" => {
             format!(r#"{{"n":{row},"b":[false,"text"],"u":{{"z":12.30}}}}"#)
         }
+        "json-runtime-member" => format!(r#"{{"a":{{"z":[{row},null],"n":1.25}}}}"#),
         "json-numeric-filter" | "json-terminal-selector" => {
             format!(
                 r#"{{"a":[{{"z":{row}.25}},{{"z":-{row}}},{{"z":"2"}},{{"n":true}}],"p":"text"}}"#

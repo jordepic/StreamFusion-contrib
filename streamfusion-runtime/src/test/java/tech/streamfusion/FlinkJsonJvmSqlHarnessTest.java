@@ -334,7 +334,8 @@ class FlinkJsonJvmSqlHarnessTest {
   private static TableEnvironment terminalRuntimePaths() {
     return dynamicPaths(null, "$.a[*]", "$.a[0,2,-1]", "$.a[-2:]", "$.a[*].x", "$.a..x",
         "$.a..*", "$.a[?(@.x)]", "$.a[?(@.x==1)].x",
-        "$.a[?(@.x!=-1)].t", "$.a[?(@.x)].t");
+        "$.a[?(@.x!=-1)].t", "$.a[?(@.x)].t", "$.a['a', 'x']", "$.a[\"a\",\"a\",\"missing\"]",
+        "$.a.length()", "$.a.size()");
   }
 
   private static TableEnvironment dynamicPaths() {

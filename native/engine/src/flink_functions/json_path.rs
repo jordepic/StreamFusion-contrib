@@ -141,6 +141,18 @@ fn runtime_projection_path(path: &str, query: bool) -> Option<(Path<'_>, Option<
     if !query {
         return None;
     }
+    if let Some((prefix, names)) = runtime_member_union(path) {
+        return Some((
+            runtime_definite_path(prefix)?,
+            Some(Selection::Members(names)),
+        ));
+    }
+    if let Some(prefix) = path
+        .strip_suffix(".length()")
+        .or_else(|| path.strip_suffix(".size()"))
+    {
+        return Some((runtime_definite_path(prefix)?, Some(Selection::Length)));
+    }
     let (prefix, selection) = Selection::split(path);
     let selection = selection?;
     match selection {
@@ -153,6 +165,28 @@ fn runtime_projection_path(path: &str, query: bool) -> Option<(Path<'_>, Option<
         | Selection::Slice(_, Some(_)) => Some((runtime_definite_path(prefix)?, Some(selection))),
         _ => None,
     }
+}
+
+fn runtime_member_union(path: &str) -> Option<(&str, Vec<String>)> {
+    let (prefix, suffix) = path.rsplit_once('[')?;
+    let names = suffix.strip_suffix(']')?.trim_matches(' ');
+    let quote = names.chars().next().filter(|ch| matches!(ch, '\'' | '"'))?;
+    let (first, rest) = names.split_once(',')?;
+    let mut seen = ahash::HashSet::default();
+    let mut selected = Vec::new();
+    for name in std::iter::once(first).chain(rest.split(',')) {
+        let name = name
+            .trim_matches(' ')
+            .strip_prefix(quote)?
+            .strip_suffix(quote)?;
+        if !name.is_ascii() || !is_identifier(name) {
+            return None;
+        }
+        if seen.insert(name) {
+            selected.push(name.to_owned());
+        }
+    }
+    Some((prefix, selected))
 }
 
 fn runtime_definite_path(path: &str) -> Option<Path<'_>> {
@@ -199,8 +233,13 @@ fn append_runtime_selection(
 ) -> Option<()> {
     let array_selector = matches!(selection, Selection::Indexes(_) | Selection::Slice(..));
     let filter = matches!(selection, Selection::Filter(_));
+    let members = matches!(selection, Selection::Members(_));
     match reader.read_selection_parent(path, document, &[]) {
-        Ok(Some(Value::CapturedContainer(raw))) if !array_selector || raw.starts_with('[') => {
+        // The runtime query uses WITHOUT ARRAY WRAPPER and returns NULL for a scalar.
+        _ if matches!(selection, Selection::Length) => output.append_null(),
+        Ok(Some(Value::CapturedContainer(raw)))
+            if (!array_selector || raw.starts_with('[')) && (!members || raw.starts_with('{')) =>
+        {
             match write_selection(raw, selection, false, false, output).ok()? {
                 SelectionWrite::Written => {
                     super::check_string_capacity(output.values_slice().len(), 0).ok()?;
@@ -209,6 +248,7 @@ fn append_runtime_selection(
                 SelectionWrite::FilterError => output.append_null(),
             }
         }
+        Ok(Some(_)) if members => output.append_null(),
         Ok(Some(Value::Missing)) => output.append_value("[]"),
         Ok(Some(_)) if !filter && (path.lax || !array_selector) => output.append_value("[]"),
         _ => output.append_null(),
@@ -318,7 +358,7 @@ fn runtime_query_terminal_selectors_apply_their_released_result_policies() {
         ])
     );
     let documents: ArrayRef = Arc::new(StringArray::from(vec!["{}"]));
-    for path in ["$.a[:]", "$.a.length()", r#"$.a["x","y"]"#] {
+    for path in ["$.a[:]", "$.a.length(1)", r#"$.a["x","bad name"]"#] {
         let paths: ArrayRef = Arc::new(StringArray::from(vec![path]));
         assert!(runtime_json_path(
             &[documents.clone(), paths],
@@ -327,6 +367,42 @@ fn runtime_query_terminal_selectors_apply_their_released_result_policies() {
         )
         .is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_query_member_unions_and_size_use_the_default_result_policy() {
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![
+        r#"{"a":{"n":2,"x":null,"y":3}}"#,
+        r#"{"a":{"n":2,"x":null,"y":3}}"#,
+        r#"{"a":{"n":2,"x":null,"y":3}}"#,
+        r#"{"a":[{"x":3}]}"#,
+        r#"{"a":{"x":3}}"#,
+        r#"{"t":4}"#,
+        r#"{"a":[{"x":3}]}"#,
+    ]));
+    let paths: ArrayRef = Arc::new(StringArray::from(vec![
+        "$.a['x','n','absent']",
+        r#"strict $.a["x", "x", "n"]"#,
+        "$.a['absent','missing']",
+        "lax $.a['x','y']",
+        "$.a.length()",
+        "lax $.a['x','y']",
+        "$.a.size()",
+    ]));
+    let actual = runtime_json_path(&[documents, paths], &[], RuntimeJsonProjection::Query).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        &StringArray::from(vec![
+            Some(r#"{"n":2,"x":null}"#),
+            Some(r#"{"n":2,"x":null}"#),
+            Some("{}"),
+            None,
+            None,
+            None,
+            None,
+        ])
+    );
 }
 
 /// Parse each selected path once per batch and retain its borrowed text. The
