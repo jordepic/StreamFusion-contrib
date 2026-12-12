@@ -1173,11 +1173,15 @@ A definite prefix can end in a wildcard, array-index union, one- or two-sided ar
 quoted member-name union. A member union returns an object with the found names, including
 JSON null values. It keeps selector order on 1.18 and sorts by Java UTF-16 order on 2.2.
 Terminal recursive member and wildcard selectors visit descendants in source order.
-A terminal member-existence filter includes matching objects even when the member contains
-JSON null. Terminal numeric filters such as `$.a[?(@.n >= 1)]` support `<`, `<=`, `>` and
-`>=` on a named member and a signed INT literal. They compare JSON numbers, including
-the released 1.18 double conversion and the exact 2.2 decimal comparison. Terminal
-`length()` and `size()` read array or object size and apply the scalar wrapper policy.
+A member-existence filter includes matching objects even when the member contains JSON null.
+Filters such as `$.a[?(@.n >= 1)]` support `<`, `<=`, `>`, `>=`, `==` and `!=` on a named
+member and a signed INT literal. JSON numeric comparisons use the released 1.18 double
+conversion and the exact 2.2 decimal comparison. Equality also matches a JSON string whose
+decoded text is the canonical integer spelling. Inequality includes missing members and
+values of other types. A filter can project a chain of named members, such as
+`$.a[?(@.n==1)].details.name`. Projection skips missing members and retains explicit
+JSON null. Terminal `length()` and `size()` read array or object size and apply the scalar wrapper
+policy.
 Object wildcards traverse values in original insertion order. A wildcard can be followed by
 a chain of named members, skipping branches without the requested member and retaining
 explicit JSON null matches. Index unions retain duplicates,
@@ -1227,9 +1231,9 @@ their types are checked during encoding, before physical-plan substitution.
 
 On Flink 2.2, `JSON_QUERY(s,p)` over direct character columns can use the runtime
 path grammar of [JSON_VALUE](#json_value) and terminal bracket wildcards, wildcard member
-chains, signed index unions and slices, recursive descent, member-existence filters, and
-numeric filters on a definite path. The certified projection uses WITHOUT ARRAY WRAPPER
-and both NULL policies. It
+chains, signed index unions and slices, recursive descent, and member-existence and numeric
+filters with optional named-member projection on a definite path. The certified projection
+uses WITHOUT ARRAY WRAPPER and both NULL policies. It
 serializes selected arrays and objects and applies the released strict/lax mode to missing
 paths and scalar results. It reads ordinary and represented Arrow string columns, checking
 cached Java text before evaluation. Other batches retain the generated evaluator.

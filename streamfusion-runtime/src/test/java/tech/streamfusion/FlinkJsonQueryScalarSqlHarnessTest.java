@@ -112,6 +112,17 @@ class FlinkJsonQueryScalarSqlHarnessTest {
         true);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"$.a[?(@.z == 1)]", "$.a[?(@.z != 1)]", "$.a[?(@.z==1)].t",
+      "$.a[?(@.z!=1)].t", "$.a[?(@.z>0)].t.v", "$.a[?(@.z)].t"})
+  void filtersPreserveReleasedEqualityAndProjectedMembers(String path) throws Exception {
+    verify(true, true, "SELECT id,JSON_QUERY(s,'strict " + path
+        + "' EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR),"
+        + "JSON_QUERY(s,'lax " + path
+        + "' WITH UNCONDITIONAL ARRAY WRAPPER EMPTY OBJECT ON EMPTY EMPTY ARRAY ON ERROR) FROM src",
+        true);
+  }
+
   @Test
   void caseSelectedPathsKeepPerRowModeAndParserState() throws Exception {
     String path = "CASE WHEN MOD(id,3)=0 THEN 'lax $.a' WHEN MOD(id,3)=1 THEN '$.a[-1]' "
@@ -126,6 +137,7 @@ class FlinkJsonQueryScalarSqlHarnessTest {
   @Test
   void consumersNestedBranchingAndErrorPoliciesRetainTheirGeneratedRoutes() throws Exception {
     for (String expression : List.of("JSON_QUERY(s,'$.a[*].z[*]')", "JSON_QUERY(s,'$.a[:]')",
+        "JSON_QUERY(s,'$.a[?(@.z==1)].t[*]')", "JSON_QUERY(s,'$.a[?(@.z==01)]')",
         "JSON_QUERY(s,'$.a' ERROR ON ERROR)",
         "CHAR_LENGTH(JSON_QUERY(s,'$.a'))",
         "JSON_QUERY(CONCAT(s,''),'$.a')")) {
@@ -174,7 +186,15 @@ class FlinkJsonQueryScalarSqlHarnessTest {
           + "{\"z\":-1.00000000000000000001},{\"z\":-0.0},{\"z\":null},{\"z\":\"2\"},{},"
           + "{\"z\":1e-9999},{\"z\":2147483648}]}",
       "{\"a\":[{\"z\":1},{\"z\":1e9999},{\"z\":-1e9999}]}",
-      "{\"a\":{\"z\":1.25}}"
+      "{\"a\":{\"z\":1.25}}",
+      "{\"a\":[null,2,\"s\",[],{\"t\":\"absent\"},{\"z\":null,\"t\":\"null\"},"
+          + "{\"z\":true,\"t\":\"boolean\"},{\"z\":[1],\"t\":\"array\"},"
+          + "{\"z\":1.0,\"t\":{\"v\":10}},{\"z\":\"1\",\"t\":null},"
+          + "{\"z\":\"\\u0031\",\"t\":\"escaped\"},{\"z\":\"1.0\",\"t\":\"text\"},"
+          + "{\"z\":1.000000000000000001},{\"z\":-2.3}]}",
+      "{\"a\":{\"z\":1,\"t\":{\"v\":10}}}", "{\"a\":{\"z\":1}}",
+      "{\"a\":[{\"z\":1e9999,\"t\":{\"v\":10}},{\"z\":1,\"t\":{\"v\":11}}]}",
+      "{\"a\":{\"t\":\"absent\"}}"
   };
 
   private void verify(boolean nullable, boolean binary, String sql, boolean pure)

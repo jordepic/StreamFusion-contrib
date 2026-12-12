@@ -147,8 +147,7 @@ fn runtime_projection_path(path: &str, query: bool) -> Option<(Path<'_>, Option<
         Selection::Wildcard
         | Selection::WildcardMembers(_)
         | Selection::Descendants(_)
-        | Selection::ExistsFilter(_)
-        | Selection::NumericFilter(..)
+        | Selection::Filter(_)
         | Selection::Indexes(_)
         | Selection::Slice(Some(_), _)
         | Selection::Slice(_, Some(_)) => Some((runtime_definite_path(prefix)?, Some(selection))),
@@ -199,10 +198,7 @@ fn append_runtime_selection(
     output: &mut StringBuilder,
 ) -> Option<()> {
     let array_selector = matches!(selection, Selection::Indexes(_) | Selection::Slice(..));
-    let filter = matches!(
-        selection,
-        Selection::ExistsFilter(_) | Selection::NumericFilter(..)
-    );
+    let filter = matches!(selection, Selection::Filter(_));
     match reader.read_selection_parent(path, document, &[]) {
         Ok(Some(Value::CapturedContainer(raw))) if !array_selector || raw.starts_with('[') => {
             match write_selection(raw, selection, false, false, output).ok()? {
@@ -250,7 +246,7 @@ fn runtime_query_numeric_filter_qualifies_only_verified_paths() {
     );
 
     let documents: ArrayRef = Arc::new(StringArray::from(vec!["{}"]));
-    for path in ["$.a[?(@.n==1)]", "$.a[?(@.n>0)].n", "$.a[?(@.n>1.5)]"] {
+    for path in ["$.a[?(@.n==01)]", "$.a[?(@.n>0)].n[*]", "$.a[?(@.n>1.5)]"] {
         let paths: ArrayRef = Arc::new(StringArray::from(vec![path]));
         assert!(runtime_json_path(
             &[documents.clone(), paths],
@@ -259,6 +255,32 @@ fn runtime_query_numeric_filter_qualifies_only_verified_paths() {
         )
         .is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_query_filter_equality_projects_members_without_a_java_evaluator() {
+    let document = r#"{"a":[{"n":1.0,"t":{"v":10}},{"n":"1","t":null},{"n":"1.0","t":12},
+        {"t":13},{"n":1.000000000000000001,"t":14},{"n":1}]}"#;
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![document; 5]));
+    let paths: ArrayRef = Arc::new(StringArray::from(vec![
+        "$.a[?(@.n==1)].t",
+        "$.a[?(@.n!=1)].t",
+        "$.a[?(@.n)].t",
+        "$.a[?(@.n>=1)].t.v",
+        "$.a[?(@.n==-1)].t",
+    ]));
+    let actual = runtime_json_path(&[documents, paths], &[], RuntimeJsonProjection::Query).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        &StringArray::from(vec![
+            r#"[{"v":10},null]"#,
+            "[12,13,14]",
+            r#"[{"v":10},null,12,14]"#,
+            "[10]",
+            "[]",
+        ])
+    );
 }
 
 #[cfg(test)]

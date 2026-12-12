@@ -90,10 +90,7 @@ impl ScalarUDFImpl for JsonQuery {
                         .unwrap_or((document, &[]));
                     let members = matches!(selection, Selection::Members(_));
                     let length = matches!(selection, Selection::Length);
-                    let filter = matches!(
-                        selection,
-                        Selection::ExistsFilter(_) | Selection::NumericFilter(_, _, _)
-                    );
+                    let filter = matches!(selection, Selection::Filter(_));
                     let wrapped = wrapper == "UNCONDITIONAL_ARRAY"
                         || members && wrapper == "CONDITIONAL_ARRAY";
                     let accepts_object = members

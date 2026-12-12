@@ -11,8 +11,9 @@ final class JsonPathSpec {
       Pattern.compile("^\\s*(strict|lax)\\s+(.+)$", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
   private static final String ESCAPE = "\\\\(?:u[0-9a-fA-F]{4}|[^u])";
   private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*");
-  private static final Pattern RELATIONAL_FILTER = Pattern.compile(
-      "\\[\\?\\(@\\.(" + IDENTIFIER.pattern() + ") *(<=|>=|<|>) *(-?[0-9]+) *\\)\\]$");
+  private static final Pattern FILTER = Pattern.compile(
+      "\\[\\?\\(@\\.(" + IDENTIFIER.pattern() + ")(?: *(<=|>=|==|!=|<|>) *(-?[0-9]+) *)?\\)\\]"
+          + "((?:\\." + IDENTIFIER.pattern() + ")*)\\z");
   private static final Pattern SLICE =
       Pattern.compile("\\[ *(-?[0-9]+)? *: *(-?[0-9]+)? *\\]");
   private static final Pattern WILDCARD_MEMBERS =
@@ -86,24 +87,25 @@ final class JsonPathSpec {
         if (prefix != null) return prefix + ".." + name;
       }
     }
-    int filter = trimmed.lastIndexOf("[?(@.");
-    if (filter >= 0 && trimmed.endsWith(")]")) {
-      String name = trimmed.substring(filter + 5, end - 2);
-      if (IDENTIFIER.matcher(name).matches()) {
-        String prefix = normalizeDefinite(trimmed.substring(0, filter));
-        if (prefix != null) return prefix + "[?(@." + name + ")]";
-      }
-    }
-    var relation = RELATIONAL_FILTER.matcher(trimmed);
-    if (relation.find()) {
-      String prefix = normalizeDefinite(trimmed.substring(0, relation.start()));
+    var filter = FILTER.matcher(trimmed);
+    if (filter.find()) {
+      String prefix = normalizeDefinite(trimmed.substring(0, filter.start()));
       if (prefix != null) {
-        try {
-          int literal = Integer.parseInt(relation.group(3));
-          return prefix + "[?(@." + relation.group(1) + relation.group(2) + literal + ")]";
-        } catch (NumberFormatException ignored) {
-          return null;
+        String comparison = "";
+        if (filter.group(2) != null) {
+          String operator = filter.group(2);
+          String text = filter.group(3);
+          try {
+            String literal = Integer.toString(Integer.parseInt(text));
+            if ((operator.equals("==") || operator.equals("!=")) && !text.equals(literal)) {
+              return null;
+            }
+            comparison = operator + literal;
+          } catch (NumberFormatException ignored) {
+            return null;
+          }
         }
+        return prefix + "[?(@." + filter.group(1) + comparison + ")]" + filter.group(4);
       }
     }
     int start = path.lastIndexOf('[', end - 1);

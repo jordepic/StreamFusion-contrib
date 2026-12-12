@@ -124,27 +124,40 @@ pub(crate) enum Selection {
     WildcardMembers(Vec<String>),
     Length,
     Descendants(Option<String>),
-    ExistsFilter(String),
-    NumericFilter(String, NumericRelation, i32),
+    Filter(Filter),
     Members(Vec<String>),
     Indexes(Vec<i32>),
     Slice(Option<i32>, Option<i32>),
 }
 
-pub(crate) enum NumericRelation {
+pub(crate) struct Filter {
+    member: String,
+    comparison: Option<(Relation, i32)>,
+    members: Vec<String>,
+}
+
+enum Relation {
     Less,
     LessOrEqual,
     Greater,
     GreaterOrEqual,
+    Equal,
+    NotEqual,
 }
 
-impl NumericRelation {
+impl Relation {
+    fn compares_equality(&self) -> bool {
+        matches!(self, Self::Equal | Self::NotEqual)
+    }
+
     fn matches(&self, ordering: Ordering) -> bool {
         match self {
             Self::Less => ordering.is_lt(),
             Self::LessOrEqual => !ordering.is_gt(),
             Self::Greater => ordering.is_gt(),
             Self::GreaterOrEqual => !ordering.is_lt(),
+            Self::Equal => ordering.is_eq(),
+            Self::NotEqual => !ordering.is_eq(),
         }
     }
 }
@@ -172,13 +185,8 @@ impl Selection {
             }
         }
         if let Some((prefix, filter)) = path.rsplit_once("[?(@.") {
-            if let Some(expression) = filter.strip_suffix(")]") {
-                if super::is_identifier(expression) {
-                    return (prefix, Some(Self::ExistsFilter(expression.into())));
-                }
-                if let Some(filter) = Self::numeric_filter(expression) {
-                    return (prefix, Some(filter));
-                }
+            if let Some(filter) = Filter::parse(filter) {
+                return (prefix, Some(Self::Filter(filter)));
             }
         }
         for (position, _) in path.rmatch_indices("[\"") {
@@ -198,34 +206,6 @@ impl Selection {
             return (path, None);
         };
         (prefix, Some(selection))
-    }
-
-    fn numeric_filter(expression: &str) -> Option<Self> {
-        let position = expression.find(['<', '>'])?;
-        let (name, relation) = expression.split_at(position);
-        let name = name.trim_end_matches(' ');
-        if !super::is_identifier(name) {
-            return None;
-        }
-        let (relation, literal) = if let Some(literal) = relation.strip_prefix("<=") {
-            (NumericRelation::LessOrEqual, literal)
-        } else if let Some(literal) = relation.strip_prefix(">=") {
-            (NumericRelation::GreaterOrEqual, literal)
-        } else if let Some(literal) = relation.strip_prefix('<') {
-            (NumericRelation::Less, literal)
-        } else {
-            (NumericRelation::Greater, relation.strip_prefix('>')?)
-        };
-        let literal = literal.trim_matches(' ');
-        let digits = literal.strip_prefix('-').unwrap_or(literal);
-        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        Some(Self::NumericFilter(
-            name.into(),
-            relation,
-            literal.parse().ok()?,
-        ))
     }
 
     fn parse(selector: &str) -> Option<Self> {
@@ -248,6 +228,90 @@ impl Selection {
             }
         };
         Some(Self::Slice(bound(start)?, bound(end)?))
+    }
+}
+
+impl Filter {
+    fn parse(filter: &str) -> Option<Self> {
+        let (expression, suffix) = filter.split_once(")]")?;
+        let members = match suffix.strip_prefix('.') {
+            Some(suffix) => {
+                let members = suffix.split('.');
+                if !members.clone().all(super::is_identifier) {
+                    return None;
+                }
+                members.map(str::to_owned).collect()
+            }
+            None if suffix.is_empty() => Vec::new(),
+            None => return None,
+        };
+        let (member, comparison) = match expression.find(['<', '>', '=', '!']) {
+            Some(position) => {
+                let (member, comparison) = expression.split_at(position);
+                let (relation, literal) = [
+                    ("<=", Relation::LessOrEqual),
+                    (">=", Relation::GreaterOrEqual),
+                    ("==", Relation::Equal),
+                    ("!=", Relation::NotEqual),
+                    ("<", Relation::Less),
+                    (">", Relation::Greater),
+                ]
+                .into_iter()
+                .find_map(|(op, relation)| Some((relation, comparison.strip_prefix(op)?)))?;
+                let literal = literal.trim_matches(' ');
+                let digits = literal.strip_prefix('-').unwrap_or(literal);
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                let number = literal.parse::<i32>().ok()?;
+                if relation.compares_equality() && literal != itoa::Buffer::new().format(number) {
+                    return None;
+                }
+                (member.trim_end_matches(' '), Some((relation, number)))
+            }
+            None => (expression, None),
+        };
+        if !super::is_identifier(member) {
+            return None;
+        }
+        Some(Self {
+            member: member.into(),
+            comparison,
+            members,
+        })
+    }
+
+    fn select(&self, parser: &TreeParser<'_>, node: usize) -> Result<Option<usize>, ()> {
+        let member = parser.find_member(node, &self.member);
+        let matches = match &self.comparison {
+            None => member.is_some(),
+            Some((relation, literal)) => {
+                let value = member.map(|node| parser.nodes[node].value);
+                match value {
+                    Some(NodeValue::Scalar(Value::Number(number))) => {
+                        relation.matches(compare_numeric_literal(number, *literal, parser.legacy)?)
+                    }
+                    Some(NodeValue::Scalar(Value::String(text)))
+                        if relation.compares_equality() =>
+                    {
+                        // Jayway compares a string to the canonical integer text for == and !=.
+                        let mut buffer = itoa::Buffer::new();
+                        let integer = buffer.format(*literal);
+                        let equal = if text.contains('\\') {
+                            unescape_utf16(text).into_iter().eq(integer.encode_utf16())
+                        } else {
+                            text == integer
+                        };
+                        equal == matches!(relation, Relation::Equal)
+                    }
+                    _ => matches!(relation, Relation::NotEqual),
+                }
+            }
+        };
+        if !matches {
+            return Ok(None);
+        }
+        Ok(parser.find_members(node, &self.members))
     }
 }
 
@@ -320,27 +384,22 @@ pub(crate) fn write_selection(
         }
         return Ok(SelectionWrite::Written);
     }
-    if let Selection::NumericFilter(member, relation, literal) = selection {
+    if let Selection::Filter(filter) = selection {
         // Jayway evaluates a predicate once for an object and once per element for an array.
         if object {
             children.clear();
             children.push(root);
         }
+        // Finish comparison before serializing so a later comparison error leaves no partial row.
         let mut keep = 0;
         for index in 0..children.len() {
-            let node = children[index];
-            let Some(member) = parser.find_member(node, member) else {
-                continue;
-            };
-            let NodeValue::Scalar(Value::Number(number)) = parser.nodes[member].value else {
-                continue;
-            };
-            let Ok(ordering) = compare_numeric_literal(number, *literal, legacy) else {
-                return Ok(SelectionWrite::FilterError);
-            };
-            if relation.matches(ordering) {
-                children[keep] = node;
-                keep += 1;
+            match filter.select(&parser, children[index]) {
+                Ok(Some(selected)) => {
+                    children[keep] = selected;
+                    keep += 1;
+                }
+                Ok(None) => {}
+                Err(()) => return Ok(SelectionWrite::FilterError),
             }
         }
         children.truncate(keep);
@@ -369,20 +428,7 @@ pub(crate) fn write_selection(
         Selection::Descendants(member) => {
             parser.walk_descendants(root, member.as_deref(), write_child)?;
         }
-        Selection::ExistsFilter(member) => {
-            if object {
-                if parser.find_member(root, member).is_some() {
-                    write_child(root)?;
-                }
-            } else {
-                for child in children {
-                    if parser.find_member(child, member).is_some() {
-                        write_child(child)?;
-                    }
-                }
-            }
-        }
-        Selection::NumericFilter(_, _, _) => {
+        Selection::Filter(_) => {
             for child in children {
                 write_child(child)?;
             }
@@ -398,10 +444,7 @@ pub(crate) fn write_selection(
                 children.sort_unstable();
             }
             for child in children {
-                if let Some(selected) = members
-                    .iter()
-                    .try_fold(child, |node, member| parser.find_member(node, member))
-                {
+                if let Some(selected) = parser.find_members(child, members) {
                     write_child(selected)?;
                 }
             }
@@ -764,6 +807,12 @@ impl<'a> TreeParser<'a> {
         }
         self.nodes[*members.last().unwrap()].next = END;
         members[0]
+    }
+
+    fn find_members(&self, node: usize, members: &[String]) -> Option<usize> {
+        members
+            .iter()
+            .try_fold(node, |node, member| self.find_member(node, member))
     }
 
     fn find_member(&self, node: usize, name: &str) -> Option<usize> {
