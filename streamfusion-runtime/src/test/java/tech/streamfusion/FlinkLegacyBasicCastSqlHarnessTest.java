@@ -41,6 +41,38 @@ class FlinkLegacyBasicCastSqlHarnessTest {
         false, ROW(FIELD("id", INT()), FIELD("s", STRING())), rows);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void characterWidthCastsComposeWithTotalAsciiProducers(boolean legacy) throws Exception {
+    var rows = new java.util.ArrayList<Row>();
+    for (int id = 0; id < 5003; id++) {
+      Long value = id % 11 == 0 ? null : id % 7 == 0 ? Long.MIN_VALUE
+          : id % 5 == 0 ? Long.MAX_VALUE : (long) id - 2500;
+      rows.add(Row.of(id, value, id % 13 == 0 ? null : id % 2 == 0));
+    }
+    var type = ROW(FIELD("id", INT()), FIELD("n", BIGINT()), FIELD("b", BOOLEAN()));
+    FlinkBooleanStringCastSqlHarnessTest.assertRuntimeCasts(
+        "SELECT id,CAST(CAST(n AS STRING) AS CHAR(8)),TRY_CAST(CAST(n AS STRING) AS VARCHAR(6)),"
+            + "CHAR_LENGTH(TRY_CAST(CAST(n AS STRING) AS CHAR(4))),"
+            + "TRY_CAST(CAST(b AS STRING) AS VARCHAR(3)),"
+            + "CASE WHEN n<0 THEN TRY_CAST(CAST(n AS STRING) AS CHAR(4)) END FROM src",
+        legacy, type, rows);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void characterTryCastKeepsTheReleasedIdentityAndWidthRules(boolean legacy) throws Exception {
+    String[] texts = {null, "", "x", "中文x", "e\u0301", "\ud83d\ude00x", "\ud800x", "x\udc00"};
+    var rows = new java.util.ArrayList<Row>();
+    for (int id = 0; id < 5003; id++) {
+      rows.add(Row.of(id, texts[id % texts.length], texts[(id + 3) % texts.length]));
+    }
+    FlinkBooleanStringCastSqlHarnessTest.assertRuntimeCasts(
+        "SELECT id,TRY_CAST(s AS CHAR(2)),TRY_CAST(s AS VARCHAR(2)),"
+            + "TRY_CAST(c AS VARCHAR(8)),TRY_CAST(c AS STRING) FROM src",
+        legacy, ROW(FIELD("id", INT()), FIELD("s", STRING()), FIELD("c", VARCHAR(6))), rows);
+  }
+
   @Test
   void legacyNotNullDecimalResultsReachDropEnforcement() throws Exception {
     NativeParity.assertParity(() -> {

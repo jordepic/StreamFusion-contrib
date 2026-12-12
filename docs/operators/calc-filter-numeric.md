@@ -706,7 +706,11 @@ Computed DECIMAL rendering uses the configured host executor, while direct DECIM
 use Rust for CAST and TRY_CAST to STRING/VARCHAR/CHAR.
 Legacy character casts preserve the original text without applying default
 projection trimming or padding, including empty, overlength and surrogate-containing
-strings. Sink length and NOT NULL enforcement remain separate downstream contracts.
+strings. Direct character TRY_CAST uses the same identity rule in legacy mode and
+for verified modern widening. Modern CHAR/VARCHAR casts also apply width and padding
+in Rust to verified ASCII numeric and Boolean formatters. The same proofs cover
+those casts in CASE branches and length expressions. Sink length and NOT NULL
+enforcement remain separate downstream contracts.
 Legacy FLOAT/DOUBLE to DECIMAL is admitted by default. A direct unary cast first tries a native
 batch kernel: adjacent binary floating values, multiplied by an exact power of ten with outward
 rounding, bound every round-tripping decimal representation the running JDK could choose. Only
@@ -723,8 +727,10 @@ text. Whitespace, padding, exponents, signed zero, NaN/infinity and over/underfl
 host's parser behavior. The complete mixed DECIMAL ROUND projection remains native, including its
 CHAR(8) sort-key conversion. Mixed projections keep each expression's selected implementation; a runtime DECIMAL-only control
 verifies ROUND independently.
-VARCHAR-to-floating and CHAR-to-FLOAT legacy casts remain unverified
-and fall back. An unknown cast setting also falls back.
+Nullable legacy CHAR/VARCHAR-to-FLOAT/DOUBLE casts use the native text parser
+when the operand has verified evaluation behavior. Legacy projection defaults
+for an unverified NOT NULL output retain generated evaluation. An unknown cast
+setting also retains generated evaluation for ordinary CAST.
 
 Direct legacy CHAR-to-DOUBLE casts parse ordinary ASCII decimal text in native batches using
 the same correctly-rounded binary64 conversion as Java. Hexadecimal text, numeric suffixes,

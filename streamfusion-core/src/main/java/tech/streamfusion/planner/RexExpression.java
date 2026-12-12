@@ -4559,10 +4559,14 @@ final class RexExpression implements EncodedExpression {
     RelDataType target = call.getType();
     boolean bounded = Boolean.FALSE.equals(legacyCastBehaviour)
         && target.getPrecision() != Integer.MAX_VALUE;
+    return emitAsciiCharacterWidth(call, bounded, true);
+  }
+
+  private boolean emitAsciiCharacterWidth(RexCall call, boolean bounded, boolean formatDecimal) {
+    RelDataType target = call.getType();
     boolean pad = target.getSqlTypeName() == SqlTypeName.CHAR;
-    // DECIMAL text is ASCII, so LEFT/RPAD preserve Flink's character-width rules.
     if (bounded) add(KIND_CALL, pad ? ScalarOp.RPAD : ScalarOp.LEFT, pad ? 3 : 2);
-    add(KIND_CAST, CAST_STRING, 1);
+    if (formatDecimal) add(KIND_CAST, CAST_STRING, 1);
     if (!emit(call.getOperands().get(0))) return false;
     if (bounded) {
       add(KIND_LIT_INT, writer.longCount(), 0);
@@ -4743,6 +4747,22 @@ final class RexExpression implements EncodedExpression {
       writer.appendLong((long) width);
       return true;
     }
+    if (SqlTypeFamily.CHARACTER.contains(sourceType)
+        && SqlTypeFamily.CHARACTER.contains(resultType)) {
+      RexNode operand = call.getOperands().get(0);
+      boolean plainAscii = nativePrimitiveAsciiResult(operand)
+          && !requiresRowShortCircuit(operand);
+      boolean identity = Boolean.TRUE.equals(legacyCastBehaviour)
+          || targetType == SqlTypeName.VARCHAR && resultType.getPrecision() >= sourceType.getPrecision()
+          || org.apache.calcite.sql.type.SqlTypeUtil.equalSansNullability(sourceType, resultType);
+      if (plainAscii && !identity && Boolean.FALSE.equals(legacyCastBehaviour)) {
+        return emitAsciiCharacterWidth(call, true, false);
+      }
+      if (identity && (!tryCast || plainAscii || operand instanceof RexInputRef
+          || operand instanceof RexLiteral)) {
+        return emit(operand);
+      }
+    }
     boolean integralTryCast = tryCast && sourceInteger >= 0 && sourceInteger <= 3
         && targetInteger >= 0 && targetInteger <= 3
         && nativeIntegralOperand(call.getOperands().get(0));
@@ -4762,12 +4782,6 @@ final class RexExpression implements EncodedExpression {
     if (org.apache.calcite.sql.type.SqlTypeUtil.equalSansNullability(sourceType, resultType)) {
       return emit(call.getOperands().get(0));
     }
-    if (Boolean.TRUE.equals(legacyCastBehaviour)
-        && SqlTypeFamily.CHARACTER.contains(sourceType)
-        && SqlTypeFamily.CHARACTER.contains(resultType)) {
-      // Legacy character casts leave length and padding to any downstream sink enforcement.
-      return emit(call.getOperands().get(0));
-    }
     RelDataType decimalSource =
         source == SqlTypeName.ARRAY ? sourceType.getComponentType() : sourceType;
     RelDataType floatingTarget =
@@ -4781,19 +4795,6 @@ final class RexExpression implements EncodedExpression {
           KIND_DECIMAL_FLOAT,
           floatingTarget.getSqlTypeName() == SqlTypeName.DOUBLE ? CAST_DOUBLE : CAST_FLOAT,
           1);
-      return emit(call.getOperands().get(0));
-    }
-    // A non-narrowing cast to VARCHAR from a CHAR or VARCHAR source (target length ≥ source). Flink
-    // stores both as unpadded StringData and neither pads nor truncates a widening string cast, so
-    // the
-    // value is unchanged — emit the operand as a passthrough. This covers a bounded computed string
-    // coerced to an unbounded STRING sink column (Nexmark q14/q21's CASE result) and a CHAR literal
-    // unified up to VARCHAR (the ELSE branch of COALESCE(s, 'x') / CASE). Narrowing (target <
-    // source)
-    // truncates and is not admitted; casting *to* CHAR(n) pads, so it is not admitted either.
-    if ((source == SqlTypeName.VARCHAR || source == SqlTypeName.CHAR)
-        && targetType == SqlTypeName.VARCHAR
-        && resultType.getPrecision() >= sourceType.getPrecision()) {
       return emit(call.getOperands().get(0));
     }
     // Exact-source casts round HALF_UP and return NULL on overflow. Float/double and string
