@@ -1255,8 +1255,9 @@ receive the same DOUBLE operands.
 SIN and COS select the worker's verified evaluation order. Temurin 11 uses the
 fdlibm polynomial, and Temurin 17 uses fused rounding and its cosine correction
 after argument reduction. Both paths matched 200,000 seeded values and
-650,000 edge-biased values per function on the corresponding Temurin release,
-including normal and subnormal values, quadrant boundaries and large magnitudes.
+650,000 edge-biased values per function on macOS Arm with both Temurin releases.
+The same 650,000 edge-biased values matched on Linux Arm with both releases.
+The inputs include subnormal values, quadrant boundaries and large magnitudes.
 The generated evaluator runs on other worker profiles.
 
 The Arm comparison used 200,000 seeded pairs and 650,000 edge-biased pairs, including signed
@@ -1295,8 +1296,12 @@ Linux x86-64 half-power probes on the emulated worker compared the released
 matched all 650,000 seeded values and 1,250,000 edge-biased values in
 interpreted and warmed execution. Temurin 11.0.28+6 differed on 175 seeded
 values and 549 edge-biased values, including normal and subnormal inputs.
-The probe measured scalar results. Native half-power remains qualified on
-the Arm worker profiles described above.
+The worker skips evaluator registration for half-power on Linux x86-64 with
+Temurin 17.0.17+10 and on the qualified Arm profiles. Released Flink 1.18.1
+and 2.2.1 jobs on Linux x86-64 matched computed half-power, STDDEV, STDDEV_POP
+and STDDEV_SAMP, including integer grouping inputs, empty groups and singleton
+groups. Linux x86-64 with Temurin 11 and other unverified worker profiles use
+Flink evaluation. [Release measurements](../benchmarks/scalar-functions.md#linux-x86-64-half-power).
 
 FLOAT and DOUBLE ROUND and TRUNCATE use the released decimal conversions on
 JDK 11 and 17 when the scale is omitted, a literal from -32,768 through 32,767,

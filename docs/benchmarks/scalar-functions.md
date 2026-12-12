@@ -339,6 +339,31 @@ case remains slower than prepared stock. The Rust runtime SHA-256 prefixes were
 preceding math path (`2fb239cc27`). The job fixtures use identical sources and
 resources. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
 
+## Linux x86-64 half-power
+
+The pinned Temurin 17.0.17+10 Linux x86-64 worker ran on Apple M4 under emulation.
+The release+mimalloc runtime has SHA-256 prefix `4a46657d383f`. The preceding
+Java encoder registers the released evaluator with the same runtime library.
+The candidate skips that registration on this worker. Both released Flink
+1.18.1 and 2.2.1 matched computed half-power and grouped STDDEV, STDDEV_POP
+and STDDEV_SAMP. The native binding proof also covers integer input and
+empty groups.
+
+The Flink 2.2.1 complete jobs use a 2 GiB heap and four active processors. Each
+million-row job includes two warmups and three timed trials per engine, with
+the same input, JNI and both perimeter conversions. Computed half-power took
+**0.954 s native**, **1.112 s stock** and **0.988 s preceding**. The 64-key grouped
+job took **0.943 s native**, **1.731 s stock** and **0.955 s preceding**. Stock
+grouped trials ranged from 1.558 to 1.917 s in the candidate process.
+
+The prepared controls use prebuilt Arrow and released RowData, with both
+cohorts using the same Java module and Arrow options. At 1,024 rows per batch,
+processing 65,536 rows took **0.600 ms native**, **1.466 ms stock** and
+**10.172 ms preceding**. At 16 rows per batch, processing 8,192 rows took
+**1.566 ms**, **0.335 ms** and **20.697 ms**. Both boundaries have matching
+checksums and seven timed trials following seven warmups. These timings
+describe the emulated worker. [Individual trials](exact-scalar-extensions-2026-12-12.csv).
+
 ## Raw JSON input to JSON_ARRAY
 
 The `raw_json` workload uses Flink 2.2.1 with Temurin 17.0.17+10, Apple M4,
