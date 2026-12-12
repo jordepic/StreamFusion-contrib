@@ -77,6 +77,7 @@ OPERATOR_WORK_KINDS = {
 NATIVE_OPERATORS = {
     'tech.streamfusion.operator.' + name for name in (
         'NativeBatchSortOperator', 'NativeBatchAggregateOperator', 'NativeBatchJoinOperator',
+        'NativeBatchLimitOperator',
         'NativeCalcOperator', 'NativeLookupJoinOperator', 'NativeAsyncLookupJoinOperator',
         'NativeFilterOperator', 'NativeColumnarGroupAggregateOperator',
         'NativeColumnarLocalGroupAggregateOperator',
@@ -85,12 +86,16 @@ NATIVE_OPERATORS = {
         'NativeColumnarTableFunctionOperator', 'NativeColumnarBuiltinTableFunctionOperator',
         'NativeOverAggregateOperator', 'NativeColumnarUnnestOperator',
         'NativeColumnarUpdatingJoinOperator', 'NativeColumnarTopNOperator',
+        'NativeIntervalJoinOperator', 'NativeTemporalJoinOperator', 'NativeWindowJoinOperator',
+        'NativeColumnarWindowRankOperator', 'NativeColumnarTemporalSortOperator',
+        'NativeColumnarFirstNOperator', 'NativeColumnarChangelogNormalizeOperator',
+        'NativeColumnarDeduplicateOperator', 'NativeColumnarKeepLastDeduplicateOperator',
         'NativeColumnarGlobalWindowAggregateOperator')
 } | set(OPERATOR_WORK_KINDS)
 BATCH_NATIVE_OPERATORS = {
     'tech.streamfusion.operator.' + name for name in (
         'NativeCalcOperator', 'NativeFilterOperator', 'NativeBatchSortOperator',
-        'NativeBatchAggregateOperator', 'NativeBatchJoinOperator')
+        'NativeBatchAggregateOperator', 'NativeBatchJoinOperator', 'NativeBatchLimitOperator')
 } | {BOUNDED_PROJECTION_CALC}
 BOUNDARY_OPERATORS = SOURCE_OPERATORS | SINK_OPERATORS | {
     'tech.streamfusion.operator.RowDataToArrowOperator',
@@ -173,7 +178,7 @@ def linked_translations(row, result):
     return selected
 
 
-def linked_fallback_reasons(row, result):
+def linked_fallback_reasons(row, result, *, allow_native=False):
     plans = row.get('plans')
     if not isinstance(plans, list):
         return []
@@ -192,9 +197,12 @@ def linked_fallback_reasons(row, result):
             fallback = plan.get('fallback_reasons')
             if (not isinstance(roots, list) or not roots
                     or any(not isinstance(root, dict) or type(root.get('native_operators')) is not int
-                           or root['native_operators'] != 0 for root in roots)
-                    or not isinstance(fallback, list) or not fallback
+                           or root['native_operators'] < 0
+                           or not allow_native and root['native_operators'] != 0 for root in roots)
+                    or not isinstance(fallback, list)
                     or any(not isinstance(reason, str) or not reason.strip() for reason in fallback)):
+                return []
+            if not fallback and not allow_native:
                 return []
             reasons.extend(fallback)
     return list(dict.fromkeys(reasons))

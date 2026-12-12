@@ -282,6 +282,45 @@ class ExecutionAuditTest(unittest.TestCase):
             self.assertEqual('unclassified', audit['testcases'][0]['runtime_route'])
             self.assertEqual({}, audit['testcases'][0]['runtime_fallback_reasons'])
 
+    def test_mixed_job_retains_only_fallback_reasons_from_its_linked_translation(self):
+        self.cases(("Mixed#query", "passed"))
+        record = self.batch_observation()
+        job = record['jobs']['batch-job']
+        job.update(native_work={'NativeCalcOperator': 4})
+        job['graph'].update(
+            job_type='STREAMING', sql_translation_complete=True, sql_translation_ids=[0])
+        job['graph']['nodes'].append(
+            dict(operator_class='tech.streamfusion.operator.NativeCalcOperator'))
+        reason = 'OVER: unsupported aggregate'
+        record.update(native_work=job['native_work'],
+                      translation_details=[dict(
+                          id=0, status='TRANSLATED', root_count=1, plan_indices=[0, 1])],
+                      plans=[dict(during_translation=True, substitutions=1, operators=[],
+                                  roots=[dict(native_operators=1, operators=[])],
+                                  fallback_reasons=[]),
+                             dict(during_translation=True, substitutions=1, operators=[],
+                                  roots=[dict(native_operators=1, operators=[])],
+                                  fallback_reasons=[reason]),
+                             dict(during_translation=False, substitutions=0, operators=[],
+                                  roots=[dict(native_operators=0, operators=[])],
+                                  fallback_reasons=['Unrelated EXPLAIN'])])
+        args = self.inventory(record)
+        status, audit = self.run_audit(*args, '--require-runtime-route-prefix', 'Mixed#')
+        self.assertEqual(0, status, audit['validation_problems'])
+        case = audit['testcases'][0]
+        self.assertEqual('mixed', case['runtime_route'])
+        self.assertEqual({'batch-job': 'mixed'}, case['runtime_job_routes'])
+        self.assertEqual({'batch-job': [reason]}, case['runtime_fallback_reasons'])
+
+        path = next((self.root / 'inventory').glob('*.json'))
+        raw = json.loads(path.read_text())
+        raw['translation_details'][0]['plan_indices'].append(2)
+        path.write_text(json.dumps(raw))
+        status, audit = self.run_audit(*args, '--require-runtime-route-prefix', 'Mixed#')
+        self.assertEqual(0, status, audit['validation_problems'])
+        self.assertEqual('mixed', audit['testcases'][0]['runtime_route'])
+        self.assertEqual({}, audit['testcases'][0]['runtime_fallback_reasons'])
+
     def test_unmodified_route_uses_only_the_linked_planner_choice(self):
         self.cases(('Preserved#query', 'passed'))
         record = self.batch_observation()

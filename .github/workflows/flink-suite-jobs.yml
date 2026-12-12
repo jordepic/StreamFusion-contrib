@@ -106,7 +106,7 @@ jobs:
           FLINK_SUITE_RETAIN_FAILED_WAREHOUSE: 'true'
           FLINK_SUITE_REUSE_COMMON_BUILD: 'true'
           FLINK_SUITE_SHARD: ${{ matrix.shard }}
-          FLINK_SUITE_SQL_INVENTORY: ${{ inputs.sql_inventory || false }}
+          FLINK_SUITE_SQL_INVENTORY: ${{ inputs.sql_inventory || matrix.shard != '' }}
         run: |
           set -o pipefail
           suite_status=0

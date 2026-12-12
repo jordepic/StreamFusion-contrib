@@ -625,7 +625,9 @@ job IDs cannot contribute results to a later invocation.
 For streaming native routes, every job must succeed and every native operator type in its graph
 must have positive, job-associated work. The initial explicit type list covers Calc, Filter,
 synchronous/asynchronous lookup join, columnar local/global group aggregate, updating join, Top-N and global
-window aggregate. Unsupported native types and counters for types absent from the graph remain
+window aggregate. Additional instrumented operators include temporal, interval and window joins,
+window rank, temporal sort, first-N, changelog normalization, and both deduplication operators.
+Bounded LIMIT supplies its own input witness. Unsupported native types and counters for types absent from the graph remain
 unclassified. Sources, sinks, row/Arrow transposes and columnar key-group routing are permitted
 boundaries. The columnar mini-batch assigner is also a boundary: it forwards Arrow batches
 unchanged and emits scheduling markers without per-row computation. Other resolved Flink operators
@@ -653,7 +655,10 @@ Every linked translation must have succeeded, and every referenced physical-plan
 must come from translation, contain only host roots and record nonempty fallback reasons.
 Missing, duplicate or invalid translation identities, absent reasons, EXPLAIN-only plans and
 native plan roots cannot establish this route. `runtime_fallback_reasons` retains the validated
-reasons by job ID. Native and full-fallback jobs in the same invocation produce `mixed`; a
+reasons by job ID. Mixed jobs retain reasons from their linked translations when available;
+verified native roots may coexist with those reasons. `runtime_job_routes` preserves each
+job's classification even when the invocation contains jobs with different routes. Native
+and full-fallback jobs in the same invocation produce `mixed`; a
 full-fallback job alongside a scan-only job remains full fallback.
 
 `unmodified_plan` requires a successful host-only streaming job whose linked translations all
@@ -670,6 +675,9 @@ kernel witness. A registered evaluator or a batch callback that declines evaluat
 contributes no rows.
 
 For direct summary calls, use `--sql-inventory <directory> --flink-line 2.2` (or `1.18`).
+The normal hosted runtime shards collect this evidence on both Flink lines and upload the
+per-invocation audit for every shard. The exact route requirements still apply to the
+versioned fixture scope below.
 Add repeatable `--require-runtime-route-prefix <class#method-prefix>` options to declare the
 scope that must have classified runtime evidence. Every matching parameterized case must be
 classified; an empty prefix, a prefix matching no cases, missing inventory or an unclassified
