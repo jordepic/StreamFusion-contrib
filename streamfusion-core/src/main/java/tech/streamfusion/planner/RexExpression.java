@@ -5490,9 +5490,11 @@ final class RexExpression implements EncodedExpression {
     }
     if (certified != 0 || halfPower != 0) nativeFunctionCalls.add(call.getOperator().getName());
     int[] inputCodes = codes.stream().mapToInt(Integer::intValue).toArray();
-    var descriptor = armMath == 0 && halfPower == 0
-        ? tech.streamfusion.operator.NativeUdf.Descriptor.forFunction(function, eval, inputCodes, returnCode)
-        : tech.streamfusion.operator.NativeUdf.Descriptor.forArmMathFallback(function, eval, inputCodes, returnCode);
+    var descriptor = armMath != 0
+        ? tech.streamfusion.operator.NativeUdf.Descriptor.forArmMathFallback(function, eval, inputCodes, returnCode)
+        : halfPower != 0
+            ? tech.streamfusion.operator.NativeUdf.Descriptor.forHalfPowerFallback(function, eval, inputCodes, returnCode)
+            : tech.streamfusion.operator.NativeUdf.Descriptor.forFunction(function, eval, inputCodes, returnCode);
     int localIndex = addUdf(descriptor);
     RexCall decimalRoundText = call == projectionRoot
         ? FlinkExpressionGenerator.decimalRoundingTextCall(expression) : null;

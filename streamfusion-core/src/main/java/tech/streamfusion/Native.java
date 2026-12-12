@@ -467,6 +467,15 @@ public final class Native {
         && armMathWorker();
   }
 
+  private static native boolean linuxX64HalfPowerWorker();
+
+  public static boolean hasVerifiedHalfPowerWorker() {
+    return hasVerifiedArmMath()
+        || "Temurin-17.0.17+10".equals(System.getProperty("java.vendor.version"))
+            && "OpenJDK 64-Bit Server VM".equals(System.getProperty("java.vm.name"))
+            && linuxX64HalfPowerWorker();
+  }
+
   /**
    * {@code System.loadLibrary} above searches java.library.path before the bundled JAR resource, so
    * a leftover library from another StreamFusion release would silently win; its snapshot and plan

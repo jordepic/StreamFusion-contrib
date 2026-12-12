@@ -238,6 +238,7 @@ public final class NativeUdf {
     private final int returnType;
     private final boolean utf8Certified;
     private final boolean armMathFallback;
+    private final boolean halfPowerFallback;
 
     private Descriptor(
         ScalarFunction function,
@@ -248,6 +249,20 @@ public final class NativeUdf {
         int returnType,
         boolean utf8Certified,
         boolean armMathFallback) {
+      this(function, methodClass, methodName, paramTypes, argTypes, returnType, utf8Certified,
+          armMathFallback, false);
+    }
+
+    private Descriptor(
+        ScalarFunction function,
+        Class<?> methodClass,
+        String methodName,
+        Class<?>[] paramTypes,
+        int[] argTypes,
+        int returnType,
+        boolean utf8Certified,
+        boolean armMathFallback,
+        boolean halfPowerFallback) {
       this.function = function;
       this.methodClass = methodClass;
       this.methodName = methodName;
@@ -256,6 +271,7 @@ public final class NativeUdf {
       this.returnType = returnType;
       this.utf8Certified = utf8Certified;
       this.armMathFallback = armMathFallback;
+      this.halfPowerFallback = halfPowerFallback;
     }
 
     /** A user {@link ScalarFunction}, invoked via the given {@code eval} overload. */
@@ -277,6 +293,13 @@ public final class NativeUdf {
         ScalarFunction function, Method eval, int[] argTypes, int returnType) {
       return new Descriptor(
           function, null, eval.getName(), eval.getParameterTypes(), argTypes, returnType, false, true);
+    }
+
+    /** Generated Flink evaluation carried for workers outside the verified half-power profiles. */
+    public static Descriptor forHalfPowerFallback(
+        ScalarFunction function, Method eval, int[] argTypes, int returnType) {
+      return new Descriptor(function, null, eval.getName(), eval.getParameterTypes(),
+          argTypes, returnType, false, false, true);
     }
 
     /** A builtin backed by a {@code static} method (e.g. {@code UPPER}, {@code REGEXP_EXTRACT}). */
@@ -406,6 +429,7 @@ public final class NativeUdf {
       try {
         for (int i = 0; i < descriptors.length; i++) {
           if (descriptors[i].armMathFallback && Native.hasVerifiedArmMath()) continue;
+          if (descriptors[i].halfPowerFallback && Native.hasVerifiedHalfPowerWorker()) continue;
           ScalarFunction function = descriptors[i].function;
           openFunction(function, context, processingTimeService, opened);
           runtimeIds[i] = descriptors[i].registerLocally();

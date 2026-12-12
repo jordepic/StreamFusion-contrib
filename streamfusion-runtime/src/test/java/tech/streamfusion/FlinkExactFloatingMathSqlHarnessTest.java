@@ -250,6 +250,25 @@ class FlinkExactFloatingMathSqlHarnessTest {
     }
   }
 
+  @Test
+  void qualifiedHalfPowerWorkersDoNotRegisterTheMathEvaluator() throws Exception {
+    var function = new ArmMathFallback();
+    var descriptor = NativeUdf.Descriptor.forHalfPowerFallback(function,
+        ArmMathFallback.class.getMethod("eval", Double.class),
+        new int[] {NativeUdf.TYPE_DOUBLE}, NativeUdf.TYPE_DOUBLE);
+    var binding = new NativeUdf.Binding(new NativeUdf.Descriptor[] {descriptor}, new int[] {0});
+    boolean linuxTemurin17 = "Linux".equals(System.getProperty("os.name"))
+        && "amd64".equals(System.getProperty("os.arch"))
+        && "Temurin-17.0.17+10".equals(System.getProperty("java.vendor.version"))
+        && "OpenJDK 64-Bit Server VM".equals(System.getProperty("java.vm.name"));
+    try {
+      assertEquals(Native.hasVerifiedArmMath() || linuxTemurin17,
+          binding.bind(new long[] {0})[0] == -1L);
+    } finally {
+      binding.unbind();
+    }
+  }
+
   public static final class ArmMathFallback extends org.apache.flink.table.functions.ScalarFunction {
     public Double eval(Double input) {
       return input;
