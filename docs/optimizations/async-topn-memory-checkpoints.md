@@ -23,6 +23,12 @@ owned key group, canonical savepoints use the same serializer, and restore accep
 lazy descriptor and the previous v1 chunked-byte descriptor. An operator clears the previous
 descriptor's values when it switches formats between barriers.
 
+Recovery tests move an asynchronous GROUP BY capture with `COUNT(DISTINCT STRING)` and
+`SUM(DECIMAL)` from one Flink heap backend to two and back, then resume native updates.
+The rank checkpoint tests encode multiple retained barriers after closing the live ranker
+and verify fractional `TIMESTAMP(9)` sort order and payloads after a retracting rank restore.
+Flink 1.18.1 and 2.2.1 both exercise capture cancellation and the heap rescale path.
+
 ## Measurement
 
 On the release+mimalloc 2M-event q19 exactly-once Kafka loop (parallelism 4, one-second aligned
