@@ -79,6 +79,21 @@ public final class CheckpointHandoffFixture implements AutoCloseable {
     return cluster.triggerCheckpoint(job.getJobID()).get(60, TimeUnit.SECONDS);
   }
 
+  public void cancelAndWait(JobClient job) throws Exception {
+    job.cancel().get(30, TimeUnit.SECONDS);
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (System.nanoTime() < deadline) {
+      var status = job.getJobStatus().get(5, TimeUnit.SECONDS);
+      if (status == org.apache.flink.api.common.JobStatus.CANCELED) return;
+      if (status.isGloballyTerminalState()) {
+        job.getJobExecutionResult().get(5, TimeUnit.SECONDS);
+        throw new AssertionError("Expected cancellation, got " + status);
+      }
+      Thread.sleep(50);
+    }
+    throw new AssertionError("Job did not finish cancellation before handoff: " + job.getJobID());
+  }
+
   public List<String> vertices(JobClient job) throws Exception {
     return deployment(job).getAllVertices().entrySet().stream()
         .map(

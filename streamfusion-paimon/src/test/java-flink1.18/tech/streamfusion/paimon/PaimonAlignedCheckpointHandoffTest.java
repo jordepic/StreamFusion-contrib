@@ -61,7 +61,7 @@ class PaimonAlignedCheckpointHandoffTest {
       await(stock, output, List.of("1:21", "2:30"));
       var vertices = fixture.vertices(stock);
       var stockCheckpoint = fixture.checkpoint(stock);
-      stock.cancel().get(30, TimeUnit.SECONDS);
+      fixture.cancelAndWait(stock);
 
       if (changelog)
         commit(
@@ -76,7 +76,7 @@ class PaimonAlignedCheckpointHandoffTest {
       assertEquals(vertices, fixture.vertices(nativeJob));
       await(nativeJob, output, List.of("1:30", "2:34"));
       var nativeCheckpoint = fixture.checkpoint(nativeJob);
-      nativeJob.cancel().get(30, TimeUnit.SECONDS);
+      fixture.cancelAndWait(nativeJob);
 
       if (changelog)
         commit(
@@ -85,7 +85,7 @@ class PaimonAlignedCheckpointHandoffTest {
       var resumed = fixture.submit(query, this::openCatalog, nativeCheckpoint, true);
       assertEquals(vertices, fixture.vertices(resumed));
       await(resumed, output, List.of(changelog ? "1:19" : "1:32", "2:34", "3:7"));
-      resumed.cancel().get(30, TimeUnit.SECONDS);
+      fixture.cancelAndWait(resumed);
     }
   }
 

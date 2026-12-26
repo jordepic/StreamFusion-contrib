@@ -29,6 +29,7 @@ tech.streamfusion.operator.KeyedUpsertBuffer	columnar-transport	stream	implement
 tech.streamfusion.operator.LtzDateTimeFunctions	functions	shared	implementation
 tech.streamfusion.operator.NativeAliasedFilterOperator	calc	shared	deployment-serialization
 tech.streamfusion.operator.NativeAllocator	resources	shared	shared-transport
+tech.streamfusion.operator.NativeAsyncLookupHandoffOperator	join	stream	deployment-serialization
 tech.streamfusion.operator.NativeAsyncLookupJoinOperator	join	stream	deployment-serialization
 tech.streamfusion.operator.NativeBatchAggregateOperator	aggregate	batch	deployment-serialization
 tech.streamfusion.operator.NativeBatchJoinOperator	join	batch	deployment-serialization
@@ -45,6 +46,7 @@ tech.streamfusion.operator.NativeColumnarChangelogNormalizeOperator	changelog	st
 tech.streamfusion.operator.NativeColumnarDeduplicateOperator	rank	stream	deployment-serialization
 tech.streamfusion.operator.NativeColumnarDropUpdateBeforeOperator	changelog	stream	deployment-serialization
 tech.streamfusion.operator.NativeColumnarExpandOperator	expand	shared	deployment-serialization
+tech.streamfusion.operator.NativeColumnarFirstNOffsetOperator	rank	stream	deployment-serialization
 tech.streamfusion.operator.NativeColumnarFirstNOperator	rank	stream	deployment-serialization
 tech.streamfusion.operator.NativeColumnarGlobalWindowAggregateOperator	window	stream	deployment-serialization
 tech.streamfusion.operator.NativeColumnarGroupAggregateOperator	aggregate	stream	deployment-serialization

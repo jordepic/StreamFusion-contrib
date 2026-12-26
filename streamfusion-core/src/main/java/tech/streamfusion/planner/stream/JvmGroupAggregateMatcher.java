@@ -2,6 +2,8 @@ package tech.streamfusion.planner.stream;
 
 import java.util.Set;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.AggregateCall;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.flink.table.functions.AggregateFunction;
@@ -53,13 +55,17 @@ final class JvmGroupAggregateMatcher {
   }
 
   static boolean verifiedCollectionAggregate(
-      StreamPhysicalGroupAggregate node, org.apache.calcite.rel.core.AggregateCall call) {
+      StreamPhysicalGroupAggregate node, AggregateCall call) {
+    return verifiedCollectionAggregate(node.getInput().getRowType(), call);
+  }
+
+  static boolean verifiedCollectionAggregate(RelDataType input, AggregateCall call) {
     boolean collect =
         call.getAggregation()
             == org.apache.flink.table.planner.functions.sql.FlinkSqlOperatorTable.COLLECT;
     if ((!collect && !tech.streamfusion.compat.FlinkCompat.isBuiltinArrayAgg(call.getAggregation()))
         || call.getArgList().size() != 1) return false;
-    var value = node.getInput().getRowType().getFieldList().get(call.getArgList().get(0)).getType();
+    var value = input.getFieldList().get(call.getArgList().get(0)).getType();
     return collectionElement(value)
         && call.getType().getSqlTypeName()
             == (collect

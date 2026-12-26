@@ -1166,7 +1166,8 @@ final class StockCompiledPlanLowering {
         && NativeConfig.operatorEnabled("groupAggregate")) result = lowerGlobalGroupAggregate(node);
     else if (node instanceof org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecRank
         && nativeKeyedState
-        && NativeConfig.operatorEnabled("topN")) result = lowerRank(node);
+        && NativeConfig.operatorEnabled(keepStockConnectors && sqlLimit(node) ? "limit" : "topN"))
+      result = lowerRank(node);
     if (keepStockConnectors && result == node && fallbackReasons.size() == reasonsBefore) {
       var original = stockTransformations.get(node.getId());
       if (original instanceof OneInputTransformation
@@ -2481,18 +2482,39 @@ final class StockCompiledPlanLowering {
         reader
             .forType(org.apache.calcite.rel.core.AggregateCall[].class)
             .<org.apache.calcite.rel.core.AggregateCall[]>readValue(definition.path("aggCalls"));
+    var input = stock.getInputEdges().get(0).getSource();
+    var inputType = (RowType) input.getOutputType();
+    var outputType = (RowType) stock.getOutputType();
+    var collectionInput =
+        keepStockConnectors ? planner.getTypeFactory().buildRelNodeRowType(inputType) : null;
     boolean userAggregate = false;
+    boolean collectionAggregate = false;
     for (var call : calls) {
       var user = JvmGroupAggregateMatcher.userFunction(call.getAggregation());
       if (user instanceof org.apache.flink.table.functions.python.PythonFunction
           || user instanceof org.apache.flink.table.functions.SpecializedFunction) return stock;
       userAggregate |= user != null;
+      collectionAggregate |=
+          collectionInput != null
+              && JvmGroupAggregateMatcher.verifiedCollectionAggregate(collectionInput, call);
     }
-    if (!userAggregate) return stock;
-    var input = stock.getInputEdges().get(0).getSource();
-    var inputType = (RowType) input.getOutputType();
-    var outputType = (RowType) stock.getOutputType();
-    if (!typedGroupArrowType(inputType) || !typedGroupArrowType(outputType)) return stock;
+    if (collectionAggregate) {
+      if (miniBatch
+          || !RowDataArrowConverter.supports(inputType)
+          || !RowDataArrowConverter.supports(outputType)
+          || Arrays.stream(calls)
+              .anyMatch(
+                  call ->
+                      call.isApproximate()
+                          || !call.getCollation().getFieldCollations().isEmpty()
+                          || (!JvmGroupAggregateMatcher.verifiedCollectionAggregate(collectionInput, call)
+                              && (!tech.streamfusion.planner.JvmFunctionTypes.scalar(call.getType())
+                                  || tech.streamfusion.planner.JsonStringIdentity
+                                      .containsCharacter(call.getType())))))
+        return stock;
+    } else if (!userAggregate || !typedGroupArrowType(inputType) || !typedGroupArrowType(outputType)) {
+      return stock;
+    }
     var config = new Configuration(planner.getTableConfig().getConfiguration());
     FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
     if (Boolean.parseBoolean(config.getString("table.exec.async-state.enabled", "false"))
@@ -3554,8 +3576,9 @@ final class StockCompiledPlanLowering {
     if (!(range instanceof org.apache.flink.table.runtime.operators.rank.ConstantRankRange))
       return stock;
     var constant = (org.apache.flink.table.runtime.operators.rank.ConstantRankRange) range;
-    if (constant.getRankStart() != 1
-        || constant.getRankEnd() < 1
+    if (constant.getRankStart() < 1
+        || (constant.getRankStart() != 1 && !keepStockConnectors)
+        || constant.getRankEnd() < constant.getRankStart()
         || constant.getRankEnd() > Integer.MAX_VALUE) return stock;
     var partition =
         reader
@@ -3611,7 +3634,8 @@ final class StockCompiledPlanLowering {
                 keys,
                 FlinkKeyGroupUtils.stockKeyDescriptor(inputType, keys),
                 (int) constant.getRankEnd(),
-                definition.path("outputRowNumber").asBoolean())
+                definition.path("outputRowNumber").asBoolean(),
+                (int) (constant.getRankStart() - 1))
             .withStateMaxParallelism(maximum);
     connect(exchange, first);
     bindings.put(first, new StockBinding(stock.getId(), stockUids.get(stock.getId()), contract));
@@ -3621,6 +3645,11 @@ final class StockCompiledPlanLowering {
             config, InputProperty.DEFAULT, (RowType) stock.getOutputType(), "ArrowToRowData");
     connect(first, exit);
     return exit;
+  }
+
+  private static boolean sqlLimit(ExecNode<?> node) {
+    return node instanceof org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecLimit
+        || node instanceof org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecSortLimit;
   }
 
   private ExecNode<?> lowerValueRank(
@@ -3682,7 +3711,7 @@ final class StockCompiledPlanLowering {
       if (constant.getRankStart() < 1
           || constant.getRankEnd() < constant.getRankStart()
           || (!retracting
-              && ((!updating && constant.getRankStart() != 1)
+              && ((!keepStockConnectors && !updating && constant.getRankStart() != 1)
                   || constant.getRankEnd() > Integer.MAX_VALUE))) return stock;
       offset = constant.getRankStart() - 1;
       limit = constant.getRankEnd();
@@ -3705,16 +3734,20 @@ final class StockCompiledPlanLowering {
     int[] keys = partition.getFieldIndices();
     ExecNode<?> input = stock.getInputEdges().get(0).getSource();
     RowType inputType = (RowType) input.getOutputType();
-    if (sort.getFieldSize() < 1
+    if (Arrays.stream(sort.getFieldIndices())
+        .anyMatch(
+            index ->
+                inputType.getTypeAt(index).is(LogicalTypeRoot.FLOAT)
+                    || inputType.getTypeAt(index).is(LogicalTypeRoot.DOUBLE))) {
+      if (keepStockConnectors)
+        recordFallback("Top-N: retains Flink's floating-point sort comparator and saved state");
+      return stock;
+    }
+    if ((!keepStockConnectors && sort.getFieldSize() < 1)
         || inputType.getChildren().stream()
             .anyMatch(type -> !retracting && LogicalTypeChecks.isProctimeAttribute(type))
         || Arrays.stream(keys).anyMatch(key -> !scalarOrRowKey(inputType.getTypeAt(key)))
         || !scalarFields(inputType, sort.getFieldIndices())
-        || Arrays.stream(sort.getFieldIndices())
-            .anyMatch(
-                index ->
-                    inputType.getTypeAt(index).is(LogicalTypeRoot.FLOAT)
-                        || inputType.getTypeAt(index).is(LogicalTypeRoot.DOUBLE))
         || updating
             && Arrays.stream(rowKeys)
                 .anyMatch(
@@ -3746,7 +3779,11 @@ final class StockCompiledPlanLowering {
         || Boolean.parseBoolean(config.getString("table.exec.async-state.enabled", "false")))
       return stock;
     var ttl = (org.apache.flink.api.common.state.StateTtlConfig) FlinkPlanCompat.stateTtl(function);
-    if (updating && ttl.isEnabled()) return stock;
+    if (updating && ttl.isEnabled()) {
+      if (keepStockConnectors)
+        recordFallback("Top-N: retains Flink's update-fast state and its TTL timestamps");
+      return stock;
+    }
     config.setString(
         "table.exec.state.ttl", (ttl.isEnabled() ? FlinkPlanCompat.ttlMillis(ttl) : 0) + " ms");
     if (!(original.getStateKeySelector()

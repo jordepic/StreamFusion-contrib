@@ -702,7 +702,9 @@ public final class CanonicalJobWorker {
           && EvidenceReporter.inputCounters.stream().noneMatch(counter -> counter.getCount() > 0)) {
         throw new AssertionError("native operator processed no records");
       }
-      if (nativeRun && Files.exists(root.resolve("history-aggregate"))) {
+      if (nativeRun
+          && (Files.exists(root.resolve("history-aggregate"))
+              || Files.exists(root.resolve("managed-jvm-aggregate")))) {
         var execution = cluster.getExecutionGraph(job.getJobID()).get(5, TimeUnit.SECONDS);
         String stateBackend =
             execution.getStateBackendName().orElseThrow().toLowerCase(java.util.Locale.ROOT);
@@ -722,11 +724,17 @@ public final class CanonicalJobWorker {
                     .anyMatch(counter -> counter.getCount() > 1))
             && EvidenceReporter.jvmCacheHits.stream().noneMatch(counter -> counter.getCount() > 0))
           throw new AssertionError("JVM accumulator cache handled no repeated keys");
-      } else if (nativeRun && Files.exists(root.resolve("retain-stock-operator"))) {
+      } else if (nativeRun
+          && (Files.exists(root.resolve("retain-stock-operator"))
+              || Files.exists(root.resolve("stock-managed-state")))) {
         var execution = cluster.getExecutionGraph(job.getJobID()).get(5, TimeUnit.SECONDS);
         String stateBackend =
             execution.getStateBackendName().orElseThrow().toLowerCase(java.util.Locale.ROOT);
-        if (!stateBackend.contains("rocksdb"))
+        boolean wrappedRocksDB =
+            backend.equals("rocksdb")
+                && Files.exists(root.resolve("stock-managed-state"))
+                && stateBackend.equals("canonicalstatebackend");
+        if (!stateBackend.contains("rocksdb") && !wrappedRocksDB)
           throw new AssertionError("The retained operator did not use RocksDB: " + stateBackend);
       } else if (nativeRun) {
         String expectedStorage = backend.equals("rocksdb") ? "rocksdb" : "memory";
@@ -867,6 +875,11 @@ public final class CanonicalJobWorker {
         && !explain.contains("retains Flink-managed state"))
       throw new AssertionError(
           "The mixed plan did not explain its retained state owner: " + explain);
+    var expectedFallback = root.resolve("expected-fallback");
+    if (nativeRun
+        && Files.exists(expectedFallback)
+        && !explain.contains(Files.readString(expectedFallback).trim()))
+      throw new AssertionError("The mixed plan omitted its fallback reason: " + explain);
     if (nativeRun
         && java.util.Arrays.stream(expectedOperator.split(","))
             .filter(

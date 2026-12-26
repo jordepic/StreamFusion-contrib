@@ -8,6 +8,7 @@ pub(crate) struct FirstN<S: FirstNStore = MemoryStateStore<ArrivalCount>> {
     partitions: Vec<usize>,
     precisions: Vec<i32>,
     limit: i32,
+    offset: i32,
     output_rank: bool,
     ttl_ms: i64,
     last_sweep_ms: i64,
@@ -57,6 +58,7 @@ impl<S: FirstNStore> FirstN<S> {
             partitions,
             precisions,
             limit,
+            offset: 0,
             output_rank,
             ttl_ms,
             last_sweep_ms: 0,
@@ -140,6 +142,9 @@ impl<S: FirstNStore> FirstN<S> {
             };
             count.rank += 1;
             count.write_ms = if ttl.enabled() { now } else { 0 };
+            if count.rank <= self.offset {
+                continue;
+            }
             selected.push(row as u32);
             if self.output_rank {
                 ranks.push(i64::from(count.rank));
@@ -330,6 +335,23 @@ pub extern "system" fn Java_tech_streamfusion_Native_createFirstN<'local>(
         });
         boxed_or_throw(&mut env, result)
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_setFirstNOffset<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    offset: jint,
+) {
+    crate::bridge::jni_guard(env, move |_| {
+        let ranker = unsafe { &mut *(handle as *mut FirstNHandle) };
+        match ranker {
+            FirstNHandle::Memory(ranker) => ranker.offset = offset,
+            #[cfg(feature = "rocksdb-state")]
+            FirstNHandle::Rocks(ranker) => ranker.offset = offset,
+        }
+    });
 }
 
 #[no_mangle]

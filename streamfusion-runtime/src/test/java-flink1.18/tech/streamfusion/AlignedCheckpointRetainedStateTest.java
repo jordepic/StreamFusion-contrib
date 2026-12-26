@@ -13,9 +13,52 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tech.streamfusion.state.AlignedCheckpointEvidence;
 
 class AlignedCheckpointRetainedStateTest {
   @TempDir Path directory;
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @Timeout(value = 3, unit = TimeUnit.MINUTES)
+  void rankKeepsItsReleasedStateWhenNativeImportIsUnavailable(boolean updating) throws Exception {
+    var append = new CanonicalAppendTopNJobTest();
+    append.directory = directory;
+    var update = new CanonicalUpdateTopNJobTest();
+    update.directory = directory;
+    for (String stage : new String[] {"baseline", "switched"}) {
+      var root =
+          updating
+              ? update.prepare(stage, "two-sort", "continue")
+              : append.prepare(stage, "rank", "continue");
+      Files.createFile(root.resolve("stock-managed-state"));
+      Files.writeString(root.resolve("native-absent-operators"), "NativeColumnarTopN");
+      if (updating) {
+        Files.writeString(root.resolve("state-ttl"), "1 h");
+        Files.writeString(root.resolve("native-operator"), "NativeColumnarGroupAgg");
+        Files.writeString(root.resolve("native-input-families"), "GroupAgg");
+        Files.writeString(root.resolve("expected-fallback"), "update-fast state and its TTL");
+      } else {
+        Files.writeString(root.resolve("native-operator"), "NativeCalc");
+        Files.writeString(root.resolve("native-input-families"), "NativeCalcOperator");
+        Files.writeString(root.resolve("expected-fallback"), "floating-point sort comparator");
+        Files.writeString(
+            root.resolve("query.sql"),
+            "INSERT INTO output_table SELECT k,v+1,rn FROM (SELECT k,v,ROW_NUMBER() OVER"
+                + " (PARTITION BY k ORDER BY CAST(v AS DOUBLE) NULLS FIRST) AS rn"
+                + " FROM input_table) WHERE rn<=3");
+      }
+    }
+    var switched = directory.resolve("switched");
+    CanonicalJobRunner.configureStockCheckpoint(switched, true);
+    new CanonicalJobRunner(directory)
+        .verifyJoinSwitch(directory.resolve("baseline"), switched, false, "rocksdb", "continue", "TopN");
+    var originalOwners =
+        AlignedCheckpointEvidence.stockManagedOperators(switched.resolve("prefix-savepoint"));
+    originalOwners.retainAll(
+        AlignedCheckpointEvidence.stockManagedOperators(switched.resolve("middle-savepoint")));
+    assertEquals(1, originalOwners.size(), "The stock rank must still own its managed state");
+  }
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})

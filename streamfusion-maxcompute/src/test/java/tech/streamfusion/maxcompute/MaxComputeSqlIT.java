@@ -663,7 +663,10 @@ class MaxComputeSqlIT {
                       + options(writeEndpoint, target)
                       + ",'sink.operation'='upsert','sink.coordinator.enable'='"
                       + !storageApi
-                      + "')");
+                      + "'"
+                      // This fixture sends one result per phase and waits for its wire write.
+                      + (storageApi ? ",'insert.arrow-writer.batch-size'='1'" : "")
+                      + ")");
             };
         String query =
             "INSERT INTO dst"
@@ -673,33 +676,30 @@ class MaxComputeSqlIT {
                 + " FROM src WHERE ds='west'"
                 + " GROUP BY MOD(id,CAST(16 AS BIGINT))";
         var stock = fixture.submit(query, catalog, null, false);
-        awaitHandoffRows(odps, endpoint, target, partition, writer, stock, List.of("1:10"));
+        awaitHandoffRows(odps, endpoint, target, partition, writer, stock, storage, 11, "1:10");
         var vertices = fixture.vertices(stock);
         var stockCheckpoint = fixture.checkpoint(stock);
-        stock.cancel().get(30, TimeUnit.SECONDS);
+        fixture.cancelAndWait(stock);
         long stockReads = handoffReads(storage, 11);
-        assertTrue(stockReads > 0);
 
         storage.publishNextVersion();
         var nativeJob = fixture.submit(query, catalog, stockCheckpoint, true);
         assertEquals(vertices, fixture.vertices(nativeJob));
         awaitHandoffRows(
-            odps, endpoint, target, partition, writer, nativeJob, List.of(cdc ? "1:20" : "1:30"));
+            odps, endpoint, target, partition, writer, nativeJob, storage, 12, cdc ? "1:20" : "1:30");
         var nativeCheckpoint = fixture.checkpoint(nativeJob);
-        nativeJob.cancel().get(30, TimeUnit.SECONDS);
+        fixture.cancelAndWait(nativeJob);
         assertEquals(stockReads, handoffReads(storage, 11), storage.dataRequests.toString());
         long nativeReads = handoffReads(storage, 12);
-        assertTrue(nativeReads > 0);
 
         storage.publishThirdVersion();
         var resumed = fixture.submit(query, catalog, nativeCheckpoint, true);
         assertEquals(vertices, fixture.vertices(resumed));
         awaitHandoffRows(
-            odps, endpoint, target, partition, writer, resumed, List.of(cdc ? "1:30" : "1:60"));
-        resumed.cancel().get(30, TimeUnit.SECONDS);
+            odps, endpoint, target, partition, writer, resumed, storage, 13, cdc ? "1:30" : "1:60");
+        fixture.cancelAndWait(resumed);
         assertEquals(stockReads, handoffReads(storage, 11), storage.dataRequests.toString());
         assertEquals(nativeReads, handoffReads(storage, 12), storage.dataRequests.toString());
-        assertTrue(handoffReads(storage, 13) > 0);
       }
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + target);
@@ -789,16 +789,24 @@ class MaxComputeSqlIT {
       String partition,
       MaxComputeRealtimeWriteFixture writer,
       JobClient job,
-      List<String> expected)
+      MaxComputeContinuousReadFixture storage,
+      int version,
+      String expected)
       throws Exception {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(55);
-    while (!(writer == null
-            ? readKeyValues(odps, endpoint, target, partition)
-            : storageRows(writer, partition))
-        .equals(expected)) {
-      assertTrue(System.nanoTime() < deadline, "MaxCompute commits did not reach " + expected);
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+    while (true) {
+      List<String> actual =
+          writer == null
+              ? readKeyValues(odps, endpoint, target, partition)
+              : storageRows(writer, partition);
+      if (actual.equals(List.of(expected)) && handoffReads(storage, version) > 0) return;
       if (job.getJobStatus().get(5, TimeUnit.SECONDS).isGloballyTerminalState())
         job.getJobExecutionResult().get(5, TimeUnit.SECONDS);
+      assertTrue(
+          System.nanoTime() < deadline,
+          () ->
+              "Expected MaxCompute version " + version + " and result " + expected
+                  + ", observed " + actual + " after reads " + storage.dataRequests);
       Thread.sleep(150);
     }
   }

@@ -460,6 +460,7 @@ pub(crate) struct TopNRanker<S: KeyedStateStore<TopNPartition> = MemoryTopNStore
     partition_columns: Vec<usize>,
     key_timestamp_precisions: Vec<i32>,
     sort_columns: Vec<SortColumn>,
+    offset: usize,
     limit: i64,
     rank_end_column: Option<usize>,
     first_bound: bool,
@@ -826,6 +827,7 @@ impl TopNRanker {
             partition_columns,
             key_timestamp_precisions: vec![-1; key_arity],
             sort_columns,
+            offset: 0,
             limit,
             rank_end_column: None,
             first_bound: false,
@@ -880,6 +882,13 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
         self
     }
 
+    pub(crate) fn with_offset(mut self, offset: i64) -> Self {
+        assert!(offset >= 0 && (offset == 0 || offset < self.limit));
+        self.offset = offset as usize;
+        self.net_diff &= offset == 0;
+        self
+    }
+
     pub(crate) fn with_top1_fast(mut self, enabled: bool) -> Self {
         self.top1_fast = enabled;
         self
@@ -919,6 +928,7 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
             partition_columns: self.partition_columns,
             key_timestamp_precisions: self.key_timestamp_precisions,
             sort_columns: self.sort_columns,
+            offset: self.offset,
             limit: self.limit,
             rank_end_column: self.rank_end_column,
             first_bound: self.first_bound,
@@ -1099,7 +1109,9 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
         let rank_ends = self
             .rank_end_column
             .map(|index| integral_rank_ends(batch.column(index)));
-        let output_rank = self.output_rank_number;
+        // An append-only OFFSET uses the same positional updates as projected rank, but
+        // skips output for the hidden prefix and keeps the original payload schema.
+        let positional_rank = self.output_rank_number || self.offset > 0;
         let floating_row_number = (self.non_time_row_number
             && conv.floating_sort
             && self.sort_columns.len() == 1)
@@ -1159,7 +1171,7 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
                 continue;
             }
             if rank_ends.is_none()
-                && output_rank
+                && positional_rank
                 && !self.non_time_row_number
                 && buffer.len() >= limit
                 && buffer.last().is_some_and(|last| key_row >= last.sort.row())
@@ -1171,7 +1183,7 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
                 |order| order.position(buffer, key_row),
             );
 
-            if output_rank {
+            if positional_rank {
                 if pos >= limit && !self.first_bound && rank_ends.is_some() {
                     continue; // beyond rank N — the new row never enters the top-N (nothing allocated)
                 }
@@ -1223,7 +1235,7 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
                     // Cascade from the new row's rank to the buffer end (capped at the limit): each rank's
                     // occupant changes, so retract the old and append the new; a brand-new rank inserts.
                     let upper = (old_len + 1).min(limit); // highest 1-based rank to emit
-                    for rank in (pos + 1)..=upper {
+                    for rank in (pos + 1).max(self.offset + 1)..=upper {
                         let new_occupant = buffer[rank - 1].payload.clone();
                         if rank <= old_len {
                             if self.generate_update_before {
@@ -4611,6 +4623,7 @@ impl TopNHandle {
                     snapshots,
                     restored_at_ms,
                 )
+                .with_offset(offset)
                 .with_state_ttl(state_ttl_ms),
             )
         }
@@ -5805,7 +5818,6 @@ pub extern "system" fn Java_tech_streamfusion_Native_createTopNRanker<'local>(
                 .with_state_ttl(state_ttl_millis),
             )
         } else {
-            // The append-only ranker is the no-OFFSET path (offset always 0).
             TopNHandle::Append(
                 TopNRanker::new(
                     partitions,
@@ -5814,6 +5826,7 @@ pub extern "system" fn Java_tech_streamfusion_Native_createTopNRanker<'local>(
                     output_rank_number != 0,
                     net_diff != 0,
                 )
+                .with_offset(offset)
                 .with_key_timestamp_precisions(timestamp_precisions)
                 .with_rank_end_column(rank_end_column)
                 .with_generate_update_before(generate_update_before != 0)

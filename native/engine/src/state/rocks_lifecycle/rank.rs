@@ -106,6 +106,7 @@ pub(crate) fn create_top_n_ranker(
                 .map(RocksTopNHandle::Retract)
         } else {
             TopNRanker::new(partitions, sort, limit, output_rank_number, net_diff)
+                .with_offset(offset)
                 .with_key_timestamp_precisions(timestamp_precisions)
                 .with_rank_end_column(rank_end_column)
                 .with_generate_update_before(generate_update_before)

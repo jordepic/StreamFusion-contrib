@@ -459,6 +459,8 @@ public final class Native {
       boolean aligned,
       byte[][] restoredPartitions);
 
+  public static native void setFirstNOffset(long handle, int offset);
+
   public static native void pushFirstN(
       long handle,
       long inputArray,

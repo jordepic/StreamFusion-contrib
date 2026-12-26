@@ -182,6 +182,11 @@ checkpoints through Flink with the original key serializer and reuses the canoni
 contracts to load compatible native state. Operators that keep Flink-managed state restore it
 through Flink. JVM-backed OVER uses the original accumulators, frame state and timers, and an async
 lookup replays probes and watermarks from the released operator's queue before reading new input.
+Global LIMIT and ordered LIMIT use the released rank state, including append-only OFFSET. A
+processing-time OFFSET keeps the original First-N counter. COLLECT and COLLECT(DISTINCT) restore
+the released Flink data views in the columnar JVM aggregate.
+Floating-point order keys and update-fast Top-N with TTL use the released Flink rank implementation.
+The planner explains these retained state owners in EXPLAIN.
 The path rejects in-flight channel state and unaligned checkpointing. StreamFusion writes its own
 regular checkpoints after the handoff.
 
