@@ -63,6 +63,29 @@ class AlignedCheckpointRetainedStateTest {
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   @Timeout(value = 3, unit = TimeUnit.MINUTES)
+  void variableUpdateRankImportsItsTtlState(boolean incremental) throws Exception {
+    var update = new CanonicalUpdateTopNJobTest();
+    update.directory = directory;
+    for (String stage : new String[] {"baseline", "switched"}) {
+      var root = update.prepare(stage, "two-sort", "continue");
+      Files.writeString(root.resolve("state-ttl"), "1 h");
+      Files.writeString(root.resolve("native-operator"), "NativeColumnarTopN");
+      Files.writeString(
+          root.resolve("query.sql"),
+          "INSERT INTO output_table SELECT k,v,rn FROM (SELECT *,ROW_NUMBER() OVER"
+              + " (PARTITION BY k ORDER BY c DESC,v ASC NULLS FIRST) AS rn FROM"
+              + " (SELECT k,v,COUNT(*) AS c,COALESCE(MOD(ABS(k),3)+1,2) AS b"
+              + " FROM input_table GROUP BY k,v)) WHERE rn<=b");
+    }
+    var switched = directory.resolve("switched");
+    CanonicalJobRunner.configureStockCheckpoint(switched, incremental);
+    new CanonicalJobRunner(directory)
+        .verifyJoinSwitch(directory.resolve("baseline"), switched, false, "rocksdb", "continue", "TopN");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @Timeout(value = 3, unit = TimeUnit.MINUTES)
   void keyedStockOperatorsKeepStateWithArrowInputs(boolean join) throws Exception {
     var aggregate = new CanonicalGroupArithmeticJobTest();
     aggregate.directory = directory;

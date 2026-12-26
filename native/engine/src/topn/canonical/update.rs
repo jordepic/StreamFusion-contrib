@@ -12,9 +12,9 @@ struct UpdateColumns<'a> {
 
 impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
     fn canonical_schema(&mut self, schema: SchemaRef) -> Result<(), DataFusionError> {
-        if self.ttl_ms != 0 || self.rank_end_column.is_some() && !self.first_bound {
+        if !self.first_bound && (self.ttl_ms != 0 || self.rank_end_column.is_some()) {
             return Err(invalid(
-                "update transfer requires fixed or first-bound state without TTL",
+                "update transfer requires fixed state without TTL or first-bound state",
             ));
         }
         if self
@@ -113,7 +113,12 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             if ranks.value(row) == -1 {
                 if !self.first_bound
                     || kinds.value(row) != -1
-                    || !row_keys.value(row).is_empty()
+                    || row_keys.value(row).len()
+                        != if self.ttl_ms == 0 {
+                            0
+                        } else {
+                            size_of::<i64>()
+                        }
                     || batch.columns()[..arity]
                         .iter()
                         .any(|column| !column.is_null(row))
@@ -123,7 +128,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 }
             } else if !valid_key(row_keys.value(row), self.row_key_columns.len())
                 || ranks.value(row) <= 0
-                || times.value(row) != 0
+                || self.ttl_ms == 0 && times.value(row) != 0
                 || !matches!(kinds.value(row), 0..=3)
                 || partitions.encode(row) != keys.value(row)
                 || projected.encode(row) != row_keys.value(row)
@@ -172,26 +177,35 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             }) {
                 return Err(invalid("duplicate update unique key"));
             }
-            let count = positions
+            let previous_rank = positions
                 .entry((key.to_vec(), sort.as_ref().to_vec()))
                 .or_insert_with(|| {
                     if inserting {
                         previous.map_or(0, |partition| {
-                            partition
-                                .iter()
-                                .filter(|entry| entry.sort.row() == sort)
-                                .count()
+                            if self.ttl_ms == 0 {
+                                partition
+                                    .iter()
+                                    .filter(|entry| entry.sort.row() == sort)
+                                    .count()
+                            } else {
+                                partition
+                                    .iter()
+                                    .rev()
+                                    .find(|entry| entry.sort.row() == sort)
+                                    .map_or(0, |entry| entry.inner_rank as usize)
+                            }
                         })
                     } else {
                         ranks.value(row) as usize - 1
                     }
                 });
-            if ranks.value(row) as usize != *count + 1 {
-                return Err(invalid(
-                    "update tied rows must arrive in consecutive inner-rank order",
-                ));
+            let rank = ranks.value(row) as usize;
+            if self.ttl_ms == 0 && rank != *previous_rank + 1
+                || self.ttl_ms != 0 && rank < *previous_rank
+            {
+                return Err(invalid("update tied rows are out of inner-rank order"));
             }
-            *count += 1;
+            *previous_rank = rank;
         }
         Ok(UpdateColumns {
             keys,
@@ -252,7 +266,11 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             if ranks.value(row) == -1 {
                 partition.first_rank_end = Some(FirstRankEnd {
                     value: times.value(row),
-                    written_at: 0,
+                    written_at: if self.ttl_ms == 0 {
+                        0
+                    } else {
+                        i64::from_le_bytes(row_keys.value(row).try_into().unwrap())
+                    },
                 });
                 continue;
             }
@@ -264,7 +282,11 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 row_key: ByteKey::from(row_keys.value(row)),
                 stored_kind: kinds.value(row),
                 ts_ms: times.value(row),
-                inner_rank: 0,
+                inner_rank: if self.ttl_ms == 0 {
+                    0
+                } else {
+                    ranks.value(row)
+                },
                 dirty: false,
             };
             delta += updatable_entry_bytes(&entry) as isize;
@@ -296,11 +318,16 @@ pub extern "system" fn Java_tech_streamfusion_Native_exportUpdatingTopNCanonical
                     return Err(invalid("requires update handle"));
                 };
                 ranker.canonical_schema(schema)?;
+                let layout = if ranker.ttl_ms == 0 {
+                    encoded::Layout::Update
+                } else {
+                    encoded::Layout::UpdateTtl
+                };
                 encoded::Emitter::new(
                     ranker.schema.as_ref().unwrap(),
                     ranker.converters.as_ref().unwrap(),
                     &ranker.sort_columns,
-                    encoded::Layout::Update,
+                    layout,
                     ranker.memory.temporary_reservation(),
                     |batch| crate::bridge::emit_record_batch(&mut env, &receiver, batch),
                 )
@@ -314,12 +341,17 @@ pub extern "system" fn Java_tech_streamfusion_Native_exportUpdatingTopNCanonical
                         return Err(invalid("requires update RocksDB handle"));
                     };
                     ranker.canonical_schema(schema)?;
+                    let layout = if ranker.ttl_ms == 0 {
+                        encoded::Layout::Update
+                    } else {
+                        encoded::Layout::UpdateTtl
+                    };
                     let raw_memory = ranker.memory.temporary_reservation();
                     let mut emitter = encoded::Emitter::new(
                         ranker.schema.as_ref().unwrap(),
                         ranker.converters.as_ref().unwrap(),
                         &ranker.sort_columns,
-                        encoded::Layout::Update,
+                        layout,
                         ranker.memory.temporary_reservation(),
                         |batch| crate::bridge::emit_record_batch(&mut env, &receiver, batch),
                     );
@@ -677,11 +709,16 @@ mod first_bound_tests {
 
     fn frames(source: &UpdatableTopNRanker, raw: bool) -> Vec<RecordBatch> {
         let mut frames = Vec::new();
+        let layout = if source.ttl_ms == 0 {
+            encoded::Layout::Update
+        } else {
+            encoded::Layout::UpdateTtl
+        };
         let mut emitter = encoded::Emitter::new(
             source.schema.as_ref().unwrap(),
             source.converters.as_ref().unwrap(),
             &source.sort_columns,
-            encoded::Layout::Update,
+            layout,
             None,
             |batch| {
                 frames.push(batch);
@@ -701,6 +738,46 @@ mod first_bound_tests {
         }
         drop(emitter);
         frames
+    }
+
+    #[test]
+    fn ttl_transfer_preserves_bound_and_row_ages_and_gapped_or_duplicate_positions() {
+        let mut source = ranker(true);
+        source
+            .push(
+                &input(&[(1, 10, 1, 4), (1, 10, 2, 4), (1, 10, 3, 4), (1, 10, 4, 4)]),
+                5000,
+            )
+            .unwrap();
+        source.ttl_ms = 1000;
+        let key = source.groups.iter().next().unwrap().0.clone();
+        let original = source.groups.get_mut(&key.0).unwrap();
+        let bound = original.first_rank_end.unwrap();
+        for (row, (rank, time)) in
+            original
+                .iter_mut()
+                .zip([(1, 4900), (3, 5600), (3, 5750), (5, 5750)])
+        {
+            row.inner_rank = rank;
+            row.ts_ms = time;
+        }
+        for raw in [false, true] {
+            let mut restored = ranker(true).with_state_ttl(1000);
+            for batch in frames(&source, raw) {
+                restored.validate_only(&batch).unwrap();
+                restored.import_canonical(&batch).unwrap();
+            }
+            let partition = restored.groups.get(&key.0).unwrap();
+            assert_eq!(partition.first_rank_end.unwrap().value, bound.value);
+            assert_eq!(partition.first_rank_end.unwrap().written_at, 5000);
+            assert_eq!(
+                partition
+                    .iter()
+                    .map(|row| (row.inner_rank, row.ts_ms))
+                    .collect::<Vec<_>>(),
+                [(1, 4900), (3, 5600), (3, 5750), (5, 5750)]
+            );
+        }
     }
 
     #[test]

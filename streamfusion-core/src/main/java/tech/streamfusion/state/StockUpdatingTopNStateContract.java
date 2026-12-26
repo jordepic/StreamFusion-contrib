@@ -1,5 +1,8 @@
 package tech.streamfusion.state;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -12,13 +15,17 @@ import org.apache.flink.api.common.state.MapStateDescriptor;
 import org.apache.flink.api.common.state.StateDescriptor;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.api.common.typeutils.base.IntSerializer;
+import org.apache.flink.api.common.typeutils.base.LongSerializer;
 import org.apache.flink.api.java.tuple.Tuple2;
+import org.apache.flink.api.java.tuple.Tuple3;
 import org.apache.flink.api.java.typeutils.runtime.TupleSerializer;
 import org.apache.flink.core.memory.DataOutputSerializer;
 import org.apache.flink.core.memory.MemorySegmentFactory;
 import org.apache.flink.runtime.state.CheckpointableKeyedStateBackend;
 import org.apache.flink.runtime.state.VoidNamespace;
 import org.apache.flink.runtime.state.VoidNamespaceSerializer;
+import org.apache.flink.runtime.state.ttl.TtlStateFactory.TtlSerializer;
+import org.apache.flink.runtime.state.ttl.TtlValue;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.binary.BinaryRowData;
@@ -37,7 +44,7 @@ import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.arrow.MapListRepresentation;
 import tech.streamfusion.operator.NativeAllocator;
 
-/** Released fixed UpdateFast row-key tuples, including the order within sort-key ties. */
+/** Released UpdateFast row-key tuples, including the order within sort-key ties. */
 public final class StockUpdatingTopNStateContract implements StockStateContract {
   private static final long serialVersionUID = 1L;
   private static final String DATA = "data-state-with-update";
@@ -51,6 +58,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
   private final RowDataKeySelector rowKeySelector;
   private final RowDataKeySelector sortSelector;
   private final boolean top1, variable;
+  private final boolean ttl;
   private final int[] partitionColumns;
 
   public StockUpdatingTopNStateContract(
@@ -95,9 +103,27 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
       boolean top1,
       boolean variable,
       int[] partitionColumns) {
+    this(keys, keySelector, rowKeySelector, sortSelector, keyType, rowType, top1, variable,
+        partitionColumns, false);
+  }
+
+  public StockUpdatingTopNStateContract(
+      TypeSerializer<RowData> keys,
+      RowDataKeySelector keySelector,
+      RowDataKeySelector rowKeySelector,
+      RowDataKeySelector sortSelector,
+      RowType keyType,
+      RowType rowType,
+      boolean top1,
+      boolean variable,
+      int[] partitionColumns,
+      boolean ttl) {
     this.partitionColumns = partitionColumns.clone();
     if (top1 && variable)
       throw new IllegalArgumentException("Variable rank requires updating tuple state");
+    if (ttl && !variable)
+      throw new IllegalArgumentException("Update rank TTL transfer requires a variable bound");
+    this.ttl = ttl;
     this.variable = variable;
     this.keys = keys;
     this.keyType = keyType;
@@ -158,12 +184,23 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
         new TypeSerializer<?>[] {new RowDataSerializer(rowType), IntSerializer.INSTANCE});
   }
 
-  private MapState<RowData, Tuple2<RowData, Integer>> data(
+  @SuppressWarnings("unchecked")
+  private MapState<RowData, Object> data(
       CheckpointableKeyedStateBackend<RowData> backend) throws Exception {
+    TypeSerializer<?> values = tupleSerializer();
+    if (ttl) values = new TtlSerializer<>(LongSerializer.INSTANCE, values);
     return backend.getPartitionedState(
         VoidNamespace.INSTANCE,
         VoidNamespaceSerializer.INSTANCE,
-        new MapStateDescriptor<>(DATA, new RowDataSerializer(rowKeyType), tupleSerializer()));
+        new MapStateDescriptor<>(
+            DATA, new RowDataSerializer(rowKeyType), (TypeSerializer<Object>) values));
+  }
+
+  @SuppressWarnings("unchecked")
+  private TtlValue<Tuple2<RowData, Integer>> retained(Object value) {
+    return ttl
+        ? (TtlValue<Tuple2<RowData, Integer>>) value
+        : new TtlValue<>((Tuple2<RowData, Integer>) value, 0);
   }
 
   private StockValueState<RowData> winner(CheckpointableKeyedStateBackend<RowData> backend)
@@ -173,11 +210,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
 
   private StockValueState<Long> bound(CheckpointableKeyedStateBackend<RowData> backend)
       throws Exception {
-    return new StockValueState<>(
-        backend,
-        "rankEnd",
-        org.apache.flink.api.common.typeutils.base.LongSerializer.INSTANCE,
-        false);
+    return new StockValueState<>(backend, "rankEnd", LongSerializer.INSTANCE, ttl);
   }
 
   @Override
@@ -218,23 +251,27 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
                 validateKey(key, keyType);
                 backend.setCurrentKey(key);
                 if (row.getInt(arity + 2) == -1) {
+                  byte[] timestamp = row.getBinary(arity + 1);
                   if (bound == null
                       || bound.value() != null
                       || row.getByte(arity + 4) != -1
-                      || row.getBinary(arity + 1).length != 0
+                      || timestamp.length != (ttl ? Long.BYTES : 0)
                       || java.util.stream.IntStream.range(0, arity)
                           .anyMatch(field -> !row.isNullAt(field)))
                     throw new IllegalStateException("Invalid or duplicate updating first bound");
-                  bound.update(row.getLong(arity + 3), 0);
+                  long writtenAt =
+                      ttl ? ByteBuffer.wrap(timestamp).order(ByteOrder.LITTLE_ENDIAN).getLong() : 0;
+                  bound.update(row.getLong(arity + 3), writtenAt);
                   continue;
                 }
-                if (bound != null && bound.value() == null)
+                if (bound != null && !ttl && bound.value() == null)
                   throw new IllegalStateException("Updating rows have no first-bound state");
                 RowData retained = payload(row);
                 validatePayload(key, null, retained);
                 RowData payload = serializer.copy(retained);
                 payload.setRowKind(RowKind.fromByteValue(row.getByte(arity + 4)));
-                if (row.getLong(arity + 3) != 0 || row.getInt(arity + 2) < 1)
+                long writtenAt = row.getLong(arity + 3);
+                if ((!ttl && writtenAt != 0) || row.getInt(arity + 2) < 1)
                   throw new IllegalStateException("Invalid update rank export metadata");
                 if (top1) {
                   if (winner.value() != null || row.getInt(arity + 2) != 1)
@@ -246,7 +283,8 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
                   validatePayload(key, rowKey, payload);
                   if (data.contains(rowKey))
                     throw new IllegalStateException("Duplicate update rank row key");
-                  data.put(rowKey, Tuple2.of(payload, row.getInt(arity + 2)));
+                  var value = Tuple2.of(payload, row.getInt(arity + 2));
+                  data.put(rowKey, ttl ? new TtlValue<>(value, writtenAt) : value);
                 }
               }
             } catch (Exception failure) {
@@ -347,8 +385,9 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
         new RowDataSerializer(RowType.of(keyType, new VarBinaryType(VarBinaryType.MAX_LENGTH)));
     @SuppressWarnings({"rawtypes", "unchecked"})
     var tuple =
-        new TupleSerializer<Tuple2<RowData, RowData>>(
-            (Class) Tuple2.class, new TypeSerializer<?>[] {rowKeySerializer, serializer});
+        new TupleSerializer<Tuple3<RowData, RowData, Long>>(
+            (Class) Tuple3.class,
+            new TypeSerializer<?>[] {rowKeySerializer, serializer, LongSerializer.INSTANCE});
     try (var inventory = new StockStateSpool(ownerType)) {
       if (bound != null)
         try (var stream = backend.getKeys("rankEnd", VoidNamespace.INSTANCE)) {
@@ -365,7 +404,14 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
             var header = new GenericRowData(bridgeType.getFieldCount());
             int arity = rowType.getFieldCount();
             header.setField(arity, bytes(binaryKeys.project(key)));
-            header.setField(arity + 1, new byte[0]);
+            header.setField(
+                arity + 1,
+                ttl
+                    ? ByteBuffer.allocate(Long.BYTES)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .putLong(value.getLastAccessTimestamp())
+                        .array()
+                    : new byte[0]);
             header.setField(arity + 2, -1);
             header.setField(arity + 3, value.getUserValue());
             header.setField(arity + 4, (byte) -1);
@@ -380,7 +426,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
           if (!inventory.add(1, GenericRowData.of(key, new byte[0]), 0))
             throw new IllegalStateException("Duplicate update rank partition key");
           backend.setCurrentKey(key);
-          if (bound != null && bound.value() == null)
+          if (bound != null && !ttl && bound.value() == null)
             throw new IllegalStateException("Updating rows have no first-bound state");
           byte[] encoded = bytes(binaryKeys.project(key));
           if (top1) {
@@ -394,10 +440,13 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
                     row,
                     encoded,
                     bytes(rowKeySerializer.toBinaryRow(rowKeySelector.getKey(row))),
-                    1));
+                    1,
+                    0));
           } else {
+            long scanOrder = 0;
             for (var entry : data.entries()) {
-              var value = entry.getValue();
+              var envelope = retained(entry.getValue());
+              var value = envelope == null ? null : envelope.getUserValue();
               if (value == null || value.f0 == null || value.f1 == null || value.f1 < 1)
                 throw new IllegalStateException("Invalid update rank tuple");
               var rowKey = rowKeySerializer.toBinaryRow(entry.getKey()).copy();
@@ -408,11 +457,16 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
               var sort = sortSerializer.toBinaryRow(sortSelector.getKey(value.f0)).copy();
               validateKey(sort, sortType);
               var group = GenericRowData.of(key, bytes(sort));
-              if (!inventory.add(3, group, value.f1))
+              // After partial expiry, Flink may leave gaps or write duplicate positions.
+              // Keep the original map iterator order within each tied position.
+              long position = ttl ? ((long) value.f1 << Integer.SIZE) | scanOrder++ : value.f1;
+              if (ttl && scanOrder > 0x1_0000_0000L)
+                throw new IllegalStateException("Too many update rank tuples in a partition");
+              if (!inventory.add(3, group, position))
                 throw new IllegalStateException("Duplicate update rank inner position");
               var output = new DataOutputSerializer(64);
-              tuple.serialize(Tuple2.of(rowKey, value.f0), output);
-              inventory.put(4, group, value.f1, output.getCopyOfBuffer());
+              tuple.serialize(Tuple3.of(rowKey, value.f0, envelope.getLastAccessTimestamp()), output);
+              inventory.put(4, group, position, output.getCopyOfBuffer());
               inventory.addOwner(group);
             }
           }
@@ -428,7 +482,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
               long next = 1;
               while (positions.hasNext()) {
                 long position = positions.next();
-                if (position != next++)
+                if (!ttl && position != next++)
                   throw new IllegalStateException("Nonconsecutive update rank inner positions");
                 if (!rows.hasNext()) throw new IllegalStateException("Missing update rank tuple");
                 var row = rows.next();
@@ -437,7 +491,8 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
                         row.f1,
                         encoded,
                         bytes(rowKeySerializer.toBinaryRow(row.f0)),
-                        Math.toIntExact(position)));
+                        Math.toIntExact(ttl ? position >>> Integer.SIZE : position),
+                        row.f2));
               }
               if (rows.hasNext()) throw new IllegalStateException("Unexpected update rank tuple");
             }
@@ -447,7 +502,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
     }
   }
 
-  private RowData transfer(RowData payload, byte[] key, byte[] rowKey, int inner) {
+  private RowData transfer(RowData payload, byte[] key, byte[] rowKey, int inner, long writtenAt) {
     int arity = rowType.getFieldCount();
     var row = new GenericRowData(arity + 5);
     for (int column = 0; column < arity; column++)
@@ -457,7 +512,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
     row.setField(arity, key);
     row.setField(arity + 1, rowKey);
     row.setField(arity + 2, inner);
-    row.setField(arity + 3, 0L);
+    row.setField(arity + 3, writtenAt);
     row.setField(arity + 4, payload.getRowKind().toByteValue());
     return row;
   }

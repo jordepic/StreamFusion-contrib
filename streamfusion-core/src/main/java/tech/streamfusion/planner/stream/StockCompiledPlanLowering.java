@@ -3779,7 +3779,7 @@ final class StockCompiledPlanLowering {
         || Boolean.parseBoolean(config.getString("table.exec.async-state.enabled", "false")))
       return stock;
     var ttl = (org.apache.flink.api.common.state.StateTtlConfig) FlinkPlanCompat.stateTtl(function);
-    if (updating && ttl.isEnabled()) {
+    if (updating && ttl.isEnabled() && (!keepStockConnectors || bound < 0)) {
       if (keepStockConnectors)
         recordFallback("Top-N: retains Flink's update-fast state and its TTL timestamps");
       return stock;
@@ -3836,7 +3836,8 @@ final class StockCompiledPlanLowering {
               inputType,
               top1,
               bound >= 0,
-              keys);
+              keys,
+              ttl.isEnabled());
     } else {
       contract =
           new tech.streamfusion.state.StockAppendTopNStateContract(
@@ -3881,6 +3882,7 @@ final class StockCompiledPlanLowering {
                 rowKeys == null ? null : FlinkKeyGroupUtils.stockKeyDescriptor(inputType, rowKeys),
                 FlinkKeyGroupUtils.stockKeyDescriptor(inputType, keys),
                 bound >= 0)
+            .withTiedRowKeyOrder(updating && ttl.isEnabled())
             .withStateMaxParallelism(maximum);
     connect(exchange, rank);
     bindings.put(rank, new StockBinding(stock.getId(), stockUids.get(stock.getId()), contract));

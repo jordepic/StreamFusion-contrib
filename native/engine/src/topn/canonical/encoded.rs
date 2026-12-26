@@ -8,7 +8,14 @@ const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub(super) enum Layout {
     Append,
     Update,
+    UpdateTtl,
     Retract,
+}
+
+impl Layout {
+    fn updating(self) -> bool {
+        matches!(self, Self::Update | Self::UpdateTtl)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -139,14 +146,14 @@ fn visit_buffer<'a>(
         return Err(invalid("unexpected retracting state"));
     }
     let mut scan = StateReader { rest: bytes };
-    let count = scan.count(if layout == Layout::Update { 20 } else { 16 })?;
+    let count = scan.count(if layout.updating() { 20 } else { 16 })?;
     let body = scan.rest;
     // Trailers carry per-row kinds; find them without constructing a partition or an offset index.
     for _ in 0..count {
         check_cancelled()?;
         scan.blob()?;
         scan.blob()?;
-        if layout == Layout::Update {
+        if layout.updating() {
             scan.blob()?;
         }
         scan.i64()?;
@@ -161,7 +168,13 @@ fn visit_buffer<'a>(
         None
     };
     let rank_end = bound(&mut scan)?;
-    let kinds = if layout == Layout::Update && !scan.rest.is_empty() {
+    let ranks = if layout == Layout::UpdateTtl && scan.rest.starts_with(b"UPRANK01") {
+        scan.take(8)?;
+        Some(scan.take(4 * count)?)
+    } else {
+        None
+    };
+    let kinds = if layout.updating() && !scan.rest.is_empty() {
         if scan.take(8)? != b"UPKIND01" {
             return Err(invalid("unknown update state trailer"));
         }
@@ -184,7 +197,7 @@ fn visit_buffer<'a>(
         check_cancelled()?;
         let sort = input.blob()?;
         let payload = input.blob()?;
-        let row_key = if layout == Layout::Update {
+        let row_key = if layout.updating() {
             Some(input.blob()?)
         } else {
             None
@@ -196,7 +209,11 @@ fn visit_buffer<'a>(
         if !(0..=3).contains(&tag) {
             return Err(invalid("invalid persisted row kind"));
         }
-        let number = if layout == Layout::Update {
+        let number = if let Some(ranks) = ranks {
+            i64::from(i32::from_le_bytes(
+                ranks[index * 4..index * 4 + 4].try_into().unwrap(),
+            ))
+        } else if layout.updating() {
             inner = if previous == Some(sort) {
                 inner
                     .checked_add(1)
@@ -359,21 +376,34 @@ pub(super) fn batch(
     columns.push(Arc::new(BinaryArray::from_iter_values(
         rows.iter().map(|row| row.key),
     )));
-    if layout == Layout::Update {
-        columns.push(Arc::new(BinaryArray::from_iter_values(
-            rows.iter().map(|row| row.row_key.unwrap_or(&[])),
-        )));
-        columns.push(Arc::new(Int32Array::from_iter_values(
-            rows.iter().map(|row| row.number as i32),
-        )));
+    if layout.updating() {
+        columns.push(Arc::new(BinaryArray::from_iter_values(rows.iter().map(
+            |row| {
+                if layout == Layout::UpdateTtl && row.tag == -1 {
+                    std::borrow::Cow::Owned(row.stamp.to_le_bytes().to_vec())
+                } else {
+                    std::borrow::Cow::Borrowed(row.row_key.unwrap_or(&[]))
+                }
+            },
+        ))));
+        columns
+            .push(Arc::new(Int32Array::from_iter_values(rows.iter().map(
+                |row| if row.tag == -1 { -1 } else { row.number as i32 },
+            ))));
     } else {
         columns.push(Arc::new(Int64Array::from_iter_values(
             rows.iter().map(|row| row.number),
         )));
     }
-    columns.push(Arc::new(Int64Array::from_iter_values(
-        rows.iter().map(|row| row.stamp),
-    )));
+    columns.push(Arc::new(Int64Array::from_iter_values(rows.iter().map(
+        |row| {
+            if layout == Layout::UpdateTtl && row.tag == -1 {
+                row.number
+            } else {
+                row.stamp
+            }
+        },
+    ))));
     columns.push(Arc::new(Int8Array::from_iter_values(
         rows.iter().map(|row| row.tag),
     )));
@@ -396,7 +426,7 @@ pub(super) fn batch(
         }
     } else {
         fields.push(Field::new("binary_key", DataType::Binary, false));
-        if layout == Layout::Update {
+        if layout.updating() {
             fields.push(Field::new("row_key", DataType::Binary, false));
             fields.push(Field::new("inner_rank", DataType::Int32, false));
         } else {
@@ -499,10 +529,16 @@ impl<F: FnMut(RecordBatch) -> Result<(), DataFusionError>> Emitter<'_, F> {
         &mut self,
         partitions: impl Iterator<Item = (&'a ByteKey, &'a UpdatableTopNPartition)>,
     ) -> Result<(), DataFusionError> {
+        let ttl = self.layout == Layout::UpdateTtl;
         let mut frame = self.frame();
         for (key, partition) in partitions {
             if let Some(bound) = partition.first_rank_end {
-                frame.push(Record::header(&key.0, -1, bound.value, -1))?;
+                let header = if ttl {
+                    Record::header(&key.0, bound.value, bound.written_at, -1)
+                } else {
+                    Record::header(&key.0, -1, bound.value, -1)
+                };
+                frame.push(header)?;
             }
             let mut previous = None;
             let mut inner = 0i32;
@@ -524,8 +560,12 @@ impl<F: FnMut(RecordBatch) -> Result<(), DataFusionError>> Emitter<'_, F> {
                     sort: None,
                     payload: Some(row.payload.row().data()),
                     row_key: Some(&row.row_key.0),
-                    number: i64::from(inner),
-                    stamp: 0,
+                    number: i64::from(if ttl && row.inner_rank > 0 {
+                        row.inner_rank
+                    } else {
+                        inner
+                    }),
+                    stamp: if ttl { row.ts_ms } else { 0 },
                     tag: row.stored_kind,
                 })?;
             }
