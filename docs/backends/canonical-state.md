@@ -185,10 +185,10 @@ lookup replays probes and watermarks from the released operator's queue before r
 Global LIMIT and ordered LIMIT use the released rank state, including append-only OFFSET. A
 processing-time OFFSET keeps the original First-N counter. COLLECT and COLLECT(DISTINCT) restore
 the released Flink data views in the columnar JVM aggregate.
-Update-fast Top-N with tuple state imports the original expiration timestamps for each retained
-row and any variable bound. It preserves Flink's stored tie positions through partial expiration.
-Floating-point order keys and update-fast Top-1 with TTL retain the Flink rank implementation,
-with the reason shown in EXPLAIN.
+Update-fast Top-N imports the original expiration timestamps for the Top-1 winner, each
+retained tuple and any variable bound. It preserves Flink's stored tie positions through
+partial expiration. Floating-point order keys retain the Flink rank implementation, with the
+reason shown in EXPLAIN.
 The path rejects in-flight channel state and unaligned checkpointing. StreamFusion writes its own
 regular checkpoints after the handoff.
 

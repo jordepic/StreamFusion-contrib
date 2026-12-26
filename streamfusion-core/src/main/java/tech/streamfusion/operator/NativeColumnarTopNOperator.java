@@ -266,9 +266,7 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
   }
 
   private boolean usesStockTtlCache() {
-    return updateFast()
-        && stateTtlMillis > 0
-        && (firstBound || hasStockStateContract() && limit > 1);
+    return updateFast() && stateTtlMillis > 0 && (firstBound || hasStockStateContract());
   }
 
   private void flushStockTtlCache() {

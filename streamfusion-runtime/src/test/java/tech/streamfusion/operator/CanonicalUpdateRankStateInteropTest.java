@@ -33,6 +33,7 @@ import org.apache.flink.table.planner.codegen.sort.ComparatorCodeGenerator;
 import org.apache.flink.table.planner.plan.nodes.exec.spec.SortSpec;
 import org.apache.flink.table.planner.plan.utils.KeySelectorUtil;
 import org.apache.flink.table.runtime.operators.rank.ConstantRankRange;
+import org.apache.flink.table.runtime.operators.rank.FastTop1Function;
 import org.apache.flink.table.runtime.operators.rank.RankType;
 import org.apache.flink.table.runtime.operators.rank.UpdatableTopNFunction;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
@@ -571,6 +572,78 @@ class CanonicalUpdateRankStateInteropTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void importedFastTop1DoesNotRefreshOnMissAndCheckpointsRefreshLiveWinners(boolean persistent)
+      throws Exception {
+    long ttl = 1000;
+    long handle = create(persistent, true, 1, 1 << 24, 5500, new byte[0][], ttl);
+    var contract =
+        new StockUpdatingTopNStateContract(
+            new RowDataSerializer(KEY), selector(0), selector(0, 2), selector(1),
+            KEY, INPUT, true, false, new int[] {0}, true);
+    try (var stock = harness(true, true, true, true, ttl, true);
+        var oracle = harness(true, true, true, true, ttl, true);
+        var projection = harness(false, true, true, true)) {
+      stock.open();
+      stock.setStateTtlProcessingTime(5000);
+      stock.processElement(new StreamRecord<>(GenericRowData.of(1L, 10L, 7L)));
+      var checkpoint = stock.snapshot(1, 5000);
+      try {
+        oracle.setStateTtlProcessingTime(5500);
+        oracle.initializeState(checkpoint);
+        oracle.open();
+        projection.initializeState(checkpoint);
+        projection.open();
+        Native.enableTopNTtlCache(
+            handle, persistent, new RankPartitionCache(1, 1, 1, ttl, null));
+        contract.importState(backend(projection), handle, persistent);
+
+        var worse = GenericRowData.of(1L, 20L, 8L);
+        oracle.processElement(new StreamRecord<>(worse));
+        assertTrue(oracle.getOutput().isEmpty());
+        assertTrue(push(handle, persistent, java.util.List.of(worse), 5500).isEmpty());
+        Native.flushTopNTtlCache(handle, persistent, 5750);
+        assertWinner(handle, persistent, 7, 5000);
+
+        oracle.setStateTtlProcessingTime(6000);
+        oracle.processElement(new StreamRecord<>(worse));
+        var expected =
+            oracle.extractOutputValues().stream()
+                .map(CanonicalUpdateRankStateInteropTest::value)
+                .collect(java.util.stream.Collectors.toList());
+        assertEquals(java.util.List.of("0:1:20:8:1"), expected);
+        assertEquals(expected, push(handle, persistent, java.util.List.of(worse), 6000));
+        assertEquals(
+            java.util.List.of("1:1:20:8:1", "2:1:5:9:1"),
+            push(handle, persistent, java.util.List.of(GenericRowData.of(1L, 5L, 9L)), 6250));
+        Native.flushTopNTtlCache(handle, persistent, 6500);
+        assertWinner(handle, persistent, 9, 6500);
+        Native.flushTopNTtlCache(handle, persistent, 6750);
+        assertWinner(handle, persistent, 9, 6750);
+        assertEquals(
+            java.util.List.of("0:2:15:10:1"),
+            push(handle, persistent, java.util.List.of(GenericRowData.of(2L, 15L, 10L)), 6900));
+        assertWinner(handle, persistent, 9, 6900);
+      } finally {
+        checkpoint.discardState();
+      }
+    } finally {
+      close(handle, persistent);
+    }
+  }
+
+  private static void assertWinner(long handle, boolean persistent, long id, long time) {
+    var winners = new java.util.ArrayList<Long>();
+    visitNative(handle, persistent, root -> {
+      for (int row = 0; row < root.getRowCount(); row++) {
+        winners.add((Long) root.getVector(2).getObject(row));
+        assertEquals(time, root.getVector(INPUT.getFieldCount() + 3).getObject(row));
+      }
+    });
+    assertEquals(java.util.List.of(id), winners);
+  }
+
   private static int size(MapState<RowData, Tuple2<RowData, Integer>> rows) throws Exception {
     int count = 0;
     for (var ignored : rows.entries()) count++;
@@ -839,6 +912,12 @@ class CanonicalUpdateRankStateInteropTest {
 
   private static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> harness(
       boolean stock, boolean rocks, boolean before, boolean projected, long ttlMillis) throws Exception {
+    return harness(stock, rocks, before, projected, ttlMillis, false);
+  }
+
+  private static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> harness(
+      boolean stock, boolean rocks, boolean before, boolean projected, long ttlMillis, boolean top1)
+      throws Exception {
     OneInputStreamOperator<RowData, RowData> operator = new Projection();
     if (stock) {
       var type = InternalTypeInfo.<RowData>of(INPUT);
@@ -849,22 +928,15 @@ class CanonicalUpdateRankStateInteropTest {
               "CanonicalUpdatingRankComparator",
               KEY,
               SortSpec.builder().addField(0, true, false).build());
-      var function =
-          new UpdatableTopNFunction(
-              StateConfigUtil.createTtlConfig(ttlMillis),
-              type,
-              KeySelectorUtil.getRowDataSelector(
-                  CanonicalUpdateRankStateInteropTest.class.getClassLoader(),
-                  new int[] {0, 2},
-                  type),
-              comparator,
-              KeySelectorUtil.getRowDataSelector(
-                  CanonicalUpdateRankStateInteropTest.class.getClassLoader(), new int[] {1}, type),
-              RankType.ROW_NUMBER,
-              new ConstantRankRange(1, 3),
-              before,
-              projected,
-              10000);
+      var sortKey = selector(1);
+      var ttl = StateConfigUtil.createTtlConfig(ttlMillis);
+      var function = top1
+          ? new FastTop1Function(
+              ttl, type, comparator, sortKey, RankType.ROW_NUMBER,
+              new ConstantRankRange(1, 1), before, projected, 10000)
+          : new UpdatableTopNFunction(
+              ttl, type, selector(0, 2), comparator, sortKey, RankType.ROW_NUMBER,
+              new ConstantRankRange(1, 3), before, projected, 10000);
       var process = new KeyedProcessOperator<RowData, RowData, RowData>(function);
       function.setKeyContext(process);
       operator = process;

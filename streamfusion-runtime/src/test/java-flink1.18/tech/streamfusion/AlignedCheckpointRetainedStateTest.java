@@ -20,35 +20,23 @@ class AlignedCheckpointRetainedStateTest {
   @TempDir Path directory;
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
+  @ValueSource(strings = {"FLOAT", "DOUBLE"})
   @Timeout(value = 3, unit = TimeUnit.MINUTES)
-  void rankKeepsItsReleasedStateWhenNativeImportIsUnavailable(boolean updating) throws Exception {
+  void floatingRankKeepsItsReleasedComparatorAndState(String type) throws Exception {
     var append = new CanonicalAppendTopNJobTest();
     append.directory = directory;
-    var update = new CanonicalUpdateTopNJobTest();
-    update.directory = directory;
     for (String stage : new String[] {"baseline", "switched"}) {
-      var root =
-          updating
-              ? update.prepare(stage, "two-sort-top1", "continue")
-              : append.prepare(stage, "rank", "continue");
+      var root = append.prepare(stage, "rank", "continue");
       Files.createFile(root.resolve("stock-managed-state"));
       Files.writeString(root.resolve("native-absent-operators"), "NativeColumnarTopN");
-      if (updating) {
-        Files.writeString(root.resolve("state-ttl"), "1 h");
-        Files.writeString(root.resolve("native-operator"), "NativeColumnarGroupAgg");
-        Files.writeString(root.resolve("native-input-families"), "GroupAgg");
-        Files.writeString(root.resolve("expected-fallback"), "update-fast state and its TTL");
-      } else {
-        Files.writeString(root.resolve("native-operator"), "NativeCalc");
-        Files.writeString(root.resolve("native-input-families"), "NativeCalcOperator");
-        Files.writeString(root.resolve("expected-fallback"), "floating-point sort comparator");
-        Files.writeString(
-            root.resolve("query.sql"),
-            "INSERT INTO output_table SELECT k,v+1,rn FROM (SELECT k,v,ROW_NUMBER() OVER"
-                + " (PARTITION BY k ORDER BY CAST(v AS DOUBLE) NULLS FIRST) AS rn"
-                + " FROM input_table) WHERE rn<=3");
-      }
+      Files.writeString(root.resolve("native-operator"), "NativeCalc");
+      Files.writeString(root.resolve("native-input-families"), "NativeCalcOperator");
+      Files.writeString(root.resolve("expected-fallback"), "floating-point sort comparator");
+      Files.writeString(
+          root.resolve("query.sql"),
+          "INSERT INTO output_table SELECT k,v+1,rn FROM (SELECT k,v,ROW_NUMBER() OVER"
+              + " (PARTITION BY k ORDER BY CAST(v AS " + type + ") NULLS FIRST) AS rn"
+              + " FROM input_table) WHERE rn<=3");
     }
     var switched = directory.resolve("switched");
     CanonicalJobRunner.configureStockCheckpoint(switched, true);
@@ -62,13 +50,13 @@ class AlignedCheckpointRetainedStateTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  @CsvSource({"fixed,false", "fixed,true", "variable,false", "variable,true", "top1,false", "top1,true"})
   @Timeout(value = 3, unit = TimeUnit.MINUTES)
-  void updateRankImportsItsTtlState(boolean variable, boolean incremental) throws Exception {
+  void updateRankImportsItsTtlState(String variant, boolean incremental) throws Exception {
     var update = new CanonicalUpdateTopNJobTest();
     update.directory = directory;
     for (String stage : new String[] {"baseline", "switched"}) {
-      var root = update.prepare(stage, "two-sort", "continue");
+      var root = update.prepare(stage, "top1".equals(variant) ? "two-sort-top1" : "two-sort", "continue");
       Files.writeString(root.resolve("state-ttl"), "1 h");
       Files.writeString(root.resolve("native-operator"), "NativeColumnarTopN");
       Files.writeString(
@@ -76,7 +64,8 @@ class AlignedCheckpointRetainedStateTest {
           "INSERT INTO output_table SELECT k,v,rn FROM (SELECT *,ROW_NUMBER() OVER"
               + " (PARTITION BY k ORDER BY c DESC,v ASC NULLS FIRST) AS rn FROM"
               + " (SELECT k,v,COUNT(*) AS c,COALESCE(MOD(ABS(k),3)+1,2) AS b"
-              + " FROM input_table GROUP BY k,v)) WHERE rn<=" + (variable ? "b" : "3"));
+              + " FROM input_table GROUP BY k,v)) WHERE rn<="
+              + ("variable".equals(variant) ? "b" : "top1".equals(variant) ? "1" : "3"));
     }
     var switched = directory.resolve("switched");
     CanonicalJobRunner.configureStockCheckpoint(switched, incremental);

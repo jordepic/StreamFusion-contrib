@@ -17,6 +17,7 @@ pub(super) struct CachedPartition {
 pub(super) struct UpdateCache {
     policy: GlobalRef,
     serialized_order: bool,
+    fast_top1: bool,
     heap_order: Option<HeapOrder>,
     pub(super) partitions: HashMap<i64, CachedPartition>,
     pub(super) bytes: usize,
@@ -27,10 +28,12 @@ impl UpdateCache {
         policy: GlobalRef,
         serialized_order: bool,
         heap_order: Option<GlobalRef>,
+        fast_top1: bool,
     ) -> Self {
         Self {
             policy,
             serialized_order,
+            fast_top1,
             heap_order: heap_order.map(HeapOrder),
             partitions: HashMap::default(),
             bytes: 0,
@@ -69,6 +72,47 @@ impl UpdateCache {
             env.call_method(self.policy.as_obj(), "liveTokens", "()[J", &[])?
                 .l()
         })
+    }
+
+    pub(super) fn winner_action(
+        &mut self,
+        key: &[u8],
+        winner: Option<UpdatableRow>,
+        groups: &mut impl KeyedStateStore<UpdatableTopNPartition>,
+        stamp: i64,
+        delta: &mut isize,
+        cache_delta: &mut isize,
+        track: bool,
+    ) -> Result<Option<i64>, DataFusionError> {
+        let actions = self.policy_result(|env| {
+            let key = env.byte_array_from_slice(key)?;
+            env.call_method(
+                self.policy.as_obj(),
+                "winner",
+                "([BZ)[J",
+                &[JValue::Object(&key), JValue::Bool(winner.is_some() as u8)],
+            )?
+            .l()
+        })?;
+        self.prepare_evictions(&actions, groups)?;
+        for &evicted in &actions[2..] {
+            self.remove(evicted, groups, stamp, delta, cache_delta, track)?;
+        }
+        let token = actions[0];
+        if let Some(winner) = winner {
+            let mut partition = CachedPartition {
+                key: ByteKey::from(key),
+                working: UpdatableTopNPartition::default(),
+                shadowed: Vec::new(),
+                key_edits: Vec::new(),
+            };
+            partition.working.push(winner);
+            if track {
+                *cache_delta += partition.bytes() as isize;
+            }
+            self.partitions.insert(token, partition);
+        }
+        Ok((token != 0).then_some(token))
     }
 
     fn policy_result(
@@ -130,11 +174,11 @@ impl UpdateCache {
             if track {
                 *cache_delta -= removed.bytes() as isize;
             }
-            let publish_rows = signed_token > 0 && removed.is_dirty();
+            let publish_rows = signed_token > 0 && (self.fast_top1 || removed.is_dirty());
             removed.save_heap_order(self.heap_order.as_ref(), token, stamp, publish_rows, true)?;
             if publish_rows {
                 let durable = durable_partition(groups, &removed.key, delta, track);
-                removed.publish(durable, stamp, delta, track);
+                removed.publish(durable, stamp, delta, track, self.fast_top1);
             }
         }
         Ok(())
@@ -228,7 +272,7 @@ impl UpdateCache {
             .into_iter()
             .filter(|token| {
                 self.partitions.get(token).is_some_and(|partition| {
-                    partition.is_dirty() || !partition.key_edits.is_empty()
+                    self.fast_top1 || partition.is_dirty() || !partition.key_edits.is_empty()
                 })
             })
             .collect();
@@ -250,7 +294,7 @@ impl UpdateCache {
                     delta -= edits as isize;
                 }
                 partition.save_heap_order(self.heap_order.as_ref(), token, stamp, true, false)?;
-                partition.publish(durable, stamp, &mut delta, track);
+                partition.publish(durable, stamp, &mut delta, track, self.fast_top1);
             }
             groups.end_bundle()?;
         }
@@ -396,12 +440,19 @@ impl CachedPartition {
         stamp: i64,
         delta: &mut isize,
         track: bool,
+        fast_top1: bool,
     ) {
+        if fast_top1 {
+            if track {
+                *delta -= durable.iter().map(updatable_entry_bytes).sum::<usize>() as isize;
+            }
+            durable.clear();
+        }
         for row in self
             .working
             .iter_mut()
             .chain(&mut self.shadowed)
-            .filter(|row| row.dirty)
+            .filter(|row| fast_top1 || row.dirty)
         {
             row.dirty = false;
             let mut saved = row.clone();

@@ -73,4 +73,25 @@ public final class RankPartitionCache {
     removed.clear();
     return tokens.build().toArray();
   }
+
+  // FastTop1Function populates its cache only when a row wins, and each new winner
+  // resets Guava's expiration time for that partition.
+  long[] winner(byte[] key, boolean replace) {
+    var probe = new BinaryRowData(keyArity);
+    probe.pointTo(MemorySegmentFactory.wrap(key), 0, key.length);
+    Long token;
+    if (replace) {
+      token = nextToken;
+      nextToken = Math.incrementExact(nextToken);
+      partitions.put(probe, token);
+    } else {
+      token = partitions.get(probe);
+    }
+    long[] actions = new long[2 + removed.size()];
+    actions[0] = token == null ? 0 : token;
+    actions[1] = removed.size();
+    for (int index = 0; index < removed.size(); index++) actions[index + 2] = removed.get(index);
+    removed.clear();
+    return actions;
+  }
 }

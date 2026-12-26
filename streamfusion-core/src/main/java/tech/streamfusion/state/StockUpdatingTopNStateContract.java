@@ -121,8 +121,6 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
     this.partitionColumns = partitionColumns.clone();
     if (top1 && variable)
       throw new IllegalArgumentException("Variable rank requires updating tuple state");
-    if (ttl && top1)
-      throw new IllegalArgumentException("Update rank TTL transfer requires tuple state");
     this.ttl = ttl;
     this.variable = variable;
     this.keys = keys;
@@ -205,7 +203,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
 
   private StockValueState<RowData> winner(CheckpointableKeyedStateBackend<RowData> backend)
       throws Exception {
-    return new StockValueState<>(backend, "Top1-Rank-State", new RowDataSerializer(rowType), false);
+    return new StockValueState<>(backend, "Top1-Rank-State", new RowDataSerializer(rowType), ttl);
   }
 
   private StockValueState<Long> bound(CheckpointableKeyedStateBackend<RowData> backend)
@@ -276,7 +274,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
                 if (top1) {
                   if (winner.value() != null || row.getInt(arity + 2) != 1)
                     throw new IllegalStateException("Duplicate or invalid update Top-1 winner");
-                  winner.update(payload, 0);
+                  winner.update(payload, writtenAt);
                 } else {
                   RowData rowKey = binary(row.getBinary(arity + 1), rowKeyType.getFieldCount());
                   validateKey(rowKey, rowKeyType);
@@ -441,7 +439,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
                     encoded,
                     bytes(rowKeySerializer.toBinaryRow(rowKeySelector.getKey(row))),
                     1,
-                    0));
+                    value.getLastAccessTimestamp()));
           } else {
             long scanOrder = 0;
             for (var entry : data.entries()) {

@@ -3609,14 +3609,12 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         serialized_order: bool,
         heap_order: Option<jni::objects::GlobalRef>,
     ) {
-        assert!(
-            self.ttl_ms > 0
-                && (self.first_bound || self.rank_end_column.is_none() && self.limit > 1)
-        );
+        assert!(self.ttl_ms > 0 && (self.first_bound || self.rank_end_column.is_none()));
         self.ttl_cache = Some(update_cache::UpdateCache::new(
             policy,
             serialized_order,
             heap_order,
+            self.rank_end_column.is_none() && self.limit == 1,
         ));
     }
 
@@ -3724,12 +3722,12 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             .is_some_and(update_cache::UpdateCache::tracks_heap_order);
         let mut touched_heap_keys = HashSet::default();
         let mut actions = match self.ttl_cache.as_ref() {
-            Some(cache) => {
+            Some(cache) if !top1 => {
                 let actions = cache.plan(&mut parts, batch.num_rows())?;
                 cache.prepare_evictions(&actions, groups)?;
                 actions.into_iter()
             }
-            None => Vec::new().into_iter(),
+            _ => Vec::new().into_iter(),
         };
         // Partitions already pruned by this call (see the append-only push).
         let mut pruned: HashSet<ByteKey> = HashSet::default();
@@ -3762,6 +3760,63 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             }
             let key_row = keys.row(row);
             let part = parts.encode(row);
+            if top1 {
+                if let Some(cache) = self.ttl_cache.as_mut() {
+                    let token = cache.winner_action(
+                        part,
+                        None,
+                        groups,
+                        stamp,
+                        &mut delta,
+                        &mut cache_delta,
+                        track,
+                    )?;
+                    let previous = token
+                        .and_then(|token| cache.partitions[&token].working.first())
+                        .or_else(|| {
+                            groups
+                                .get(part)
+                                .and_then(|partition| partition.first())
+                                .filter(|winner| !ttl.expired(winner.ts_ms))
+                        });
+                    if previous.is_some_and(|winner| key_row >= winner.sort.row()) {
+                        continue;
+                    }
+                    let old = previous.map(|winner| Arc::clone(&winner.payload));
+                    let payload = Arc::new(payloads.row(row).owned());
+                    cache.winner_action(
+                        part,
+                        Some(UpdatableRow {
+                            sort: key_row.owned(),
+                            payload: Arc::clone(&payload),
+                            row_key: ByteKey::from(row_keys.encode(row)),
+                            stored_kind: input_kinds.map_or(0, |kinds| kinds.value(row)),
+                            ts_ms: stamp,
+                            inner_rank: 1,
+                            dirty: false,
+                        }),
+                        groups,
+                        stamp,
+                        &mut delta,
+                        &mut cache_delta,
+                        track,
+                    )?;
+                    let kind = if let Some(old) = old {
+                        if self.generate_update_before {
+                            out_rows.push(old);
+                            out_kinds.push(1);
+                            out_ranks.push(1);
+                        }
+                        2
+                    } else {
+                        0
+                    };
+                    out_rows.push(payload);
+                    out_kinds.push(kind);
+                    out_ranks.push(1);
+                    continue;
+                }
+            }
             let cache_token = if let Some(cache) = self.ttl_cache.as_mut() {
                 let token = actions.next().expect("active Top-N cache token");
                 let removed = actions.next().expect("Top-N cache eviction count");

@@ -3740,7 +3740,8 @@ final class StockCompiledPlanLowering {
                 inputType.getTypeAt(index).is(LogicalTypeRoot.FLOAT)
                     || inputType.getTypeAt(index).is(LogicalTypeRoot.DOUBLE))) {
       if (keepStockConnectors)
-        recordFallback("Top-N: retains Flink's floating-point sort comparator and saved state");
+        recordFallback(
+            "Top-N: retains Flink's floating-point sort comparator and saved state (NaN compares equal to numbers)");
       return stock;
     }
     if ((!keepStockConnectors && sort.getFieldSize() < 1)
@@ -3779,11 +3780,7 @@ final class StockCompiledPlanLowering {
         || Boolean.parseBoolean(config.getString("table.exec.async-state.enabled", "false")))
       return stock;
     var ttl = (org.apache.flink.api.common.state.StateTtlConfig) FlinkPlanCompat.stateTtl(function);
-    if (updating && ttl.isEnabled() && (!keepStockConnectors || !updateFunction || limit == 1)) {
-      if (keepStockConnectors)
-        recordFallback("Top-N: retains Flink's update-fast state and its TTL timestamps");
-      return stock;
-    }
+    if (updating && ttl.isEnabled() && !keepStockConnectors) return stock;
     config.setString(
         "table.exec.state.ttl", (ttl.isEnabled() ? FlinkPlanCompat.ttlMillis(ttl) : 0) + " ms");
     if (!(original.getStateKeySelector()
@@ -3882,7 +3879,7 @@ final class StockCompiledPlanLowering {
                 rowKeys == null ? null : FlinkKeyGroupUtils.stockKeyDescriptor(inputType, rowKeys),
                 FlinkKeyGroupUtils.stockKeyDescriptor(inputType, keys),
                 bound >= 0)
-            .withTiedRowKeyOrder(updating && ttl.isEnabled())
+            .withTiedRowKeyOrder(updateFunction && ttl.isEnabled())
             .withStateMaxParallelism(maximum);
     connect(exchange, rank);
     bindings.put(rank, new StockBinding(stock.getId(), stockUids.get(stock.getId()), contract));
