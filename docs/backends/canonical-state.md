@@ -156,6 +156,27 @@ available on the host, shared spool/routing controls, nested retained payloads a
 DISTINCT captures. Rust did not change in this cohort, so its already-qualified native build and
 tests were reused. Benchmarking remains deferred; exact-head hosted checks still gate any merge.
 
+## Flink 1.18 aligned checkpoint handoff
+
+The branch goal is a one-way handoff from a retained stock Flink 1.18.1 RocksDB checkpoint,
+including Paimon and MaxCompute source positions and pending sink commits. The deployed job
+graph must keep its vertex and operator identities, chain membership, parallelism, resources and
+partitioning. Row/Arrow conversion belongs inside the existing source and sink operators.
+Qualification requires accelerated continuation and a subsequent StreamFusion checkpoint restore
+with the same committed results as stock Flink.
+
+The internal `streamfusion.flink118.aligned-checkpoint-import` option is off by default. The
+planner compares the deployed candidate job graph against stock and explains why it runs the
+Flink plan if vertex or operator identities, task boundaries, or state bindings differ. The
+restore component reads the checkpoint's original identities and rejects in-flight channel state.
+It uses Flink's RocksDB reader and the original key serializer to open full and incremental
+checkpoints for bound state layouts. Both kinds of stock snapshots are exercised by a First-N
+component test that continues natively and then restores a StreamFusion checkpoint.
+
+Boundary fusion and cross-engine connector and operator qualification are still pending. The
+internal option does not yet provide a graph-preserving accelerated handoff for production
+Flink SQL jobs.
+
 ## Streaming stock-state capture
 
 Backend ownership covers both the keyed canonical reader and the managed operator-state future.
@@ -188,8 +209,8 @@ native candidate rows survived. A released-framework control injects an asynchro
 write failure and verifies that explicit cancellation releases the remaining operator lease before
 closure can finish.
 
-Canonical conversion runs only when Flink requests a canonical savepoint. Ordinary checkpoints and
-native-format savepoints retain their existing native recovery path. Both supported Flink lines
+Canonical export runs only when Flink requests a canonical savepoint. StreamFusion checkpoints and
+native-format savepoints use native recovery. Both supported Flink lines
 use the released `SavepointSnapshotStrategy` and `FullSnapshotAsyncWriter`; StreamFusion supplies
 the stock serializer metadata and snapshot entries.
 

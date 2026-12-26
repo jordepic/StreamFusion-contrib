@@ -28,7 +28,9 @@ public final class CanonicalStateBackendFactory implements StateBackendFactory<S
         return backend;
       }
       return new CanonicalStateBackend(
-          backend, CanonicalStateBackend.readContracts(delegated, classLoader));
+          backend,
+          CanonicalStateBackend.readContracts(delegated, classLoader),
+          CanonicalStateBackend.alignedRocksDBImport(delegated));
     } catch (Exception failure) {
       throw new java.io.IOException("Cannot construct canonical state backend", failure);
     }

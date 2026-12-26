@@ -7,6 +7,16 @@ import org.apache.flink.runtime.jobgraph.OperatorID;
 public final class CheckpointMetadataCompat {
   private CheckpointMetadataCompat() {}
 
+  public static boolean supportsAlignedRocksDBImport() {
+    return false;
+  }
+
+  public static String alignedCheckpointGraphDifference(
+      org.apache.flink.runtime.jobgraph.JobGraph stock,
+      org.apache.flink.runtime.jobgraph.JobGraph accelerated) {
+    throw new UnsupportedOperationException("Aligned RocksDB checkpoint import requires Flink 1.18");
+  }
+
   public static void resetStorage(
       org.apache.flink.streaming.api.environment.StreamExecutionEnvironment environment,
       org.apache.flink.configuration.Configuration config) {}

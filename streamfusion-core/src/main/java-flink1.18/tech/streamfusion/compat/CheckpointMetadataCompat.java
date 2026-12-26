@@ -9,6 +9,16 @@ public final class CheckpointMetadataCompat {
 
   private static final String CHECKPOINT_DIRECTORY = "streamfusion.canonical.checkpoint-directory";
 
+  public static boolean supportsAlignedRocksDBImport() {
+    return true;
+  }
+
+  public static String alignedCheckpointGraphDifference(
+      org.apache.flink.runtime.jobgraph.JobGraph stock,
+      org.apache.flink.runtime.jobgraph.JobGraph accelerated) {
+    return AlignedCheckpointJobGraph.difference(stock, accelerated);
+  }
+
   public static void resetStorage(
       org.apache.flink.streaming.api.environment.StreamExecutionEnvironment environment,
       org.apache.flink.configuration.Configuration config) {
@@ -39,7 +49,9 @@ public final class CheckpointMetadataCompat {
     if (storage != null) {
       checkpoint.setCheckpointStorage(
           new tech.streamfusion.state.CanonicalCheckpointStorage(
-              tech.streamfusion.state.CanonicalCheckpointStorage.unwrap(storage), projection));
+              tech.streamfusion.state.CanonicalCheckpointStorage.unwrap(storage),
+              projection,
+              tech.streamfusion.state.CanonicalStateBackend.alignedRocksDBImport(config)));
       // The 1.18 executor configures this again after planning. Keep its materialized
       // provider rather than replacing our wrapper from the directory option.
       config

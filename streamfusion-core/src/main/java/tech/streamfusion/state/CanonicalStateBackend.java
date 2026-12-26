@@ -15,16 +15,23 @@ import org.apache.flink.util.InstantiationUtil;
 import tech.streamfusion.compat.FlinkStateBackendCompat;
 import tech.streamfusion.compat.KeyedBackendContext;
 
-/** Imports stock savepoint handles without changing the native runtime key serializer. */
+/** Imports stock keyed state without changing the native runtime key serializer. */
 public final class CanonicalStateBackend extends FlinkStateBackendCompat {
   private static final long serialVersionUID = 1L;
   static final String CONTRACTS = "streamfusion.canonical.state-contracts";
   static final String DELEGATE = "streamfusion.canonical.delegate-backend";
   private final Map<String, BoundContract> contracts;
+  private final boolean alignedRocksDBImport;
 
   CanonicalStateBackend(StateBackend delegate, Map<String, BoundContract> contracts) {
+    this(delegate, contracts, false);
+  }
+
+  CanonicalStateBackend(
+      StateBackend delegate, Map<String, BoundContract> contracts, boolean alignedRocksDBImport) {
     super(delegate);
     this.contracts = Map.copyOf(contracts);
+    this.alignedRocksDBImport = alignedRocksDBImport;
   }
 
   public static StateBackend unwrap(StateBackend backend) {
@@ -81,10 +88,17 @@ public final class CanonicalStateBackend extends FlinkStateBackendCompat {
         FlinkStateBackendCompat.explicitStateBackend(
             environment,
             new CanonicalStateBackend(
-                unwrap(FlinkStateBackendCompat.explicitStateBackend(environment)), contracts));
+                unwrap(FlinkStateBackendCompat.explicitStateBackend(environment)),
+                contracts,
+                alignedRocksDBImport(pipeline)));
     } catch (Exception failure) {
       throw new IllegalStateException("Cannot configure canonical savepoint import", failure);
     }
+  }
+
+  public static boolean alignedRocksDBImport(Configuration config) {
+    return tech.streamfusion.compat.CheckpointMetadataCompat.supportsAlignedRocksDBImport()
+        && config.get(AlignedRocksDBCheckpoint.ENABLED);
   }
 
   @SuppressWarnings("unchecked")
@@ -121,11 +135,14 @@ public final class CanonicalStateBackend extends FlinkStateBackendCompat {
     if (contract == null) return context.delegateFactory().apply(context.stateHandles());
     List<KeyedStateHandle> stockHandles = new ArrayList<>();
     for (KeyedStateHandle handle : context.stateHandles()) {
-      if (handle instanceof SavepointKeyedStateHandle) stockHandles.add(handle);
+      if (handle instanceof SavepointKeyedStateHandle
+          || alignedRocksDBImport && AlignedRocksDBCheckpoint.stockKeyedState(handle)) {
+        stockHandles.add(handle);
+      }
     }
     if (!stockHandles.isEmpty() && stockHandles.size() != context.stateHandles().size()) {
       throw new IllegalStateException(
-          "restore mixes stock canonical and native checkpoint handles");
+          "restore mixes stock and native keyed-state handles for " + context.operatorIdentifier());
     }
     var serializer = contract.keySerializer();
     CanonicalProjection projection =

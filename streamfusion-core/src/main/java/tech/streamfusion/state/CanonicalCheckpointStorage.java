@@ -33,11 +33,20 @@ public final class CanonicalCheckpointStorage implements CheckpointStorage {
   private static final long serialVersionUID = 1L;
   private final CheckpointStorage delegate;
   private final OperatorIdentityProjection identities;
+  private final boolean alignedRocksDBImport;
 
   public CanonicalCheckpointStorage(
       CheckpointStorage delegate, OperatorIdentityProjection identities) {
+    this(delegate, identities, false);
+  }
+
+  public CanonicalCheckpointStorage(
+      CheckpointStorage delegate,
+      OperatorIdentityProjection identities,
+      boolean alignedRocksDBImport) {
     this.delegate = delegate;
     this.identities = identities;
+    this.alignedRocksDBImport = alignedRocksDBImport;
   }
 
   public static CheckpointStorage unwrap(CheckpointStorage storage) {
@@ -83,6 +92,14 @@ public final class CanonicalCheckpointStorage implements CheckpointStorage {
             new DataInputStream(new ByteArrayInputStream(bytes)),
             Thread.currentThread().getContextClassLoader(),
             pointer);
+    if (!exporting
+        && alignedRocksDBImport
+        && metadata.getCheckpointProperties() != null
+        && !metadata.getCheckpointProperties().isSavepoint()) {
+      AlignedRocksDBCheckpoint.validate(metadata);
+      // Checkpoint restore uses the actual stock operator IDs. Only savepoints project IDs.
+      return bytes;
+    }
     var projected =
         exporting ? identities.exportMetadata(metadata) : identities.importMetadata(metadata);
     if (projected == metadata) return bytes;

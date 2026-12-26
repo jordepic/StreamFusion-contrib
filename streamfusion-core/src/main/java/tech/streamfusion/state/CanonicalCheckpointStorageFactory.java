@@ -93,7 +93,8 @@ public final class CanonicalCheckpointStorageFactory
           InstantiationUtil.deserializeObject(
               Base64.getDecoder().decode(delegated.getString(IDENTITIES, "")),
               OperatorIdentityProjection.class.getClassLoader());
-      return new CanonicalCheckpointStorage(provider, projection);
+      return new CanonicalCheckpointStorage(
+          provider, projection, CanonicalStateBackend.alignedRocksDBImport(delegated));
     } catch (Exception failure) {
       throw new IllegalConfigurationException(
           "Cannot project canonical checkpoint metadata", failure);
