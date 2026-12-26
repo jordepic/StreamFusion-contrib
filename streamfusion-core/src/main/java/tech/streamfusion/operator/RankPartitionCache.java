@@ -25,10 +25,11 @@ public final class RankPartitionCache {
   private final List<Long> removed = new ArrayList<>();
   private long nextToken = 1;
 
-  RankPartitionCache(int keyArity, long cacheSize, long ttlMillis, RankRowKeyOrder rowKeyOrder) {
+  RankPartitionCache(
+      int keyArity, long cacheSize, long defaultRankEnd, long ttlMillis, RankRowKeyOrder rowKeyOrder) {
     this.keyArity = keyArity;
     this.rowKeyOrder = rowKeyOrder;
-    int maxPartitions = Math.max(1, (int) (cacheSize / 100));
+    int maxPartitions = Math.max(1, (int) (cacheSize / defaultRankEnd));
     BiConsumer<Long, Boolean> onRemoval =
         (token, sizeEviction) -> removed.add(sizeEviction ? token : -token);
     partitions = FlinkRankCache.create(maxPartitions, ttlMillis, onRemoval);

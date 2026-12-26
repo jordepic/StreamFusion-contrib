@@ -3779,7 +3779,7 @@ final class StockCompiledPlanLowering {
         || Boolean.parseBoolean(config.getString("table.exec.async-state.enabled", "false")))
       return stock;
     var ttl = (org.apache.flink.api.common.state.StateTtlConfig) FlinkPlanCompat.stateTtl(function);
-    if (updating && ttl.isEnabled() && (!keepStockConnectors || bound < 0)) {
+    if (updating && ttl.isEnabled() && (!keepStockConnectors || !updateFunction || limit == 1)) {
       if (keepStockConnectors)
         recordFallback("Top-N: retains Flink's update-fast state and its TTL timestamps");
       return stock;

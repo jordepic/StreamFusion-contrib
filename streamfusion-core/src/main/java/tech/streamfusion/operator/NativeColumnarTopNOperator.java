@@ -266,7 +266,9 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
   }
 
   private boolean usesStockTtlCache() {
-    return firstBound && updateFast() && stateTtlMillis > 0;
+    return updateFast()
+        && stateTtlMillis > 0
+        && (firstBound || hasStockStateContract() && limit > 1);
   }
 
   private void flushStockTtlCache() {
@@ -572,7 +574,12 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
               () -> getProcessingTimeService().getCurrentProcessingTime())
           : null;
       Native.enableTopNTtlCache(handle, directRocksDBState(),
-          new RankPartitionCache(partitionColumns.length, rankCacheSize, stateTtlMillis, rowKeyOrder));
+          new RankPartitionCache(
+              partitionColumns.length,
+              rankCacheSize,
+              firstBound ? 100 : limit,
+              stateTtlMillis,
+              rowKeyOrder));
     }
   }
 

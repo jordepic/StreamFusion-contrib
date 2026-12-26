@@ -12,9 +12,11 @@ struct UpdateColumns<'a> {
 
 impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
     fn canonical_schema(&mut self, schema: SchemaRef) -> Result<(), DataFusionError> {
-        if !self.first_bound && (self.ttl_ms != 0 || self.rank_end_column.is_some()) {
+        if !self.first_bound
+            && (self.rank_end_column.is_some() || self.ttl_ms != 0 && self.limit == 1)
+        {
             return Err(invalid(
-                "update transfer requires fixed state without TTL or first-bound state",
+                "update transfer requires first-bound or fixed state, with TTL only for tuple state",
             ));
         }
         if self

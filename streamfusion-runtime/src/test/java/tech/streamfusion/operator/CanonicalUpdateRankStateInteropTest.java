@@ -514,6 +514,63 @@ class CanonicalUpdateRankStateInteropTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void checkpointImportKeepsEachUpdatingRowAtItsOriginalTtlAge(boolean persistent)
+      throws Exception {
+    long ttl = 1000;
+    long handle = create(persistent, false, 3, 1 << 24, 6000, new byte[0][], ttl);
+    var contract =
+        new StockUpdatingTopNStateContract(
+            new RowDataSerializer(KEY), selector(0), selector(0, 2), selector(1),
+            KEY, INPUT, false, false, new int[] {0}, true);
+    try (var stock = harness(true, true, true, true, ttl);
+        var oracle = harness(true, true, true, true, ttl);
+        var projection = harness(false, true, true, true)) {
+      stock.open();
+      stock.setProcessingTime(5000);
+      stock.setStateTtlProcessingTime(5000);
+      stock.processElement(new StreamRecord<>(GenericRowData.of(1L, 10L, 7L)));
+      stock.processElement(new StreamRecord<>(GenericRowData.of(1L, 10L, 8L)));
+      var first = stock.snapshot(1, 5000);
+      try {
+        stock.setProcessingTime(5500);
+        stock.setStateTtlProcessingTime(5500);
+        stock.processElement(
+            new StreamRecord<>(GenericRowData.ofKind(RowKind.UPDATE_AFTER, 1L, 10L, 8L)));
+        var checkpoint = stock.snapshot(2, 5500);
+        try {
+          projection.setStateTtlProcessingTime(6000);
+          projection.initializeState(checkpoint);
+          projection.open();
+          Native.enableTopNTtlCache(
+              handle, persistent, new RankPartitionCache(1, 10000, 3, ttl, null));
+          contract.importState(backend(projection), handle, persistent);
+
+          oracle.setProcessingTime(6000);
+          oracle.setStateTtlProcessingTime(6000);
+          oracle.initializeState(checkpoint);
+          oracle.open();
+          var future = GenericRowData.of(1L, 20L, 9L);
+          oracle.processElement(new StreamRecord<>(future));
+          var expected =
+              oracle.extractOutputValues().stream()
+                  .map(CanonicalUpdateRankStateInteropTest::value)
+                  .collect(java.util.stream.Collectors.toList());
+          // The first entry expires; the second survives the checkpoint with its refreshed TTL.
+          assertEquals(java.util.List.of("0:1:20:9:2"), expected);
+          assertEquals(expected, push(handle, persistent, java.util.List.of(future), 6000));
+        } finally {
+          checkpoint.discardState();
+        }
+      } finally {
+        first.discardState();
+      }
+    } finally {
+      close(handle, persistent);
+    }
+  }
+
   private static int size(MapState<RowData, Tuple2<RowData, Integer>> rows) throws Exception {
     int count = 0;
     for (var ignored : rows.entries()) count++;
@@ -660,6 +717,18 @@ class CanonicalUpdateRankStateInteropTest {
       long restoredAt,
       byte[][] snapshots)
       throws Exception {
+    return create(persistent, top1, limit, budget, restoredAt, snapshots, 0);
+  }
+
+  private long create(
+      boolean persistent,
+      boolean top1,
+      long limit,
+      long budget,
+      long restoredAt,
+      byte[][] snapshots,
+      long ttlMillis)
+      throws Exception {
     int[] partition = {0};
     int[] precision = {Native.STOCK_KEY_PROJECTION, -1};
     int[] rowKeys = {0, 2};
@@ -680,7 +749,7 @@ class CanonicalUpdateRankStateInteropTest {
           -1,
           true,
           true,
-          0,
+          ttlMillis,
           restoredAt,
           snapshots,
           budget);
@@ -698,7 +767,7 @@ class CanonicalUpdateRankStateInteropTest {
           -1,
           true,
           true,
-          0,
+          ttlMillis,
           budget);
     try (ArrowSchema schema = ArrowSchema.allocateNew(NativeAllocator.SHARED);
         AutoCloseable release =
@@ -723,7 +792,7 @@ class CanonicalUpdateRankStateInteropTest {
           -1,
           true,
           true,
-          0,
+          ttlMillis,
           restoredAt,
           budget,
           schema.memoryAddress(),
@@ -765,6 +834,11 @@ class CanonicalUpdateRankStateInteropTest {
 
   static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> harness(
       boolean stock, boolean rocks, boolean before, boolean projected) throws Exception {
+    return harness(stock, rocks, before, projected, 0);
+  }
+
+  private static KeyedOneInputStreamOperatorTestHarness<RowData, RowData, RowData> harness(
+      boolean stock, boolean rocks, boolean before, boolean projected, long ttlMillis) throws Exception {
     OneInputStreamOperator<RowData, RowData> operator = new Projection();
     if (stock) {
       var type = InternalTypeInfo.<RowData>of(INPUT);
@@ -777,7 +851,7 @@ class CanonicalUpdateRankStateInteropTest {
               SortSpec.builder().addField(0, true, false).build());
       var function =
           new UpdatableTopNFunction(
-              StateConfigUtil.createTtlConfig(0),
+              StateConfigUtil.createTtlConfig(ttlMillis),
               type,
               KeySelectorUtil.getRowDataSelector(
                   CanonicalUpdateRankStateInteropTest.class.getClassLoader(),

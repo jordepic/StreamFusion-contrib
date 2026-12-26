@@ -3609,7 +3609,10 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         serialized_order: bool,
         heap_order: Option<jni::objects::GlobalRef>,
     ) {
-        assert!(self.first_bound && self.ttl_ms > 0);
+        assert!(
+            self.ttl_ms > 0
+                && (self.first_bound || self.rank_end_column.is_none() && self.limit > 1)
+        );
         self.ttl_cache = Some(update_cache::UpdateCache::new(
             policy,
             serialized_order,

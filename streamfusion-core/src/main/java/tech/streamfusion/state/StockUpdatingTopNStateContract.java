@@ -121,8 +121,8 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
     this.partitionColumns = partitionColumns.clone();
     if (top1 && variable)
       throw new IllegalArgumentException("Variable rank requires updating tuple state");
-    if (ttl && !variable)
-      throw new IllegalArgumentException("Update rank TTL transfer requires a variable bound");
+    if (ttl && top1)
+      throw new IllegalArgumentException("Update rank TTL transfer requires tuple state");
     this.ttl = ttl;
     this.variable = variable;
     this.keys = keys;

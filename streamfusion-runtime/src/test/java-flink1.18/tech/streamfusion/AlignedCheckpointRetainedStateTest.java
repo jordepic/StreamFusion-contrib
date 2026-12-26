@@ -12,6 +12,7 @@ import org.example.canonical.CanonicalFixtureFactory;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.state.AlignedCheckpointEvidence;
 
@@ -29,7 +30,7 @@ class AlignedCheckpointRetainedStateTest {
     for (String stage : new String[] {"baseline", "switched"}) {
       var root =
           updating
-              ? update.prepare(stage, "two-sort", "continue")
+              ? update.prepare(stage, "two-sort-top1", "continue")
               : append.prepare(stage, "rank", "continue");
       Files.createFile(root.resolve("stock-managed-state"));
       Files.writeString(root.resolve("native-absent-operators"), "NativeColumnarTopN");
@@ -61,9 +62,9 @@ class AlignedCheckpointRetainedStateTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
   @Timeout(value = 3, unit = TimeUnit.MINUTES)
-  void variableUpdateRankImportsItsTtlState(boolean incremental) throws Exception {
+  void updateRankImportsItsTtlState(boolean variable, boolean incremental) throws Exception {
     var update = new CanonicalUpdateTopNJobTest();
     update.directory = directory;
     for (String stage : new String[] {"baseline", "switched"}) {
@@ -75,7 +76,7 @@ class AlignedCheckpointRetainedStateTest {
           "INSERT INTO output_table SELECT k,v,rn FROM (SELECT *,ROW_NUMBER() OVER"
               + " (PARTITION BY k ORDER BY c DESC,v ASC NULLS FIRST) AS rn FROM"
               + " (SELECT k,v,COUNT(*) AS c,COALESCE(MOD(ABS(k),3)+1,2) AS b"
-              + " FROM input_table GROUP BY k,v)) WHERE rn<=b");
+              + " FROM input_table GROUP BY k,v)) WHERE rn<=" + (variable ? "b" : "3"));
     }
     var switched = directory.resolve("switched");
     CanonicalJobRunner.configureStockCheckpoint(switched, incremental);
