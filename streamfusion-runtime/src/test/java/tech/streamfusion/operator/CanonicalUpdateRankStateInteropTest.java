@@ -519,8 +519,13 @@ class CanonicalUpdateRankStateInteropTest {
   @ValueSource(booleans = {false, true})
   void checkpointImportKeepsEachUpdatingRowAtItsOriginalTtlAge(boolean persistent)
       throws Exception {
-    long ttl = 1000;
-    long handle = create(persistent, false, 3, 1 << 24, 6000, new byte[0][], ttl);
+    // The durable TTL clock is controlled by the harness. Give Guava's wall-clock cache
+    // enough time to keep its live entries across RocksDB snapshots on slower runners.
+    long ttl = 60_000;
+    long writtenAt = ttl * 5;
+    long refreshedAt = writtenAt + ttl / 2;
+    long firstExpiry = writtenAt + ttl;
+    long handle = create(persistent, false, 3, 1 << 24, firstExpiry, new byte[0][], ttl);
     var contract =
         new StockUpdatingTopNStateContract(
             new RowDataSerializer(KEY), selector(0), selector(0, 2), selector(1),
@@ -529,27 +534,27 @@ class CanonicalUpdateRankStateInteropTest {
         var oracle = harness(true, true, true, true, ttl);
         var projection = harness(false, true, true, true)) {
       stock.open();
-      stock.setProcessingTime(5000);
-      stock.setStateTtlProcessingTime(5000);
+      stock.setProcessingTime(writtenAt);
+      stock.setStateTtlProcessingTime(writtenAt);
       stock.processElement(new StreamRecord<>(GenericRowData.of(1L, 10L, 7L)));
       stock.processElement(new StreamRecord<>(GenericRowData.of(1L, 10L, 8L)));
-      var first = stock.snapshot(1, 5000);
+      var first = stock.snapshot(1, writtenAt);
       try {
-        stock.setProcessingTime(5500);
-        stock.setStateTtlProcessingTime(5500);
+        stock.setProcessingTime(refreshedAt);
+        stock.setStateTtlProcessingTime(refreshedAt);
         stock.processElement(
             new StreamRecord<>(GenericRowData.ofKind(RowKind.UPDATE_AFTER, 1L, 10L, 8L)));
-        var checkpoint = stock.snapshot(2, 5500);
+        var checkpoint = stock.snapshot(2, refreshedAt);
         try {
-          projection.setStateTtlProcessingTime(6000);
+          projection.setStateTtlProcessingTime(firstExpiry);
           projection.initializeState(checkpoint);
           projection.open();
           Native.enableTopNTtlCache(
               handle, persistent, new RankPartitionCache(1, 10000, 3, ttl, null));
           contract.importState(backend(projection), handle, persistent);
 
-          oracle.setProcessingTime(6000);
-          oracle.setStateTtlProcessingTime(6000);
+          oracle.setProcessingTime(firstExpiry);
+          oracle.setStateTtlProcessingTime(firstExpiry);
           oracle.initializeState(checkpoint);
           oracle.open();
           var future = GenericRowData.of(1L, 20L, 9L);
@@ -560,7 +565,7 @@ class CanonicalUpdateRankStateInteropTest {
                   .collect(java.util.stream.Collectors.toList());
           // The first entry expires; the second survives the checkpoint with its refreshed TTL.
           assertEquals(java.util.List.of("0:1:20:9:2"), expected);
-          assertEquals(expected, push(handle, persistent, java.util.List.of(future), 6000));
+          assertEquals(expected, push(handle, persistent, java.util.List.of(future), firstExpiry));
         } finally {
           checkpoint.discardState();
         }
@@ -576,8 +581,11 @@ class CanonicalUpdateRankStateInteropTest {
   @ValueSource(booleans = {false, true})
   void importedFastTop1DoesNotRefreshOnMissAndCheckpointsRefreshLiveWinners(boolean persistent)
       throws Exception {
-    long ttl = 1000;
-    long handle = create(persistent, true, 1, 1 << 24, 5500, new byte[0][], ttl);
+    long ttl = 60_000;
+    long writtenAt = ttl * 5;
+    long loadedAt = writtenAt + ttl / 2;
+    long expiresAt = writtenAt + ttl;
+    long handle = create(persistent, true, 1, 1 << 24, loadedAt, new byte[0][], ttl);
     var contract =
         new StockUpdatingTopNStateContract(
             new RowDataSerializer(KEY), selector(0), selector(0, 2), selector(1),
@@ -586,11 +594,11 @@ class CanonicalUpdateRankStateInteropTest {
         var oracle = harness(true, true, true, true, ttl, true);
         var projection = harness(false, true, true, true)) {
       stock.open();
-      stock.setStateTtlProcessingTime(5000);
+      stock.setStateTtlProcessingTime(writtenAt);
       stock.processElement(new StreamRecord<>(GenericRowData.of(1L, 10L, 7L)));
-      var checkpoint = stock.snapshot(1, 5000);
+      var checkpoint = stock.snapshot(1, writtenAt);
       try {
-        oracle.setStateTtlProcessingTime(5500);
+        oracle.setStateTtlProcessingTime(loadedAt);
         oracle.initializeState(checkpoint);
         oracle.open();
         projection.initializeState(checkpoint);
@@ -602,29 +610,33 @@ class CanonicalUpdateRankStateInteropTest {
         var worse = GenericRowData.of(1L, 20L, 8L);
         oracle.processElement(new StreamRecord<>(worse));
         assertTrue(oracle.getOutput().isEmpty());
-        assertTrue(push(handle, persistent, java.util.List.of(worse), 5500).isEmpty());
-        Native.flushTopNTtlCache(handle, persistent, 5750);
-        assertWinner(handle, persistent, 7, 5000);
+        assertTrue(push(handle, persistent, java.util.List.of(worse), loadedAt).isEmpty());
+        Native.flushTopNTtlCache(handle, persistent, writtenAt + ttl * 3 / 4);
+        assertWinner(handle, persistent, 7, writtenAt);
 
-        oracle.setStateTtlProcessingTime(6000);
+        oracle.setStateTtlProcessingTime(expiresAt);
         oracle.processElement(new StreamRecord<>(worse));
         var expected =
             oracle.extractOutputValues().stream()
                 .map(CanonicalUpdateRankStateInteropTest::value)
                 .collect(java.util.stream.Collectors.toList());
         assertEquals(java.util.List.of("0:1:20:8:1"), expected);
-        assertEquals(expected, push(handle, persistent, java.util.List.of(worse), 6000));
+        assertEquals(expected, push(handle, persistent, java.util.List.of(worse), expiresAt));
         assertEquals(
             java.util.List.of("1:1:20:8:1", "2:1:5:9:1"),
-            push(handle, persistent, java.util.List.of(GenericRowData.of(1L, 5L, 9L)), 6250));
-        Native.flushTopNTtlCache(handle, persistent, 6500);
-        assertWinner(handle, persistent, 9, 6500);
-        Native.flushTopNTtlCache(handle, persistent, 6750);
-        assertWinner(handle, persistent, 9, 6750);
+            push(handle, persistent, java.util.List.of(GenericRowData.of(1L, 5L, 9L)),
+                expiresAt + ttl / 4));
+        long firstSnapshot = expiresAt + ttl / 2;
+        Native.flushTopNTtlCache(handle, persistent, firstSnapshot);
+        assertWinner(handle, persistent, 9, firstSnapshot);
+        long secondSnapshot = expiresAt + ttl * 3 / 4;
+        Native.flushTopNTtlCache(handle, persistent, secondSnapshot);
+        assertWinner(handle, persistent, 9, secondSnapshot);
+        long eviction = expiresAt + ttl * 9 / 10;
         assertEquals(
             java.util.List.of("0:2:15:10:1"),
-            push(handle, persistent, java.util.List.of(GenericRowData.of(2L, 15L, 10L)), 6900));
-        assertWinner(handle, persistent, 9, 6900);
+            push(handle, persistent, java.util.List.of(GenericRowData.of(2L, 15L, 10L)), eviction));
+        assertWinner(handle, persistent, 9, eviction);
       } finally {
         checkpoint.discardState();
       }
