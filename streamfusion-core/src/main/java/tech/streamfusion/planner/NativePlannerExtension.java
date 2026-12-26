@@ -95,6 +95,14 @@ public interface NativePlannerExtension {
     return false;
   }
 
+  /** Optionally adapts discovery while keeping the released source state serializers. */
+  default org.apache.flink.api.connector.source.Source<org.apache.flink.table.data.RowData, ?, ?>
+      prepareCheckpointHandoffSource(
+          org.apache.flink.api.connector.source.Source<org.apache.flink.table.data.RowData, ?, ?>
+              source) {
+    return source;
+  }
+
   /** Whether a substituted sink keeps the original writer/committer state contract. */
   default boolean preservesStockSinkState(
       org.apache.flink.table.planner.plan.nodes.exec.ExecNode<?> sink) {

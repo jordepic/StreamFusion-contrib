@@ -11,6 +11,7 @@ import org.apache.calcite.rel.RelNode;
 import org.apache.flink.api.common.eventtime.WatermarkAlignmentParams;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.connector.source.Boundedness;
+import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ReadableConfig;
@@ -39,6 +40,7 @@ import org.apache.flink.table.runtime.connector.source.ScanRuntimeProviderContex
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.maxcompute.MaxComputeArrowSource;
+import tech.streamfusion.maxcompute.MaxComputeCheckpointHandoffSource;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.planner.NativeConfig;
 import tech.streamfusion.planner.NativePlannerExtension;
@@ -71,6 +73,13 @@ public final class MaxComputePlannerExtension implements NativePlannerExtension 
           LogicalTypeRoot.ARRAY,
           LogicalTypeRoot.MAP,
           LogicalTypeRoot.ROW);
+
+  @Override
+  public Source<RowData, ?, ?> prepareCheckpointHandoffSource(Source<RowData, ?, ?> source) {
+    return VERIFIED_CONNECTOR && source.getClass() == ContinuousOdpsSource.class
+        ? new MaxComputeCheckpointHandoffSource((ContinuousOdpsSource) source)
+        : source;
+  }
 
   @Override
   public void addSubstitutions(List<StreamRule<?>> entries) {

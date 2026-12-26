@@ -17,6 +17,7 @@ import org.apache.flink.streaming.runtime.streamrecord.LatencyMarker;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.runtime.watermarkstatus.WatermarkStatus;
 import org.apache.flink.table.data.RowData;
+import tech.streamfusion.planner.NativePlannerExtensions;
 
 /** Keeps Flink's reader, coordinator, split serializers and source task at the perimeter. */
 final class HandoffSourceFactory extends SourceOperatorFactory<RowData> {
@@ -25,34 +26,56 @@ final class HandoffSourceFactory extends SourceOperatorFactory<RowData> {
   private final Source<RowData, ?, ?> source;
   private final WatermarkStrategy<RowData> watermarks;
   private final boolean progressive;
+  private final boolean adaptedCoordinator;
 
-  HandoffSourceFactory(SourceOperatorFactory<?> stock, List<FlinkStreamOperator<?>> stages) {
-    this(
-        stock,
-        stages,
-        field(stock, "source"),
-        field(stock, "watermarkStrategy"),
-        field(stock, "emitProgressiveWatermarks"));
+  static SourceOperatorFactory<?> of(
+      SourceOperatorFactory<?> stock,
+      List<FlinkStreamOperator<?>> stages,
+      ClassLoader loader) {
+    Source<RowData, ?, ?> source = field(stock, "source");
+    var coordinatorSource = prepareSource(source, loader);
+    return stages.isEmpty() && source == coordinatorSource
+        ? stock
+        : new HandoffSourceFactory(
+            stock,
+            stages,
+            source,
+            coordinatorSource,
+            field(stock, "watermarkStrategy"),
+            field(stock, "emitProgressiveWatermarks"));
   }
 
   private HandoffSourceFactory(
       SourceOperatorFactory<?> stock,
       List<FlinkStreamOperator<?>> stages,
       Source<RowData, ?, ?> source,
+      Source<RowData, ?, ?> coordinatorSource,
       WatermarkStrategy<RowData> watermarks,
       boolean progressive) {
-    super(source, watermarks, progressive);
+    super(coordinatorSource, watermarks, progressive, field(stock, "numCoordinatorWorkerThread"));
     this.stock = stock;
     this.stages = List.copyOf(stages);
     this.source = source;
     this.watermarks = watermarks;
     this.progressive = progressive;
+    this.adaptedCoordinator = source != coordinatorSource;
+    if (adaptedCoordinator) setCoordinatorListeningID(field(stock, "coordinatorListeningID"));
     setChainingStrategy(stock.getChainingStrategy());
+  }
+
+  private static Source<RowData, ?, ?> prepareSource(
+      Source<RowData, ?, ?> source, ClassLoader loader) {
+    var prepared = source;
+    for (var extension : NativePlannerExtensions.load(loader).extensions())
+      prepared = extension.prepareCheckpointHandoffSource(prepared);
+    return prepared;
   }
 
   @Override
   public OperatorCoordinator.Provider getCoordinatorProvider(String name, OperatorID id) {
-    return stock.getCoordinatorProvider(name, id);
+    return adaptedCoordinator
+        ? super.getCoordinatorProvider(name, id)
+        : stock.getCoordinatorProvider(name, id);
   }
 
   @Override

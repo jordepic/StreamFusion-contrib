@@ -265,10 +265,12 @@ final class HandoffGraph {
         factory.setChainingStrategy(stockFactory.getChainingStrategy());
         return;
       }
-      if (!convertsInput && stages.isEmpty()) return;
       if (stockFactory.getClass() == SourceOperatorFactory.class) {
-        factory = new HandoffSourceFactory((SourceOperatorFactory<?>) stockFactory, stages);
-      } else if (stockFactory instanceof SimpleOperatorFactory
+        factory = HandoffSourceFactory.of((SourceOperatorFactory<?>) stockFactory, stages, loader);
+        return;
+      }
+      if (!convertsInput && stages.isEmpty()) return;
+      if (stockFactory instanceof SimpleOperatorFactory
           && stockFactory.isLegacySource()
           && ((SimpleOperatorFactory<?>) stockFactory).getOperator().getClass()
               == StreamSource.class) {

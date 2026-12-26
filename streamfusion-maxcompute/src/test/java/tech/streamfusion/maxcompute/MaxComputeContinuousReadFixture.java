@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Simulates two committed versions while the released connector runs discovery and split IO. */
@@ -33,6 +34,7 @@ final class MaxComputeContinuousReadFixture implements AutoCloseable {
 
   private final MaxComputeWireFixture wire;
   private final AtomicInteger latestVersion = new AtomicInteger(11);
+  private final AtomicBoolean publishAfterFirstProbe = new AtomicBoolean();
   private final boolean startWithSnapshot;
   private final boolean advanceOnRead;
   private final byte[] first;
@@ -109,13 +111,18 @@ final class MaxComputeContinuousReadFixture implements AutoCloseable {
     this.third = third;
     wire = MaxComputeWireFixture.reads(emulator, table, this::storage,
         MaxComputeWireFixture.latestVersionQuery(table, () -> {
+          int version = latestVersion.get();
           versionQueries.incrementAndGet();
-          return latestVersion.get();
+          return publishAfterFirstProbe.getAndSet(false) ? version - 1 : version;
         }));
   }
 
   String endpoint() {
     return wire.endpoint();
+  }
+
+  void publishFirstVersionAfterInitialProbe() {
+    publishAfterFirstProbe.set(true);
   }
 
   void publishNextVersion() {

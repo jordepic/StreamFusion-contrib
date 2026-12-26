@@ -11,11 +11,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import flink.connector.odps.com.aliyun.odps.Odps;
 import flink.connector.odps.com.aliyun.odps.PartitionSpec;
 import flink.connector.odps.com.aliyun.odps.account.AliyunAccount;
+import flink.connector.odps.com.aliyun.odps.table.TableIdentifier;
+import flink.connector.odps.com.aliyun.odps.table.configuration.IncrementalOptions;
 import flink.connector.odps.com.aliyun.odps.task.SQLTask;
 import flink.connector.odps.com.aliyun.odps.tunnel.TableTunnel;
 import flink.connector.odps.com.google.gson.JsonParser;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -32,11 +35,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.transformations.SourceTransformation;
@@ -46,10 +53,19 @@ import org.apache.flink.api.common.restartstrategy.RestartStrategies;
 import org.apache.flink.api.common.state.CheckpointListener;
 import org.apache.flink.api.common.time.Time;
 import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.api.connector.source.ReaderInfo;
+import org.apache.flink.api.connector.source.SplitEnumeratorContext;
+import org.apache.flink.api.connector.source.SplitsAssignment;
 import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.api.java.typeutils.RowTypeInfo;
 import org.apache.flink.core.execution.JobClient;
+import org.apache.flink.odps.source.OdpsSplitStrategy;
+import org.apache.flink.odps.source.OdpsStartupMode;
+import org.apache.flink.odps.source.enumerator.ContinuousOdpsEnumerator;
+import org.apache.flink.odps.source.enumerator.ContinuousOdpsSplitEnumState;
+import org.apache.flink.odps.source.split.OdpsSourceSplit;
+import org.apache.flink.odps.util.OdpsConf;
 import org.apache.flink.runtime.checkpoint.Checkpoints;
 import org.apache.flink.runtime.jobgraph.SavepointConfigOptions;
 import org.apache.flink.runtime.state.FunctionInitializationContext;
@@ -316,6 +332,116 @@ class MaxComputeSqlIT {
       for (String table : List.of(accelerated, stock, source)) {
         sql(odps, "DROP TABLE IF EXISTS " + table);
       }
+    }
+  }
+
+  @Test
+  void restoredDiscoveryAppliesOneSplitWhenBothScansRace() throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try {
+      sql(odps, "CREATE TABLE " + source + "(id BIGINT NOT NULL,quantity BIGINT,PRIMARY KEY(id))"
+          + " TBLPROPERTIES('transactional'='true')");
+      for (boolean serialize : List.of(false, true)) {
+        try (var storage = MaxComputeContinuousReadFixture.manualAppendDiscovery(endpoint, source)) {
+          storage.publishNextVersion();
+          var calls = new ArrayList<DiscoveryCall>();
+          var assigned = new ArrayList<OdpsSourceSplit>();
+          var context = discoveryContext(calls, assigned);
+          var enumerator =
+              new ContinuousOdpsEnumerator(
+                  serialize
+                      ? MaxComputeCheckpointHandoffSource.serializeDiscovery(context)
+                      : context,
+                  new OdpsConf(
+                      "test-ak", "test-sk", storage.endpoint(), "test_project", storage.endpoint()),
+                  TableIdentifier.of("test_project", "default", source),
+                  List.of("id", "quantity"),
+                  List.of(),
+                  List.of(),
+                  OdpsSplitStrategy.BUCKET,
+                  64 * 1024 * 1024,
+                  16,
+                  30_000,
+                  OdpsStartupMode.FROM_SNAPSHOT,
+                  IncrementalOptions.newBuilder()
+                      .startVersion(10L)
+                      .withIncrementalMode(IncrementalOptions.IncrementalMode.APPEND)
+                      .build(),
+                  new ContinuousOdpsSplitEnumState(List.of(), 11L, null));
+          try (enumerator) {
+            enumerator.start();
+            enumerator.handleSplitRequest(0, "localhost");
+            assertEquals(2, calls.size());
+            var periodic = calls.get(0);
+            var requested = calls.get(1);
+            var result = periodic.read.call();
+            if (serialize) {
+              var workers = Executors.newSingleThreadExecutor();
+              try {
+                var waiting = workers.submit(requested.read);
+                assertThrows(
+                    TimeoutException.class,
+                    () -> waiting.get(100, TimeUnit.MILLISECONDS));
+                periodic.apply.accept(result, null);
+                requested.apply.accept(waiting.get(10, TimeUnit.SECONDS), null);
+              } finally {
+                workers.shutdownNow();
+              }
+            } else {
+              var duplicate = requested.read.call();
+              periodic.apply.accept(result, null);
+              requested.apply.accept(duplicate, null);
+            }
+            assertEquals(12L, enumerator.snapshotState(1).currentSnapshotId());
+            assertEquals(serialize ? 1 : 2, storage.sessions.size());
+            assertEquals(
+                serialize ? 1 : 2, assigned.size() + enumerator.snapshotState(1).splits().size());
+          }
+        }
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static SplitEnumeratorContext<OdpsSourceSplit> discoveryContext(
+      List<DiscoveryCall> calls, List<OdpsSourceSplit> assigned) {
+    var context = SplitEnumeratorContext.class;
+    return (SplitEnumeratorContext<OdpsSourceSplit>)
+        Proxy.newProxyInstance(
+            context.getClassLoader(),
+            new Class<?>[] {context},
+            (proxy, method, args) -> {
+              switch (method.getName()) {
+                case "currentParallelism":
+                  return 1;
+                case "registeredReaders":
+                  return Map.of(0, new ReaderInfo(0, "localhost"));
+                case "callAsync":
+                  calls.add(
+                      new DiscoveryCall(
+                          (Callable<Object>) args[0], (BiConsumer<Object, Throwable>) args[1]));
+                  return null;
+                case "assignSplits":
+                  var splits = (SplitsAssignment<OdpsSourceSplit>) args[0];
+                  splits.assignment().values().forEach(assigned::addAll);
+                  return null;
+                default:
+                  throw new UnsupportedOperationException(method.getName());
+              }
+            });
+  }
+
+  private static final class DiscoveryCall {
+    final Callable<Object> read;
+    final BiConsumer<Object, Throwable> apply;
+
+    DiscoveryCall(Callable<Object> read, BiConsumer<Object, Throwable> apply) {
+      this.read = read;
+      this.apply = apply;
     }
   }
 
@@ -675,6 +801,8 @@ class MaxComputeSqlIT {
                 + (storageApi ? "CAST(SUM(quantity) AS STRING)" : "SUM(quantity)")
                 + " FROM src WHERE ds='west'"
                 + " GROUP BY MOD(id,CAST(16 AS BIGINT))";
+        // Give the unmodified stock job an idle first scan. The next scan discovers the prefix.
+        storage.publishFirstVersionAfterInitialProbe();
         var stock = fixture.submit(query, catalog, null, false);
         awaitHandoffRows(odps, endpoint, target, partition, writer, stock, storage, 11, "1:10");
         var vertices = fixture.vertices(stock);
