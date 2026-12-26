@@ -14,6 +14,27 @@ public final class CanonicalCaseProvider implements ArgumentsProvider {
   @Override
   public Stream<? extends Arguments> provideArguments(ExtensionContext context) throws Exception {
     var method = context.getRequiredTestMethod();
+    if (Boolean.getBoolean("streamfusion.test.stockRocksDBCheckpoint")) {
+      int[] axes = method.getAnnotation(CanonicalCases.class).recoveryAxes();
+      var candidates =
+          all(context.getRequiredTestClass(), method).stream()
+              .filter(
+                  args -> {
+                    var values = java.util.Arrays.asList(args.get());
+                    int backend = values.indexOf("rocksdb");
+                    int first = axes.length == 3 ? axes[1] : backend - 1;
+                    if (backend == -1 || first < 0 || !Boolean.FALSE.equals(values.get(first))) {
+                      return false;
+                    }
+                    return axes.length == 0
+                        || CanonicalJobRunner.canRestoreStockCheckpoint(values.get(axes[0]));
+                  })
+              .collect(Collectors.toList());
+      if (candidates.isEmpty()) {
+        throw new IllegalArgumentException("No stock RocksDB continuation case for " + method);
+      }
+      return candidates.stream();
+    }
     return selected(
         context.getRequiredTestClass(), method, System.getProperty("sf.canonical.coverage", "full"))
         .stream();

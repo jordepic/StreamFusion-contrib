@@ -1,8 +1,10 @@
 package org.example.canonical;
 
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.file.Path;
+import org.apache.flink.configuration.StateBackendOptions;
+import org.apache.flink.contrib.streaming.state.EmbeddedRocksDBStateBackend;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
@@ -32,6 +34,14 @@ class AlignedCheckpointPlannerTest {
       assertTrue(explain.contains("StreamFusion checkpoint handoff"), explain);
       assertTrue(explain.contains("Flink fallback because"), explain);
       assertTrue(explain.contains("job vertex count changed") || explain.contains("job vertex"), explain);
+      assertInstanceOf(EmbeddedRocksDBStateBackend.class, environment.getStateBackend());
+      assertEquals("rocksdb", table.getConfig().get(StateBackendOptions.STATE_BACKEND));
+
+      table.getConfig().getConfiguration().removeConfig(StateBackendOptions.STATE_BACKEND);
+      var backend = new EmbeddedRocksDBStateBackend(true);
+      environment.setStateBackend(backend);
+      table.explainSql("INSERT INTO output_table SELECT k, SUM(v) FROM input_table GROUP BY k");
+      assertSame(backend, environment.getStateBackend());
     } finally {
       Thread.currentThread().setContextClassLoader(original);
     }

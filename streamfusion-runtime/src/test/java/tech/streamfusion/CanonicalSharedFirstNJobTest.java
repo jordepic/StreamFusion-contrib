@@ -2,7 +2,6 @@ package tech.streamfusion;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -68,6 +67,7 @@ class CanonicalSharedFirstNJobTest {
     var fixture = runner.fixtureJar();
     Path baseline = prepare("baseline", compiled, sameLimit, mode);
     Path switched = prepare("switched", compiled, sameLimit, mode);
+    runner.useStockCheckpoint(switched, nativeFirst, store, mode);
     int prefix = mode.equals("rescale") ? 64 : 5;
     int middle = mode.equals("rescale") ? 128 : 10;
     if (mode.equals("rescale")) {
@@ -132,18 +132,7 @@ class CanonicalSharedFirstNJobTest {
     assertEquals(expected(switched, sameLimit), actual);
     assertEquals(
         bag(CanonicalFixtureFactory.committedRows(baseline.resolve("committed"), type)), actual);
-    for (String stage : List.of("prefix", "middle")) {
-      Path savepoint =
-          Path.of(
-              java.net.URI.create(Files.readString(switched.resolve(stage + "-savepoint")).trim()));
-      assertFalse(
-          new String(
-                  Files.readAllBytes(savepoint.resolve("_metadata")), StandardCharsets.ISO_8859_1)
-              .contains("tech.streamfusion"));
-    }
-    assertTrue(
-        Files.exists(
-            switched.resolve((nativeFirst ? "middle" : "suffix") + "-stock-classpath-verified")));
+    runner.verifyHandoffFiles(switched, nativeFirst);
   }
 
   private Path prepare(String name, boolean compiled, boolean sameLimit, String mode)

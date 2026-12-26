@@ -2,7 +2,6 @@ package tech.streamfusion;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -85,6 +84,7 @@ class CanonicalFirstNJobTest {
     var fixture = runner.fixtureJar();
     var baseline = prepare("baseline", mode);
     var switched = prepare("switched", mode);
+    runner.useStockCheckpoint(switched, nativeFirst, backend, mode);
     int prefix = mode.equals("empty") ? 0 : mode.equals("rescale") ? 128 : 5;
     int middle = mode.equals("rescale") ? 256 : 10;
     if (mode.equals("rescale")) {
@@ -154,18 +154,7 @@ class CanonicalFirstNJobTest {
     assertEquals(expected(switched, mode), actual);
     assertEquals(
         bag(CanonicalFixtureFactory.committedRows(baseline.resolve("committed"), type)), actual);
-    for (String stage : List.of("prefix", "middle")) {
-      Path savepoint =
-          Path.of(
-              java.net.URI.create(Files.readString(switched.resolve(stage + "-savepoint")).trim()));
-      assertFalse(
-          new String(
-                  Files.readAllBytes(savepoint.resolve("_metadata")), StandardCharsets.ISO_8859_1)
-              .contains("tech.streamfusion"));
-    }
-    assertTrue(
-        Files.exists(
-            switched.resolve((nativeFirst ? "middle" : "suffix") + "-stock-classpath-verified")));
+    runner.verifyHandoffFiles(switched, nativeFirst);
   }
 
   Path prepare(String name, String mode) throws Exception {

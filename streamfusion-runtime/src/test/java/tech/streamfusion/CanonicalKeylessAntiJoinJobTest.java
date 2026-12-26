@@ -2,7 +2,6 @@ package tech.streamfusion;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -37,6 +36,7 @@ class CanonicalKeylessAntiJoinJobTest {
     var fixture = runner.fixtureJar();
     Path baseline = prepare("baseline");
     Path switched = prepare("switched");
+    runner.useStockCheckpoint(switched, nativeFirst, store, "continue");
     runner.run(fixture, false, baseline, Integer.MAX_VALUE, "none", "baseline", 3, "hashmap");
     runner.run(
         fixture, nativeFirst, switched, 5, "none", "prefix", 3, nativeFirst ? store : "hashmap");
@@ -59,18 +59,7 @@ class CanonicalKeylessAntiJoinJobTest {
         bag(CanonicalFixtureFactory.committedRows(baseline.resolve("committed"), type)), actual);
     assertFalse(actual.containsKey("3|30|null"));
     assertFalse(actual.containsKey("5|50|null"));
-    for (String stage : List.of("prefix", "middle")) {
-      Path savepoint =
-          Path.of(
-              java.net.URI.create(Files.readString(switched.resolve(stage + "-savepoint")).trim()));
-      assertFalse(
-          new String(
-                  Files.readAllBytes(savepoint.resolve("_metadata")), StandardCharsets.ISO_8859_1)
-              .contains("tech.streamfusion"));
-    }
-    assertTrue(
-        Files.exists(
-            switched.resolve((nativeFirst ? "middle" : "suffix") + "-stock-classpath-verified")));
+    runner.verifyHandoffFiles(switched, nativeFirst);
   }
 
   private Path prepare(String name) throws Exception {

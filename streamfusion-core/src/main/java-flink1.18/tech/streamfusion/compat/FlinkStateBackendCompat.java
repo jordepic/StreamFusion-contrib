@@ -25,6 +25,37 @@ public abstract class FlinkStateBackendCompat implements StateBackend {
     environment.setStateBackend(backend);
   }
 
+  public static Runnable preserveStockCheckpointBackend(
+      org.apache.flink.streaming.api.environment.StreamExecutionEnvironment environment) {
+    var backend = environment.getStateBackend();
+    var checkpoint = environment.getCheckpointConfig();
+    var storage = checkpoint.getCheckpointStorage();
+    return () -> {
+      try {
+        if (environment.getStateBackend() != backend) {
+          setPlanningField(
+              org.apache.flink.streaming.api.environment.StreamExecutionEnvironment.class,
+              environment, "defaultStateBackend", backend);
+        }
+        if (checkpoint.getCheckpointStorage() != storage) {
+          setPlanningField(
+              org.apache.flink.streaming.api.environment.CheckpointConfig.class,
+              checkpoint, "storage", storage);
+        }
+      } catch (ReflectiveOperationException failure) {
+        throw new IllegalStateException("Cannot restore the stock checkpoint configuration", failure);
+      }
+    };
+  }
+
+  // The released setters cannot clear an installed backend or storage.
+  private static void setPlanningField(Class<?> type, Object owner, String name, Object value)
+      throws ReflectiveOperationException {
+    var field = type.getDeclaredField(name);
+    field.setAccessible(true);
+    field.set(owner, value);
+  }
+
   public static boolean serializesKeyedValues(CheckpointableKeyedStateBackend<?> backend) {
     return backend instanceof org.apache.flink.contrib.streaming.state.RocksDBKeyedStateBackend;
   }

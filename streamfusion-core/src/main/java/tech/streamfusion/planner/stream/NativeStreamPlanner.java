@@ -3,6 +3,7 @@ package tech.streamfusion.planner.stream;
 import java.io.IOException;
 import java.util.List;
 import org.apache.calcite.rel.RelNode;
+import org.apache.flink.configuration.StateBackendOptions;
 import org.apache.flink.table.api.ExplainDetail;
 import org.apache.flink.table.api.ExplainFormat;
 import org.apache.flink.table.api.TableException;
@@ -158,11 +159,34 @@ public final class NativeStreamPlanner extends StreamPlanner {
                 stockTransformations, getTableConfig().getConfiguration(), null);
     var stockJobGraph =
         FlinkPlanCompat.jobGraph(stockStreamGraph, getFlinkContext().getClassLoader());
+    if (!checkpointHandoff) return lowerStockGraph(graph, stockStreamGraph, stockJobGraph, executor);
+    var restoreStockBackend = FlinkStateBackendCompat.preserveStockCheckpointBackend(getExecEnv());
+    var config = getTableConfig().getConfiguration();
+    var backend = config.getOptional(StateBackendOptions.STATE_BACKEND);
+    ExecNodeGraph runtime = graph;
+    try {
+      runtime = lowerStockGraph(graph, stockStreamGraph, stockJobGraph, executor);
+      return runtime;
+    } finally {
+      if (runtime == graph) {
+        restoreStockBackend.run();
+        if (backend.isPresent()) config.set(StateBackendOptions.STATE_BACKEND, backend.get());
+        else config.removeConfig(StateBackendOptions.STATE_BACKEND);
+      }
+    }
+  }
+
+  private ExecNodeGraph lowerStockGraph(
+      ExecNodeGraph graph,
+      org.apache.flink.streaming.api.graph.StreamGraph stockStreamGraph,
+      org.apache.flink.runtime.jobgraph.JobGraph stockJobGraph,
+      org.apache.flink.table.planner.delegation.DefaultExecutor executor) {
+    boolean checkpointHandoff = checkpointHandoffEnabled();
     var lowering = new StockCompiledPlanLowering(this, stockStreamGraph, stockJobGraph);
     var runtimeGraph = lowering.lower(graph);
     if (!StockCompiledPlanLowering.containsNativeNodes(runtimeGraph)) {
       return checkpointHandoff
-          ? fallback(graph, "the stock state or operator shape is unbound")
+          ? fallback(graph, lowering.checkpointFallbackReason())
           : graph;
     }
     var runtimeTransformations = super.translateToPlan(runtimeGraph);
@@ -171,7 +195,8 @@ public final class NativeStreamPlanner extends StreamPlanner {
         (org.apache.flink.streaming.api.graph.StreamGraph)
             executor.createPipeline(
                 runtimeTransformations, getTableConfig().getConfiguration(), null);
-    if (checkpointHandoff && !verifyCheckpointHandoff(stockJobGraph, runtimeStreamGraph)) {
+    if (checkpointHandoff
+        && !verifyCheckpointHandoff(stockStreamGraph, stockJobGraph, runtimeStreamGraph)) {
       return graph;
     }
     lowering.configureStateBackend(runtimeStreamGraph);
@@ -185,24 +210,21 @@ public final class NativeStreamPlanner extends StreamPlanner {
   private ExecNodeGraph ordinaryRuntimeGraph(SqlPlanOrigins.RuntimeGraph graph) {
     resetInterop();
     if (!NativeConfig.nativeEnabled()) return graph;
-    boolean checkpointHandoff = checkpointHandoffEnabled();
-    if (!StockCompiledPlanLowering.canSerializeStockTemplate(graph.stock)) {
-      return checkpointHandoff
-          ? fallback(graph.stock, "the stock SQL plan cannot be captured")
-          : graph;
+    if (checkpointHandoffEnabled()) {
+      // Use the stock source and sink translations for the handoff candidate.
+      return runtimeGraph(graph.stock);
     }
+    if (!StockCompiledPlanLowering.canSerializeStockTemplate(graph.stock)) return graph;
     if (StockCompiledPlanLowering.hasUnqualifiedConnectorState(
         graph, getFlinkContext().getClassLoader())) {
-      return checkpointHandoff
-          ? fallback(graph.stock, "the accelerated source or sink has no stock state adapter")
-          : graph;
+      return graph;
     }
     if (StockCompiledPlanLowering.hasOrdinarySinkMaterializer(graph)) return runtimeGraph(graph.stock);
     if (!StockCompiledPlanLowering.containsNativeNodes(graph)) return runtimeGraph(graph.stock);
     if (!StockCompiledPlanLowering.canBindOrdinary(graph, getFlinkContext().getClassLoader())) {
       // State contracts with internal helper roles bind from the original stock template.
       if (StockCompiledPlanLowering.requiresStockTemplate(graph)) return runtimeGraph(graph.stock);
-      return checkpointHandoff ? fallback(graph.stock, "the stock operator state is unbound") : graph;
+      return graph;
     }
     var executor = new org.apache.flink.table.planner.delegation.DefaultExecutor(getExecEnv());
     var stockTransformations = super.translateToPlan(graph.stock);
@@ -216,16 +238,13 @@ public final class NativeStreamPlanner extends StreamPlanner {
     ExecNodeGraph bound = lowering.bindOrdinary(graph);
     if (bound == null) {
       if (StockCompiledPlanLowering.requiresStockTemplate(graph)) return runtimeGraph(graph.stock);
-      return checkpointHandoff ? fallback(graph.stock, "the stock operator state is unbound") : graph;
+      return graph;
     }
     var transformations = super.translateToPlan(bound);
     lowering.configureOperators();
     var runtimeStreamGraph =
         (org.apache.flink.streaming.api.graph.StreamGraph)
             executor.createPipeline(transformations, getTableConfig().getConfiguration(), null);
-    if (checkpointHandoff && !verifyCheckpointHandoff(stockJobGraph, runtimeStreamGraph)) {
-      return graph.stock;
-    }
     lowering.configureStateBackend(runtimeStreamGraph);
     tech.streamfusion.state.CanonicalCheckpointStorageFactory.install(
         getExecEnv(),
@@ -240,6 +259,7 @@ public final class NativeStreamPlanner extends StreamPlanner {
   }
 
   private boolean verifyCheckpointHandoff(
+      org.apache.flink.streaming.api.graph.StreamGraph stockStream,
       org.apache.flink.runtime.jobgraph.JobGraph stock,
       org.apache.flink.streaming.api.graph.StreamGraph runtime) {
     if (runtime.getCheckpointConfig().isUnalignedCheckpointsEnabled()) {
@@ -249,7 +269,7 @@ public final class NativeStreamPlanner extends StreamPlanner {
     var loader = getFlinkContext().getClassLoader();
     String difference =
         CheckpointMetadataCompat.alignedCheckpointGraphDifference(
-            stock, FlinkPlanCompat.jobGraph(runtime, loader));
+            stockStream, runtime, stock, FlinkPlanCompat.jobGraph(runtime, loader));
     if (difference != null) {
       rejectCheckpointHandoff(difference);
       return false;
@@ -302,6 +322,10 @@ public final class NativeStreamPlanner extends StreamPlanner {
         }
         try (NativeConfig.Scope ignored =
             NativeConfig.usePlannerConfig(getTableConfig().getConfiguration())) {
+          if (checkpointHandoffEnabled()) {
+            // The handoff candidate is lowered from the same stock plan used as its control.
+            return JavaScalaConversionUtil.toScala(roots);
+          }
           if (NativeConfig.nativeEnabled()) {
             var shuttle = new org.apache.flink.table.planner.plan.utils.SameRelObjectShuttle();
             var copied =

@@ -75,6 +75,13 @@ class CanonicalJobRunner {
       String backend,
       int expectedExitCode)
       throws Exception {
+    if (Files.exists(root.resolve("middle-read-stock-checkpoint"))) {
+      if (stage.equals("prefix")) backend = "rocksdb";
+      if (stage.equals("suffix")) {
+        nativeRun = true;
+        backend = "rocksdb";
+      }
+    }
     String sourceClasspath =
         System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
     Path tests =
@@ -82,6 +89,9 @@ class CanonicalJobRunner {
             CanonicalJobWorker.class.getProtectionDomain().getCodeSource().getLocation().toURI());
     List<String> classpath = new ArrayList<>();
     classpath.add(fixture.toString());
+    if (nativeRun && Files.exists(root.resolve(stage + "-read-stock-checkpoint"))) {
+      classpath.add(tests.toString());
+    }
     for (String entry : sourceClasspath.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
       if (Path.of(entry).equals(tests)) continue;
       boolean streamfusion =
@@ -217,6 +227,7 @@ class CanonicalJobRunner {
       CommittedRows output)
       throws Exception {
     var fixture = fixtureJar();
+    useStockCheckpoint(switched, nativeFirst, backend, mode);
     var reference =
         workerClass == CanonicalJobWorker.class ? CanonicalReferenceCache.configured() : null;
     org.apache.flink.util.function.ThrowingRunnable<Exception> executeReference =
@@ -279,8 +290,36 @@ class CanonicalJobRunner {
     var expected = output.read(baseline).stream().sorted().toArray();
     assertTrue(expected.length > 0);
     assertArrayEquals(expected, output.read(switched).stream().sorted().toArray());
+    verifyHandoffFiles(switched, nativeFirst);
+  }
+
+  void useStockCheckpoint(Path root, boolean nativeFirst, String backend, String mode)
+      throws Exception {
+    if (!Boolean.getBoolean("streamfusion.test.stockRocksDBCheckpoint")) return;
+    if (tech.streamfusion.compat.CanonicalTestCompat.flink22()
+        || nativeFirst
+        || !backend.equals("rocksdb")
+        || !canRestoreStockCheckpoint(mode)
+        || workerClass != CanonicalJobWorker.class) {
+      throw new IllegalArgumentException(
+          "Stock checkpoint coverage requires a Flink 1.18 RocksDB continuation");
+    }
+    Files.createFile(root.resolve("prefix-native-checkpoint"));
+    Files.createFile(root.resolve("middle-read-stock-checkpoint"));
+    Files.createFile(root.resolve("middle-native-checkpoint"));
+    Files.writeString(
+        root.resolve("stock-checkpoint-incremental"),
+        Boolean.toString(!Boolean.getBoolean("streamfusion.test.stockRocksDBFullCheckpoint")));
+  }
+
+  static boolean canRestoreStockCheckpoint(Object mode) {
+    return !Set.of("checkpoint", "rescale", "no-input", "empty").contains(mode);
+  }
+
+  String verifyHandoffFiles(Path switched, boolean nativeFirst) throws Exception {
+    boolean stockCheckpoint = Files.exists(switched.resolve("middle-read-stock-checkpoint"));
     for (String stage : List.of("prefix", "middle")) {
-      if (mode.equals("checkpoint") && stage.equals("prefix")) continue;
+      if (Files.exists(switched.resolve(stage + "-native-checkpoint"))) continue;
       var savepoint =
           Path.of(
               java.net.URI.create(Files.readString(switched.resolve(stage + "-savepoint")).trim()));
@@ -290,9 +329,9 @@ class CanonicalJobRunner {
               java.nio.charset.StandardCharsets.ISO_8859_1);
       assertFalse(metadata.contains("tech.streamfusion"));
     }
-    assertTrue(
-        Files.exists(
-            switched.resolve((nativeFirst ? "middle" : "suffix") + "-stock-classpath-verified")));
+    String stockStage = stockCheckpoint ? "prefix" : nativeFirst ? "middle" : "suffix";
+    assertTrue(Files.exists(switched.resolve(stockStage + "-stock-classpath-verified")));
+    return stockStage;
   }
 
   private void runStockAtSavepointCuts(Path fixture, Path root, String mode) throws Exception {

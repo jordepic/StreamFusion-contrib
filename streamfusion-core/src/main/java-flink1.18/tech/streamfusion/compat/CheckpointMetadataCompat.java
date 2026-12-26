@@ -14,9 +14,14 @@ public final class CheckpointMetadataCompat {
   }
 
   public static String alignedCheckpointGraphDifference(
+      org.apache.flink.streaming.api.graph.StreamGraph stockStream,
+      org.apache.flink.streaming.api.graph.StreamGraph acceleratedStream,
       org.apache.flink.runtime.jobgraph.JobGraph stock,
       org.apache.flink.runtime.jobgraph.JobGraph accelerated) {
-    return AlignedCheckpointJobGraph.difference(stock, accelerated);
+    String difference = AlignedCheckpointJobGraph.difference(stock, accelerated);
+    return difference == null
+        ? AlignedCheckpointJobGraph.operatorResourceDifference(stockStream, acceleratedStream)
+        : difference;
   }
 
   public static void resetStorage(

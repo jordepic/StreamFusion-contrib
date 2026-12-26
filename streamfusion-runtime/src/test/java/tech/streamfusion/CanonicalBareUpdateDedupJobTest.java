@@ -2,7 +2,6 @@ package tech.streamfusion;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -46,6 +45,7 @@ class CanonicalBareUpdateDedupJobTest {
     var fixture = runner.fixtureJar();
     var baseline = prepare("baseline", mini, ttl);
     var switched = prepare("switched", mini, ttl);
+    runner.useStockCheckpoint(switched, nativeFirst, backend, "continue");
     runner.run(fixture, false, baseline, Integer.MAX_VALUE, "none", "baseline", 3, "hashmap");
     runner.run(
         fixture, nativeFirst, switched, 4, "none", "prefix", 3, nativeFirst ? backend : "hashmap");
@@ -86,18 +86,7 @@ class CanonicalBareUpdateDedupJobTest {
           Files.exists(
               switched.resolve(
                   (nativeFirst ? "prefix" : "middle") + "-checkpoint-flush-verified")));
-    for (String stage : List.of("prefix", "middle")) {
-      var savepoint =
-          Path.of(
-              java.net.URI.create(Files.readString(switched.resolve(stage + "-savepoint")).trim()));
-      assertFalse(
-          new String(
-                  Files.readAllBytes(savepoint.resolve("_metadata")), StandardCharsets.ISO_8859_1)
-              .contains("tech.streamfusion"));
-    }
-    assertTrue(
-        Files.exists(
-            switched.resolve((nativeFirst ? "middle" : "suffix") + "-stock-classpath-verified")));
+    runner.verifyHandoffFiles(switched, nativeFirst);
   }
 
   boolean ordinary() {

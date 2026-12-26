@@ -18,6 +18,11 @@ public abstract class FlinkStateBackendCompat implements StateBackend {
         "Flink 2.2 configures state backends through job configuration");
   }
 
+  public static Runnable preserveStockCheckpointBackend(
+      org.apache.flink.streaming.api.environment.StreamExecutionEnvironment environment) {
+    throw new UnsupportedOperationException("Aligned RocksDB checkpoint import requires Flink 1.18");
+  }
+
   public static boolean serializesKeyedValues(CheckpointableKeyedStateBackend<?> backend) {
     return backend instanceof org.apache.flink.state.rocksdb.RocksDBKeyedStateBackend;
   }

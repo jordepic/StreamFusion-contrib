@@ -2,7 +2,6 @@ package tech.streamfusion;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -74,6 +73,7 @@ class CanonicalBufferedDedupJobTest {
     var fixture = runner.fixtureJar();
     var baseline = prepare("baseline", variant, mode);
     var switched = prepare("switched", variant, mode);
+    runner.useStockCheckpoint(switched, nativeFirst, backend, mode);
     int prefix =
         mode.equals("empty")
             ? 0
@@ -157,18 +157,7 @@ class CanonicalBufferedDedupJobTest {
         CanonicalFixtureFactory.committedRows(switched.resolve("committed"), type).stream()
             .sorted()
             .collect(java.util.stream.Collectors.toList()));
-    for (String stage : List.of("prefix", "middle")) {
-      Path savepoint =
-          Path.of(
-              java.net.URI.create(Files.readString(switched.resolve(stage + "-savepoint")).trim()));
-      assertFalse(
-          new String(
-                  Files.readAllBytes(savepoint.resolve("_metadata")), StandardCharsets.ISO_8859_1)
-              .contains("tech.streamfusion"));
-    }
-    assertTrue(
-        Files.exists(
-            switched.resolve((nativeFirst ? "middle" : "suffix") + "-stock-classpath-verified")));
+    runner.verifyHandoffFiles(switched, nativeFirst);
   }
 
   boolean ordinary() {

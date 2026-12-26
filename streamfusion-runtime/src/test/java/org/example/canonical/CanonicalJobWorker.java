@@ -106,6 +106,11 @@ public final class CanonicalJobWorker {
       config.setString(
           "execution.checkpointing.externalized-checkpoint-retention", "RETAIN_ON_CANCELLATION");
     }
+    var checkpointKind = root.resolve("stock-checkpoint-incremental");
+    String incremental = Files.exists(checkpointKind) ? Files.readString(checkpointKind) : null;
+    if (incremental != null) {
+      config.setString("state.backend.incremental", incremental);
+    }
     if (!restore.equals("none")) {
       config.setString(
           "execution.savepoint.path",
@@ -385,10 +390,30 @@ public final class CanonicalJobWorker {
       if (!ordinarySql) verifyNativePlan(root, nativeRun, expectedOperator, explain);
       else if (Files.exists(planFile))
         throw new AssertionError("ordinary SQL fixture must not load a compiled plan");
-      var result =
-          ordinarySql
-              ? table.executeSql(Files.readString(root.resolve("query.sql")))
-              : plan.execute();
+      org.apache.flink.core.execution.JobClient job;
+      if (nativeRun && Files.exists(root.resolve(stage + "-read-stock-checkpoint"))) {
+        var fixture = Class.forName("tech.streamfusion.state.StockCheckpointFixture", true, loader);
+        job =
+            (org.apache.flink.core.execution.JobClient)
+                fixture
+                    .getMethod(
+                        "submit",
+                        StreamTableEnvironment.class,
+                        StreamExecutionEnvironment.class,
+                        MiniCluster.class,
+                        org.apache.flink.table.api.CompiledPlan.class,
+                        String.class,
+                        ClassLoader.class)
+                    .invoke(
+                        null, table, environment, cluster, plan,
+                        Files.readString(root.resolve("query.sql")), loader);
+      } else {
+        var result =
+            ordinarySql
+                ? table.executeSql(Files.readString(root.resolve("query.sql")))
+                : plan.execute();
+        job = result.getJobClient().orElseThrow();
+      }
       if (nativeRun) {
         if (Files.exists(root.resolve("required-over-distinct-views"))) {
           int expected =
@@ -459,7 +484,6 @@ public final class CanonicalJobWorker {
         diagnostics.append(CanonicalWorkerCompat.storage(environment));
         Files.writeString(root.resolve(stage + "-storage.txt"), diagnostics);
       }
-      var job = result.getJobClient().orElseThrow();
       var completion = job.getJobExecutionResult();
       if (limit == Integer.MAX_VALUE) {
         job.getJobExecutionResult().get(90, TimeUnit.SECONDS);
@@ -508,6 +532,9 @@ public final class CanonicalJobWorker {
         try {
           if (nativeCheckpoint) {
             savepoint = cluster.triggerCheckpoint(job.getJobID()).get(90, TimeUnit.SECONDS);
+            if (!nativeRun && Boolean.parseBoolean(incremental)) {
+              savepoint = cluster.triggerCheckpoint(job.getJobID()).get(90, TimeUnit.SECONDS);
+            }
             if (!expectCommitFailure) job.cancel().get(30, TimeUnit.SECONDS);
           } else
             savepoint =

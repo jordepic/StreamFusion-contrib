@@ -2,7 +2,6 @@ package tech.streamfusion;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -60,6 +59,7 @@ class CanonicalRetractingProctimeJobTest {
     var fixture = runner.fixtureJar();
     var baseline = prepare("baseline", compiled, mode);
     var switched = prepare("switched", compiled, mode);
+    runner.useStockCheckpoint(switched, nativeFirst, backend, mode);
     long earliest = Math.floorDiv(System.currentTimeMillis(), 1000) - 5;
     execute(runner, fixture, baseline, false, false, mode, backend, earliest);
     execute(runner, fixture, switched, true, nativeFirst, mode, backend, earliest);
@@ -68,17 +68,7 @@ class CanonicalRetractingProctimeJobTest {
     assertEquals(changes(expectedRows), changes(actualRows));
     assertEquals(materialized(expectedRows), materialized(actualRows));
     assertEquals(expected(switched, Integer.MAX_VALUE), materialized(actualRows));
-    for (String stage : List.of("prefix", "middle")) {
-      var savepoint =
-          Path.of(
-              java.net.URI.create(Files.readString(switched.resolve(stage + "-savepoint")).trim()));
-      assertFalse(
-          new String(
-                  Files.readAllBytes(savepoint.resolve("_metadata")), StandardCharsets.ISO_8859_1)
-              .contains("tech.streamfusion"));
-    }
-    String stockStage = nativeFirst ? "middle" : "suffix";
-    assertTrue(Files.exists(switched.resolve(stockStage + "-stock-classpath-verified")));
+    String stockStage = runner.verifyHandoffFiles(switched, nativeFirst);
     if (!compiled)
       assertTrue(Files.exists(switched.resolve(stockStage + "-ordinary-sql-verified")));
   }

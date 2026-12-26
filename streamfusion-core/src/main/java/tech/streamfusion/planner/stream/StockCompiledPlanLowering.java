@@ -100,6 +100,7 @@ final class StockCompiledPlanLowering {
   private final PlannerBase planner;
   private final Map<Integer, Integer> resolvedStockMaximums = new HashMap<>();
   private final boolean nativeKeyedState;
+  private final boolean keepStockConnectors;
   private final Map<Integer, JsonNode> definitions = new HashMap<>();
   private final Map<Integer, String> stockUids = new HashMap<>();
   private final Map<Integer, ExecNode<?>> stockNodes = new HashMap<>();
@@ -121,6 +122,9 @@ final class StockCompiledPlanLowering {
       StreamGraph resolvedStockGraph,
       org.apache.flink.runtime.jobgraph.JobGraph stockJobGraph) {
     this.planner = planner;
+    keepStockConnectors =
+        CanonicalStateBackend.alignedRocksDBImport(
+            tech.streamfusion.compat.FlinkStateBackendCompat.configuration(planner.getTableConfig()));
     Map<String, Integer> operatorMaximums = new HashMap<>();
     for (var vertex : stockJobGraph.getVertices())
       for (var identity : vertex.getOperatorIDs()) {
@@ -139,7 +143,10 @@ final class StockCompiledPlanLowering {
             });
     nativeKeyedState =
         tech.streamfusion.compat.FlinkStateBackendCompat.prepareNativeStateBackend(
-                planner.getExecEnv(), planner.getTableConfig().getConfiguration())
+                planner.getExecEnv(),
+                keepStockConnectors
+                    ? planner.getTableConfig()
+                    : planner.getTableConfig().getConfiguration())
             == null;
     reader = FlinkPlanCompat.createJsonObjectReader(planner.createSerdeContext());
   }
@@ -176,8 +183,10 @@ final class StockCompiledPlanLowering {
         if (type.startsWith("stream-exec-calc")) {
           RexNode[] projections =
               reader.forType(RexNode[].class).readValue(node.path("projection"));
-          if (Arrays.stream(projections).anyMatch(JsonStringIdentity::containsSensitiveString))
+          if (Arrays.stream(projections).anyMatch(JsonStringIdentity::containsSensitiveString)) {
+            recordFallback("a string expression requires the stock Flink representation");
             return original;
+          }
           if (Arrays.stream(projections).anyMatch(JsonStringIdentity::containsRepresentedCase))
             representedCaseCalcs.add(id);
         }
@@ -186,7 +195,10 @@ final class StockCompiledPlanLowering {
       ExecNodeGraph copy = reader.forType(ExecNodeGraph.class).readValue(json);
       retainStringComparisonInputs(copy.getRootNodes());
       // Captured stock producers give string extrema the original caches through their transpose.
-      if (!stringComparisonInputs.containsAll(representedCaseCalcs)) return original;
+      if (!stringComparisonInputs.containsAll(representedCaseCalcs)) {
+        recordFallback("a string comparison cannot preserve the stock Flink representation");
+        return original;
+      }
       List<ExecNode<?>> roots = new ArrayList<>();
       for (ExecNode<?> root : copy.getRootNodes()) roots.add(lower(root));
       Set<ExecNode<?>> loweredNodes = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -3858,16 +3870,21 @@ final class StockCompiledPlanLowering {
 
   private ExecNode<?> lowerSink(ExecNode<?> stock) throws IOException {
     JsonNode definition = definitions.get(stock.getId());
-    var spec =
-        reader
-            .forType(org.apache.flink.table.planner.plan.nodes.exec.spec.DynamicTableSinkSpec.class)
-            .<org.apache.flink.table.planner.plan.nodes.exec.spec.DynamicTableSinkSpec>readValue(
-                definition.path("dynamicTableSink"));
     var mode =
         reader
             .forType(org.apache.flink.table.connector.ChangelogMode.class)
             .<org.apache.flink.table.connector.ChangelogMode>readValue(
                 definition.path("inputChangelogMode"));
+    Configuration config = new Configuration(planner.getTableConfig().getConfiguration());
+    FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
+    if (keepStockConnectors) {
+      return lowerSinkMaterializer((StreamExecSink) stock, definition, mode, config);
+    }
+    var spec =
+        reader
+            .forType(org.apache.flink.table.planner.plan.nodes.exec.spec.DynamicTableSinkSpec.class)
+            .<org.apache.flink.table.planner.plan.nodes.exec.spec.DynamicTableSinkSpec>readValue(
+                definition.path("dynamicTableSink"));
     ExecNode<?> input = stock.getInputEdges().get(0).getSource();
     RowType inputType = (RowType) input.getOutputType();
     var cluster =
@@ -3891,8 +3908,6 @@ final class StockCompiledPlanLowering {
                     .toArray(
                         new org.apache.flink.table.planner.plan.abilities.sink.SinkAbilitySpec[0]),
             definition.path("requireUpsertMaterialize").asBoolean());
-    Configuration config = new Configuration(planner.getTableConfig().getConfiguration());
-    FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
     for (var extension :
         NativePlannerExtensions.load(planner.getFlinkContext().getClassLoader()).extensions()) {
       var sink = extension.lowerCompiledSink(physical, config, mode);
@@ -4068,6 +4083,7 @@ final class StockCompiledPlanLowering {
   }
 
   private ExecNode<?> lowerSource(StreamExecTableSourceScan stock) throws IOException {
+    if (keepStockConnectors) return stock;
     var spec =
         reader
             .forType(DynamicTableSourceSpec.class)
@@ -4981,6 +4997,11 @@ final class StockCompiledPlanLowering {
 
   private void recordFallback(String reason) {
     fallbackReasons.add(reason);
+  }
+
+  String checkpointFallbackReason() {
+    if (fallbackReasons.isEmpty()) return "the stock state or operator shape is unbound";
+    return String.join(", ", new LinkedHashSet<>(fallbackReasons));
   }
 
   private void logDiagnostics(ExecNodeGraph result) {

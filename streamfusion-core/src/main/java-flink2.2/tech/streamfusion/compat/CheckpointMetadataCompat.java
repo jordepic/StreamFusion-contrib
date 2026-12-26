@@ -12,6 +12,8 @@ public final class CheckpointMetadataCompat {
   }
 
   public static String alignedCheckpointGraphDifference(
+      org.apache.flink.streaming.api.graph.StreamGraph stockStream,
+      org.apache.flink.streaming.api.graph.StreamGraph acceleratedStream,
       org.apache.flink.runtime.jobgraph.JobGraph stock,
       org.apache.flink.runtime.jobgraph.JobGraph accelerated) {
     throw new UnsupportedOperationException("Aligned RocksDB checkpoint import requires Flink 1.18");

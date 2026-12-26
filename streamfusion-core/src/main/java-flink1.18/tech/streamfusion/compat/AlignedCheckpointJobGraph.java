@@ -6,6 +6,10 @@ import java.util.stream.Collectors;
 import org.apache.flink.runtime.jobgraph.JobEdge;
 import org.apache.flink.runtime.jobgraph.JobGraph;
 import org.apache.flink.runtime.jobgraph.JobVertex;
+import org.apache.flink.streaming.api.graph.StreamGraph;
+import org.apache.flink.streaming.api.graph.StreamGraphHasherV2;
+import org.apache.flink.streaming.api.graph.StreamNode;
+import org.apache.flink.util.StringUtils;
 
 /** Compares the deployed Flink 1.18 topology, independent of operator implementation and wire type. */
 public final class AlignedCheckpointJobGraph {
@@ -34,6 +38,26 @@ public final class AlignedCheckpointJobGraph {
       if (!sameResources(original, replacement)) return "resource assignment changed in " + label;
       if (!sameInputs(original.getInputs(), replacement.getInputs())) {
         return "input routes changed in " + label;
+      }
+    }
+    return null;
+  }
+
+  static String operatorResourceDifference(StreamGraph stock, StreamGraph accelerated) {
+    var hasher = new StreamGraphHasherV2();
+    var replacements = new java.util.HashMap<String, StreamNode>();
+    hasher
+        .traverseStreamGraphAndGenerateHashes(accelerated)
+        .forEach(
+            (node, hash) ->
+                replacements.put(StringUtils.byteToHexString(hash), accelerated.getStreamNode(node)));
+    for (var entry : hasher.traverseStreamGraphAndGenerateHashes(stock).entrySet()) {
+      var original = stock.getStreamNode(entry.getKey());
+      var replacement = replacements.get(StringUtils.byteToHexString(entry.getValue()));
+      if (replacement == null
+          || !original.getMinResources().equals(replacement.getMinResources())
+          || !original.getPreferredResources().equals(replacement.getPreferredResources())) {
+        return "operator resource assignment changed for " + original.getOperatorName();
       }
     }
     return null;
