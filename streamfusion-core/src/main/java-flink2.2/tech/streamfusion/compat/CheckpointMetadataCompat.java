@@ -11,12 +11,37 @@ public final class CheckpointMetadataCompat {
     return false;
   }
 
+  public static boolean supportsHandoffGraph(org.apache.flink.table.delegation.Executor executor) {
+    return false;
+  }
+
+  public static boolean supportsHandoffBackend(
+      org.apache.flink.runtime.state.StateBackend backend) {
+    return false;
+  }
+
+  public static void fuseHandoffGraph(
+      org.apache.flink.streaming.api.graph.StreamGraph stock,
+      org.apache.flink.streaming.api.graph.StreamGraph nativeGraph,
+      java.util.Map<Integer, Integer> bindings,
+      ClassLoader loader) {
+    throw new UnsupportedOperationException(
+        "Aligned RocksDB checkpoint import requires Flink 1.18");
+  }
+
+  public static java.util.List<org.apache.flink.api.dag.Transformation<?>> preparedHandoff(
+      java.util.List<org.apache.flink.api.dag.Transformation<?>> original,
+      org.apache.flink.streaming.api.graph.StreamGraph graph,
+      org.apache.flink.streaming.api.environment.StreamExecutionEnvironment environment) {
+    throw new UnsupportedOperationException(
+        "Aligned RocksDB checkpoint import requires Flink 1.18");
+  }
+
   public static String alignedCheckpointGraphDifference(
-      org.apache.flink.streaming.api.graph.StreamGraph stockStream,
-      org.apache.flink.streaming.api.graph.StreamGraph acceleratedStream,
       org.apache.flink.runtime.jobgraph.JobGraph stock,
       org.apache.flink.runtime.jobgraph.JobGraph accelerated) {
-    throw new UnsupportedOperationException("Aligned RocksDB checkpoint import requires Flink 1.18");
+    throw new UnsupportedOperationException(
+        "Aligned RocksDB checkpoint import requires Flink 1.18");
   }
 
   public static void resetStorage(

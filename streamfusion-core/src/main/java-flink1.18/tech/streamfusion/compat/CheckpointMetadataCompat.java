@@ -13,15 +13,39 @@ public final class CheckpointMetadataCompat {
     return true;
   }
 
+  public static boolean supportsHandoffGraph(org.apache.flink.table.delegation.Executor executor) {
+    return HandoffExecutorFactory.supports(executor);
+  }
+
+  public static boolean supportsHandoffBackend(
+      org.apache.flink.runtime.state.StateBackend backend) {
+    var stock = tech.streamfusion.state.CanonicalStateBackend.unwrap(backend);
+    return stock instanceof org.apache.flink.contrib.streaming.state.EmbeddedRocksDBStateBackend
+        || stock instanceof org.apache.flink.contrib.streaming.state.RocksDBStateBackend
+        || stock instanceof tech.streamfusion.state.RocksDBNativeStateBackend;
+  }
+
+  public static void fuseHandoffGraph(
+      org.apache.flink.streaming.api.graph.StreamGraph stock,
+      org.apache.flink.streaming.api.graph.StreamGraph nativeGraph,
+      java.util.Map<Integer, Integer> bindings,
+      ClassLoader loader) {
+    HandoffGraph.fuse(stock, nativeGraph, bindings, loader);
+  }
+
+  public static java.util.List<org.apache.flink.api.dag.Transformation<?>> preparedHandoff(
+      java.util.List<org.apache.flink.api.dag.Transformation<?>> original,
+      org.apache.flink.streaming.api.graph.StreamGraph graph,
+      org.apache.flink.streaming.api.environment.StreamExecutionEnvironment environment) {
+    graph.setStateBackend(environment.getStateBackend());
+    graph.setCheckpointStorage(environment.getCheckpointConfig().getCheckpointStorage());
+    return HandoffExecutorFactory.prepared(original, graph);
+  }
+
   public static String alignedCheckpointGraphDifference(
-      org.apache.flink.streaming.api.graph.StreamGraph stockStream,
-      org.apache.flink.streaming.api.graph.StreamGraph acceleratedStream,
       org.apache.flink.runtime.jobgraph.JobGraph stock,
       org.apache.flink.runtime.jobgraph.JobGraph accelerated) {
-    String difference = AlignedCheckpointJobGraph.difference(stock, accelerated);
-    return difference == null
-        ? AlignedCheckpointJobGraph.operatorResourceDifference(stockStream, acceleratedStream)
-        : difference;
+    return AlignedCheckpointJobGraph.difference(stock, accelerated);
   }
 
   public static void resetStorage(

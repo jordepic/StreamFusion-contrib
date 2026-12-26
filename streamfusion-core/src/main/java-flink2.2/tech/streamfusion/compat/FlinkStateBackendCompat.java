@@ -20,11 +20,25 @@ public abstract class FlinkStateBackendCompat implements StateBackend {
 
   public static Runnable preserveStockCheckpointBackend(
       org.apache.flink.streaming.api.environment.StreamExecutionEnvironment environment) {
-    throw new UnsupportedOperationException("Aligned RocksDB checkpoint import requires Flink 1.18");
+    throw new UnsupportedOperationException(
+        "Aligned RocksDB checkpoint import requires Flink 1.18");
   }
 
   public static boolean serializesKeyedValues(CheckpointableKeyedStateBackend<?> backend) {
     return backend instanceof org.apache.flink.state.rocksdb.RocksDBKeyedStateBackend;
+  }
+
+  public static int stockTimerHeader() {
+    return -1;
+  }
+
+  public static void restoreStockCheckpointTimers(
+      CheckpointableKeyedStateBackend<org.apache.flink.table.data.RowData> backend,
+      Iterable<KeyGroupStatePartitionStreamProvider> partitions,
+      int maxParallelism,
+      ClassLoader loader) {
+    throw new UnsupportedOperationException(
+        "Aligned RocksDB checkpoint import requires Flink 1.18");
   }
 
   public static int keyGroupPrefixBytes(CheckpointableKeyedStateBackend<?> backend) {

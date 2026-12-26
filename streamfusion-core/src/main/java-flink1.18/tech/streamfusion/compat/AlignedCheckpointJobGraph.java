@@ -8,7 +8,6 @@ import org.apache.flink.runtime.jobgraph.JobGraph;
 import org.apache.flink.runtime.jobgraph.JobVertex;
 import org.apache.flink.streaming.api.graph.StreamGraph;
 import org.apache.flink.streaming.api.graph.StreamGraphHasherV2;
-import org.apache.flink.streaming.api.graph.StreamNode;
 import org.apache.flink.util.StringUtils;
 
 /** Compares the deployed Flink 1.18 topology, independent of operator implementation and wire type. */
@@ -44,23 +43,36 @@ public final class AlignedCheckpointJobGraph {
   }
 
   static String operatorResourceDifference(StreamGraph stock, StreamGraph accelerated) {
+    return operatorResources(stock).apply(accelerated);
+  }
+
+  static java.util.function.Function<StreamGraph, String> operatorResources(StreamGraph stock) {
+    var resources = resourceAssignments(stock);
+    return accelerated -> {
+      var replacements = resourceAssignments(accelerated);
+      for (var entry : resources.entrySet())
+        if (!entry.getValue().equals(replacements.get(entry.getKey())))
+          return "operator resource assignment changed for " + entry.getKey();
+      return null;
+    };
+  }
+
+  private static java.util.Map<String, List<org.apache.flink.api.common.operators.ResourceSpec>>
+      resourceAssignments(StreamGraph graph) {
     var hasher = new StreamGraphHasherV2();
-    var replacements = new java.util.HashMap<String, StreamNode>();
+    var assignments =
+        new java.util.LinkedHashMap<
+            String, List<org.apache.flink.api.common.operators.ResourceSpec>>();
     hasher
-        .traverseStreamGraphAndGenerateHashes(accelerated)
+        .traverseStreamGraphAndGenerateHashes(graph)
         .forEach(
-            (node, hash) ->
-                replacements.put(StringUtils.byteToHexString(hash), accelerated.getStreamNode(node)));
-    for (var entry : hasher.traverseStreamGraphAndGenerateHashes(stock).entrySet()) {
-      var original = stock.getStreamNode(entry.getKey());
-      var replacement = replacements.get(StringUtils.byteToHexString(entry.getValue()));
-      if (replacement == null
-          || !original.getMinResources().equals(replacement.getMinResources())
-          || !original.getPreferredResources().equals(replacement.getPreferredResources())) {
-        return "operator resource assignment changed for " + original.getOperatorName();
-      }
-    }
-    return null;
+            (id, hash) -> {
+              var node = graph.getStreamNode(id);
+              assignments.put(
+                  node.getOperatorName() + " (" + StringUtils.byteToHexString(hash) + ")",
+                  List.of(node.getMinResources(), node.getPreferredResources()));
+            });
+    return assignments;
   }
 
   private static List<List<String>> operatorIds(JobVertex vertex) {

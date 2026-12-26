@@ -32,7 +32,8 @@ public class ColumnarKeyGroupPartitioner
     this(maxParallelism, recoverable, false);
   }
 
-  private ColumnarKeyGroupPartitioner(int maxParallelism, boolean recoverable, boolean singleton) {
+  protected ColumnarKeyGroupPartitioner(
+      int maxParallelism, boolean recoverable, boolean singleton) {
     this.recoverable = recoverable;
     this.singleton = singleton;
     configure(maxParallelism);

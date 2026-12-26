@@ -35,15 +35,20 @@ public abstract class FlinkStateBackendCompat implements StateBackend {
         if (environment.getStateBackend() != backend) {
           setPlanningField(
               org.apache.flink.streaming.api.environment.StreamExecutionEnvironment.class,
-              environment, "defaultStateBackend", backend);
+              environment,
+              "defaultStateBackend",
+              backend);
         }
         if (checkpoint.getCheckpointStorage() != storage) {
           setPlanningField(
               org.apache.flink.streaming.api.environment.CheckpointConfig.class,
-              checkpoint, "storage", storage);
+              checkpoint,
+              "storage",
+              storage);
         }
       } catch (ReflectiveOperationException failure) {
-        throw new IllegalStateException("Cannot restore the stock checkpoint configuration", failure);
+        throw new IllegalStateException(
+            "Cannot restore the stock checkpoint configuration", failure);
       }
     };
   }
@@ -58,6 +63,19 @@ public abstract class FlinkStateBackendCompat implements StateBackend {
 
   public static boolean serializesKeyedValues(CheckpointableKeyedStateBackend<?> backend) {
     return backend instanceof org.apache.flink.contrib.streaming.state.RocksDBKeyedStateBackend;
+  }
+
+  public static int stockTimerHeader() {
+    return StockCheckpointTimers.VERSIONED_HEADER;
+  }
+
+  public static void restoreStockCheckpointTimers(
+      CheckpointableKeyedStateBackend<org.apache.flink.table.data.RowData> backend,
+      Iterable<KeyGroupStatePartitionStreamProvider> partitions,
+      int maxParallelism,
+      ClassLoader loader)
+      throws Exception {
+    StockCheckpointTimers.restore(backend, partitions, maxParallelism, loader);
   }
 
   public static int keyGroupPrefixBytes(CheckpointableKeyedStateBackend<?> backend) {

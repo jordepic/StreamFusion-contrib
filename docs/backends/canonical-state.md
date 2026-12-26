@@ -158,33 +158,37 @@ tests were reused. Benchmarking remains deferred; exact-head hosted checks still
 
 ## Flink 1.18 aligned checkpoint handoff
 
-The branch goal is a one-way handoff from a retained stock Flink 1.18.1 RocksDB checkpoint,
+The handoff restores a retained stock Flink 1.18.1 RocksDB checkpoint into StreamFusion,
 including Paimon and MaxCompute source positions and pending sink commits. The deployed job
 graph must keep its vertex and operator identities, chain membership, parallelism, resources and
 partitioning. Row/Arrow conversion belongs inside the existing source and sink operators.
 Qualification requires accelerated continuation and a subsequent StreamFusion checkpoint restore
 with the same committed results as stock Flink.
 
-The internal `streamfusion.flink118.aligned-checkpoint-import` option is off by default. The
-planner compares the deployed candidate job graph against stock and explains why it runs the
-Flink plan if vertex or operator identities, task boundaries, resource assignments, or state
-bindings differ. The
-restore component reads the checkpoint's original identities and rejects in-flight channel state.
-It uses Flink's RocksDB reader and the original key serializer to open full and incremental
-checkpoints for bound state layouts. Both kinds of stock snapshots are exercised by a First-N
-component test that continues natively and then restores a StreamFusion checkpoint.
+Enable `streamfusion.flink118.aligned-checkpoint-import` on Flink 1.18.1 and supply the retained
+checkpoint through Flink's normal restore settings. The option defaults to off. StreamFusion
+derives the accelerated job from the original SQL stream graph and installs the native
+implementations on the existing nodes. Sources, writers and committers use their released Flink
+state and coordinators. Existing operators perform the row and Arrow conversions and split Arrow
+batches across the stock routes. EXPLAIN lists the installed native operators or the reason the
+job uses the stock plan.
+
+Restore uses the checkpoint's original operator IDs. It opens full and incremental RocksDB
+checkpoints through Flink with the original key serializer and reuses the canonical state
+contracts to load compatible native state. Operators that keep Flink-managed state restore it
+through Flink. The path rejects in-flight channel state and unaligned checkpointing. StreamFusion
+writes its own regular checkpoints after the handoff.
 
 Selected isolated SQL continuation tests can exercise the same path with
 `-Dstreamfusion.test.stockRocksDBCheckpoint=true` in `sf.extraJvmArgs` on Flink 1.18. They
-trigger retained Flink checkpoints and use the canonical ID map on a test-only metadata copy to
-isolate state conversion from graph compatibility. The next phase restores its first StreamFusion
-checkpoint and checks committed results against the stock run. The tests use incremental
-checkpoints by default and accept `-Dstreamfusion.test.stockRocksDBFullCheckpoint=true` for a full
-checkpoint. They use the stock RocksDB timer service. Heap-backed timer import remains unqualified.
-
-Boundary fusion and cross-engine connector and operator qualification are still pending. The
-internal option does not yet provide a graph-preserving accelerated handoff for production
-Flink SQL jobs.
+submit through the Flink 1.18 executor, compare the deployed vertices, require positive native
+input, check committed results against stock, and restart from a subsequent StreamFusion
+checkpoint. Coverage includes aggregates, deduplication, rank, windows, OVER, joins, temporal sort,
+changelog normalization, and sink materialization. Incremental cases restore after Flink takes a
+second checkpoint, exercising shared files. Use `-Dstreamfusion.test.stockRocksDBFullCheckpoint=true`
+for full checkpoints. When Flink stores heap-backed timers in a separate raw handle, the importer
+reads it through Flink's released timer reader and checks the recorded key groups before installing
+the timers.
 
 ## Streaming stock-state capture
 

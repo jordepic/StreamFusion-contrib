@@ -2172,3 +2172,12 @@ Stock-only JSON/Smile serialization is qualified on Flink 2.2. The shared Paimon
 suite keeps its original native-plan execution checks on Flink 1.18; it applies the additional
 stock-plan serialization assertions only to Flink 2.2. This preserves the documented version
 boundary without skipping the existing connector tests on either line.
+
+### Flink 1.18 aligned checkpoint handoff
+
+With [aligned checkpoint handoff](../backends/canonical-state.md#flink-118-aligned-checkpoint-handoff)
+enabled, the SQL planner retains the released Paimon reader, writer and committer. Flink restores
+their checkpoint state and StreamFusion converts rows at their existing graph boundaries.
+`PaimonAlignedCheckpointHandoffTest` checks committed results for fixed and dynamic buckets
+across a stock checkpoint and a subsequent StreamFusion checkpoint. It compares the deployed graph
+at each restart.

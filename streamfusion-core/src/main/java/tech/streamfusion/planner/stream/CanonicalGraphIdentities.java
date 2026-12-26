@@ -26,6 +26,26 @@ final class CanonicalGraphIdentities {
       Map<Integer, Integer> runtimeToStock,
       Set<Integer> nativeOnly,
       ClassLoader loader) {
+    var bindings = bindNodes(stock, runtime, runtimeToStock, nativeOnly, loader);
+    Map<Integer, byte[]> stockHashes =
+        new StreamGraphHasherV2().traverseStreamGraphAndGenerateHashes(stock);
+    Map<Integer, byte[]> nativeHashes =
+        new StreamGraphHasherV2().traverseStreamGraphAndGenerateHashes(runtime);
+    Map<String, String> identities = new HashMap<>();
+    bindings.forEach(
+        (nativeId, stockId) ->
+            identities.put(
+                StringUtils.byteToHexString(nativeHashes.get(nativeId)),
+                StringUtils.byteToHexString(stockHashes.get(stockId))));
+    return Map.copyOf(identities);
+  }
+
+  static Map<Integer, Integer> bindNodes(
+      StreamGraph stock,
+      StreamGraph runtime,
+      Map<Integer, Integer> runtimeToStock,
+      Set<Integer> nativeOnly,
+      ClassLoader loader) {
     Map<Integer, StreamNode> stockNodes = nodes(stock, Set.of());
     Map<Integer, StreamNode> runtimeNodes = nodes(runtime, nativeOnly);
     for (int id : nativeOnly) {
@@ -99,17 +119,7 @@ final class CanonicalGraphIdentities {
             "Native lowering changed the logical topology at operator " + binding.getValue());
       }
     }
-    Map<Integer, byte[]> stockHashes =
-        new StreamGraphHasherV2().traverseStreamGraphAndGenerateHashes(stock);
-    Map<Integer, byte[]> nativeHashes =
-        new StreamGraphHasherV2().traverseStreamGraphAndGenerateHashes(runtime);
-    Map<String, String> identities = new HashMap<>();
-    bindings.forEach(
-        (nativeId, stockId) ->
-            identities.put(
-                StringUtils.byteToHexString(nativeHashes.get(nativeId)),
-                StringUtils.byteToHexString(stockHashes.get(stockId))));
-    return Map.copyOf(identities);
+    return Map.copyOf(bindings);
   }
 
   static boolean isExtensionStatelessOperator(Class<?> operator, ClassLoader loader) {

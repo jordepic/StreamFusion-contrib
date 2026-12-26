@@ -3,6 +3,14 @@ package org.example.canonical;
 final class CanonicalWorkerCompat {
   private CanonicalWorkerCompat() {}
 
+  static boolean supportsHandoffExecutor() {
+    return false;
+  }
+
+  static void verifyHeapTimerCheckpoint(String pointer) {
+    throw new UnsupportedOperationException("This stock checkpoint fixture requires Flink 1.18");
+  }
+
   static String operatorName(org.apache.flink.runtime.checkpoint.OperatorState state) {
     return state.getOperatorName().orElse("");
   }

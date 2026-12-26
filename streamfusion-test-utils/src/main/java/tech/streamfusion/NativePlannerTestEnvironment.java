@@ -62,6 +62,8 @@ public final class NativePlannerTestEnvironment {
       throws IOException {
     String service = "META-INF/services/org.apache.flink.table.factories.Factory";
     ClassLoader parent = NativePlannerTestEnvironment.class.getClassLoader();
+    String handoffExecutor = "tech.streamfusion.compat.HandoffExecutorFactory";
+    boolean handoff = parent.getResource(handoffExecutor.replace('.', '/') + ".class") != null;
     var providers = new LinkedHashSet<String>();
     for (URL resource : Collections.list(parent.getResources(service))) {
       try (var input = resource.openStream()) {
@@ -71,11 +73,17 @@ public final class NativePlannerTestEnvironment {
             .filter(line -> !line.isEmpty())
             .filter(line -> !line.endsWith(".DefaultPlannerFactory"))
             .filter(line -> !line.endsWith(".DelegatePlannerFactory"))
+            .filter(
+                line ->
+                    !handoff
+                        || !line.endsWith(".DefaultExecutorFactory")
+                            && !line.endsWith(".DelegateExecutorFactory"))
             .forEach(providers::add);
       }
     }
     providers.addAll(java.util.Arrays.asList(factories));
     providers.add("tech.streamfusion.planner.StreamFusionPlannerFactory");
+    if (handoff) providers.add(handoffExecutor);
     var file = Files.createTempFile("streamfusion-planner-service", ".txt");
     file.toFile().deleteOnExit();
     Files.write(file, providers);

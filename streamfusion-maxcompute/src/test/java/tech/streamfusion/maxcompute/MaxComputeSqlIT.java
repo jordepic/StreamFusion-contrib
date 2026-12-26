@@ -76,6 +76,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tech.streamfusion.CheckpointHandoffFixture;
 import tech.streamfusion.NativePlannerTestEnvironment;
 import tech.streamfusion.planner.NativePlanner;
 
@@ -593,6 +594,174 @@ class MaxComputeSqlIT {
       }
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true,false", "false,true"})
+  void stockSourceAndUpsertSinkContinueAcrossAlignedCheckpointHandoff(
+      boolean incremental, boolean partitioned, @TempDir Path checkpoints)
+      throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String target = source + "_target";
+    String partition = partitioned ? "out" : null;
+    try {
+      sql(
+          odps,
+          "CREATE TABLE "
+              + source
+              + "(id BIGINT NOT NULL,payload STRING,quantity BIGINT,PRIMARY KEY(id))"
+              + " PARTITIONED BY(ds STRING) TBLPROPERTIES('transactional'='true')");
+      sql(odps, "ALTER TABLE " + source + " ADD PARTITION(ds='west')");
+      sql(
+          odps,
+          "CREATE TABLE "
+              + target
+              + "(id BIGINT NOT NULL,total BIGINT,PRIMARY KEY(id))"
+              + (partitioned ? " PARTITIONED BY(ds STRING)" : "")
+              + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      if (partitioned) sql(odps, "ALTER TABLE " + target + " ADD PARTITION(ds='out')");
+      try (var storage = MaxComputeContinuousReadFixture.manualAppendDiscovery(endpoint, source);
+          var fixture = new CheckpointHandoffFixture(checkpoints, incremental)) {
+        java.util.function.Consumer<StreamTableEnvironment> catalog =
+            tables -> {
+              tables.executeSql(
+                  "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
+                      + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+                      + options(storage.endpoint(), source)
+                      + ",'scan.mode'='from-snapshot','scan.snapshot-version'='10',"
+                      + "'scan.incremental.mode'='append','continuousDiscoveryInterval'='30 s')");
+              tables.executeSql(
+                  "CREATE TABLE dst(id BIGINT NOT NULL,total BIGINT"
+                      + (partitioned ? ",ds STRING" : "")
+                      + ",PRIMARY KEY(id) NOT ENFORCED)"
+                      + (partitioned ? " PARTITIONED BY(ds)" : "")
+                      + " WITH ("
+                      + options(endpoint, target)
+                      + ",'sink.operation'='upsert','sink.coordinator.enable'='true')");
+            };
+        String query =
+            "INSERT INTO dst"
+                + (partitioned ? " PARTITION(ds='out')" : "")
+                + " SELECT MOD(id,CAST(16 AS BIGINT)), SUM(quantity) FROM src WHERE ds='west'"
+                + " GROUP BY MOD(id,CAST(16 AS BIGINT))";
+        var stock = fixture.submit(query, catalog, null, false);
+        awaitHandoffRows(odps, endpoint, target, partition, stock, List.of("1:10"));
+        var vertices = fixture.vertices(stock);
+        var stockCheckpoint = fixture.checkpoint(stock);
+        stock.cancel().get(30, TimeUnit.SECONDS);
+
+        storage.publishNextVersion();
+        var nativeJob = fixture.submit(query, catalog, stockCheckpoint, true);
+        assertEquals(vertices, fixture.vertices(nativeJob));
+        awaitHandoffRows(odps, endpoint, target, partition, nativeJob, List.of("1:30"));
+        var nativeCheckpoint = fixture.checkpoint(nativeJob);
+        nativeJob.cancel().get(30, TimeUnit.SECONDS);
+
+        storage.publishThirdVersion();
+        var resumed = fixture.submit(query, catalog, nativeCheckpoint, true);
+        assertEquals(vertices, fixture.vertices(resumed));
+        awaitHandoffRows(odps, endpoint, target, partition, resumed, List.of("1:60"));
+        resumed.cancel().get(30, TimeUnit.SECONDS);
+        assertEquals(3, storage.dataRequests.size(), storage.dataRequests.toString());
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+      sql(odps, "DROP TABLE IF EXISTS " + source);
+    }
+  }
+
+  @Test
+  void stockStorageAppendSinkContinuesAcrossAlignedCheckpointHandoff(@TempDir Path checkpoints)
+      throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    try (var fixture = new CheckpointHandoffFixture(checkpoints, false)) {
+      sql(odps, "CREATE TABLE " + target + "(id BIGINT) PARTITIONED BY(ds STRING)");
+      sql(odps, "ALTER TABLE " + target + " ADD PARTITION(ds='out')");
+      java.util.function.Consumer<StreamTableEnvironment> catalog =
+          tables -> {
+            tables.getConfig().set("table.exec.resource.default-parallelism", "1");
+            // Keep periodic checkpoints from committing another append batch before cancellation.
+            tables.getConfig().set("execution.checkpointing.interval", "1 min");
+            tables.executeSql(
+                "CREATE TABLE src(id BIGINT) WITH ('connector'='datagen','rows-per-second'='2',"
+                    + "'fields.id.kind'='sequence','fields.id.start'='0','fields.id.end'='39')");
+            tables.executeSql(
+                "CREATE TABLE dst(id BIGINT,ds STRING) PARTITIONED BY(ds) WITH ("
+                    + options(endpoint, target)
+                    + ",'sink.coordinator.enable'='false')");
+          };
+      String query = "INSERT INTO dst PARTITION(ds='out') SELECT id + 1 FROM src";
+      var stock = fixture.submit(query, catalog, null, false);
+      var vertices = fixture.vertices(stock);
+      var stockCheckpoint = appendCheckpoint(fixture, odps, endpoint, target, stock, 2);
+      stock.cancel().get(30, TimeUnit.SECONDS);
+      int stockCount = readback(odps, endpoint, target, "out").size();
+
+      var nativeJob = fixture.submit(query, catalog, stockCheckpoint, true);
+      assertEquals(vertices, fixture.vertices(nativeJob));
+      var nativeCheckpoint =
+          appendCheckpoint(fixture, odps, endpoint, target, nativeJob, stockCount + 2);
+      nativeJob.cancel().get(30, TimeUnit.SECONDS);
+      int nativeCount = readback(odps, endpoint, target, "out").size();
+
+      var resumed =
+          fixture.submit(
+              query,
+              tables -> {
+                catalog.accept(tables);
+                tables.getConfig().set("execution.checkpointing.interval", "250 ms");
+              },
+              nativeCheckpoint,
+              true);
+      assertEquals(vertices, fixture.vertices(resumed));
+      resumed.getJobExecutionResult().get(55, TimeUnit.SECONDS);
+      var expected =
+          java.util.stream.LongStream.rangeClosed(1, 40)
+              .boxed()
+              .collect(java.util.stream.Collectors.toList());
+      assertTrue(nativeCount > stockCount);
+      assertEquals(expected, readback(odps, endpoint, target, "out"));
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + target);
+    }
+  }
+
+  private static String appendCheckpoint(
+      CheckpointHandoffFixture fixture,
+      Odps odps,
+      String endpoint,
+      String target,
+      JobClient job,
+      int count)
+      throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+    do {
+      String checkpoint = fixture.checkpoint(job);
+      if (readback(odps, endpoint, target, "out").size() >= count) return checkpoint;
+      Thread.sleep(150);
+    } while (System.nanoTime() < deadline);
+    throw new AssertionError("MaxCompute did not commit " + count + " rows");
+  }
+
+  private static void awaitHandoffRows(
+      Odps odps,
+      String endpoint,
+      String target,
+      String partition,
+      JobClient job,
+      List<String> expected)
+      throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(55);
+    while (!readKeyValues(odps, endpoint, target, partition).equals(expected)) {
+      assertTrue(System.nanoTime() < deadline, "MaxCompute commits did not reach " + expected);
+      if (job.getJobStatus().get(5, TimeUnit.SECONDS).isGloballyTerminalState())
+        job.getJobExecutionResult().get(5, TimeUnit.SECONDS);
+      Thread.sleep(150);
     }
   }
 

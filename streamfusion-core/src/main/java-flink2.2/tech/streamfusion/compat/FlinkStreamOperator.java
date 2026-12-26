@@ -4,6 +4,10 @@ import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
 
 /** Keep columnar operators in the upstream task chain when Flink's topology permits it. */
 public abstract class FlinkStreamOperator<OUT> extends AbstractStreamOperator<OUT> {
+  final org.apache.flink.util.OutputTag<?> handoffOutputTag() {
+    return null;
+  }
+
   private static final long serialVersionUID = 1L;
   private final tech.streamfusion.configuration.NativeRuntimeOptions runtimeOptions =
       tech.streamfusion.configuration.NativeRuntimeOptions.capture();

@@ -35,17 +35,7 @@ public final class ColumnarShuffleOutput {
       boolean recoverable,
       boolean singleton,
       boolean batch) {
-    ClassLoader loader = operator.getUserCodeClassloader();
-    List<NonChainedOutput> outputs =
-        operator.getOperatorConfig().getOperatorNonChainedOutputs(loader);
-    checkState(
-        outputs.size() == 1 && operator.getOperatorConfig().getChainedOutputs(loader).isEmpty(),
-        "Native shuffle splitter requires exactly one non-chained keyed output: batch=%s outputs=%s"
-            + " chained=%s",
-        batch,
-        outputs,
-        operator.getOperatorConfig().getChainedOutputs(loader));
-    NonChainedOutput output = outputs.get(0);
+    NonChainedOutput output = output(operator, batch);
     checkState(
         output.getPartitioner() instanceof ColumnarKeyGroupPartitioner
             && (batch
@@ -64,17 +54,7 @@ public final class ColumnarShuffleOutput {
         partitioner.maxParallelism() == maxParallelism && partitioner.recoverable() == recoverable,
         "Native shuffle splitter and partitioner disagree on key groups or recovery protocol");
 
-    List<NonChainedOutput> taskOutputs =
-        operator.getContainingTask().getConfiguration().getVertexNonChainedOutputs(loader);
-    // Task writer order follows the vertex outputs, not this chained operator's output list.
-    int writerIndex = taskOutputs.indexOf(output);
-    checkState(writerIndex >= 0, "Native shuffle output is missing from the task output list");
-    checkState(
-        writerIndex < operator.getContainingTask().getEnvironment().getAllWriters().length,
-        "Native shuffle output writer %s is missing from the task environment",
-        writerIndex);
-    ResultPartitionWriter writer =
-        operator.getContainingTask().getEnvironment().getWriter(writerIndex);
+    ResultPartitionWriter writer = writer(operator, output);
     int targetKeyGroups = writer.getNumTargetKeyGroups();
     int channels = writer.getNumberOfSubpartitions();
     if (singleton) {
@@ -106,5 +86,43 @@ public final class ColumnarShuffleOutput {
     int routingGroups = batch ? targetKeyGroups : maxParallelism;
     checkState(routingGroups >= channels, "Native shuffle has fewer routing groups than channels");
     return new int[] {channels, routingGroups};
+  }
+
+  static NonChainedOutput output(AbstractStreamOperator<?> operator, boolean batch) {
+    ClassLoader loader = operator.getUserCodeClassloader();
+    List<NonChainedOutput> outputs =
+        operator.getOperatorConfig().getOperatorNonChainedOutputs(loader);
+    var tag =
+        operator instanceof FlinkStreamOperator
+            ? ((FlinkStreamOperator<?>) operator).handoffOutputTag()
+            : null;
+    if (tag != null)
+      outputs =
+          outputs.stream()
+              .filter(output -> tag.equals(output.getOutputTag()))
+              .collect(java.util.stream.Collectors.toList());
+    var chained = operator.getOperatorConfig().getChainedOutputs(loader);
+    checkState(
+        outputs.size() == 1 && (tag != null || chained.isEmpty()),
+        "Native shuffle splitter requires exactly one non-chained keyed output: batch=%s outputs=%s"
+            + " chained=%s",
+        batch,
+        outputs,
+        chained);
+    return outputs.get(0);
+  }
+
+  static ResultPartitionWriter writer(AbstractStreamOperator<?> operator, NonChainedOutput output) {
+    ClassLoader loader = operator.getUserCodeClassloader();
+    List<NonChainedOutput> taskOutputs =
+        operator.getContainingTask().getConfiguration().getVertexNonChainedOutputs(loader);
+    // Task writer order follows the vertex outputs, not this chained operator's output list.
+    int writerIndex = taskOutputs.indexOf(output);
+    checkState(writerIndex >= 0, "Native shuffle output is missing from the task output list");
+    checkState(
+        writerIndex < operator.getContainingTask().getEnvironment().getAllWriters().length,
+        "Native shuffle output writer %s is missing from the task environment",
+        writerIndex);
+    return operator.getContainingTask().getEnvironment().getWriter(writerIndex);
   }
 }

@@ -3,6 +3,22 @@ package org.example.canonical;
 final class CanonicalWorkerCompat {
   private CanonicalWorkerCompat() {}
 
+  static boolean supportsHandoffExecutor() {
+    return true;
+  }
+
+  static void verifyHeapTimerCheckpoint(String pointer) throws Exception {
+    var path = java.nio.file.Path.of(java.net.URI.create(pointer)).resolve("_metadata");
+    try (var input = new java.io.DataInputStream(java.nio.file.Files.newInputStream(path))) {
+      var metadata = org.apache.flink.runtime.checkpoint.Checkpoints.loadCheckpointMetadata(
+          input, Thread.currentThread().getContextClassLoader(), pointer);
+      if (metadata.getOperatorStates().stream()
+          .flatMap(operator -> operator.getStates().stream())
+          .noneMatch(subtask -> !subtask.getRawKeyedState().isEmpty()))
+        throw new AssertionError("Flink did not checkpoint heap timers");
+    }
+  }
+
   static String operatorName(org.apache.flink.runtime.checkpoint.OperatorState state) {
     return "";
   }

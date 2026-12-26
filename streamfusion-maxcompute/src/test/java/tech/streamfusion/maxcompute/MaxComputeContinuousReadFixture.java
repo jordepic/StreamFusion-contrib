@@ -37,6 +37,7 @@ final class MaxComputeContinuousReadFixture implements AutoCloseable {
   private final boolean advanceOnRead;
   private final byte[] first;
   private final byte[] second;
+  private final byte[] third;
   final ConcurrentLinkedQueue<Session> sessions = new ConcurrentLinkedQueue<>();
   final ConcurrentLinkedQueue<URI> dataRequests = new ConcurrentLinkedQueue<>();
   final AtomicInteger versionQueries = new AtomicInteger();
@@ -53,27 +54,47 @@ final class MaxComputeContinuousReadFixture implements AutoCloseable {
 
   static MaxComputeContinuousReadFixture manualAppendDiscovery(String emulator, String table)
       throws IOException {
-    return new MaxComputeContinuousReadFixture(emulator, table, false, false,
-        encode(new long[] {10}, new byte[] {2}), encode(new long[] {20}, new byte[] {2}));
+    return new MaxComputeContinuousReadFixture(
+        emulator,
+        table,
+        false,
+        false,
+        encode(new long[] {10}, new byte[] {2}),
+        encode(new long[] {20}, new byte[] {2}),
+        encode(new long[] {30}, new byte[] {2}));
   }
 
   private MaxComputeContinuousReadFixture(
       String emulator, String table, boolean startWithSnapshot, boolean advanceOnRead)
       throws IOException {
-    this(emulator, table, startWithSnapshot, advanceOnRead,
-        startWithSnapshot ? encode(new long[] {10}, new byte[0])
+    this(
+        emulator,
+        table,
+        startWithSnapshot,
+        advanceOnRead,
+        startWithSnapshot
+            ? encode(new long[] {10}, new byte[0])
             : encode(new long[] {10, 10, 20}, new byte[] {2, 16, 8}),
-        startWithSnapshot ? encode(new long[] {10, 20, 20}, new byte[] {16, 8, 4})
-            : encode(new long[] {20}, new byte[] {4}));
+        startWithSnapshot
+            ? encode(new long[] {10, 20, 20}, new byte[] {16, 8, 4})
+            : encode(new long[] {20}, new byte[] {4}),
+        null);
   }
 
   private MaxComputeContinuousReadFixture(
-      String emulator, String table, boolean startWithSnapshot, boolean advanceOnRead,
-      byte[] first, byte[] second) throws IOException {
+      String emulator,
+      String table,
+      boolean startWithSnapshot,
+      boolean advanceOnRead,
+      byte[] first,
+      byte[] second,
+      byte[] third)
+      throws IOException {
     this.startWithSnapshot = startWithSnapshot;
     this.advanceOnRead = advanceOnRead;
     this.first = first;
     this.second = second;
+    this.third = third;
     wire = MaxComputeWireFixture.reads(emulator, table, this::storage,
         MaxComputeWireFixture.latestVersionQuery(table, () -> {
           versionQueries.incrementAndGet();
@@ -87,6 +108,10 @@ final class MaxComputeContinuousReadFixture implements AutoCloseable {
 
   void publishNextVersion() {
     latestVersion.set(12);
+  }
+
+  void publishThirdVersion() {
+    latestVersion.set(13);
   }
 
   @Override
@@ -109,13 +134,28 @@ final class MaxComputeContinuousReadFixture implements AutoCloseable {
         int start = snapshot ? -1 : incremental.has("StartTimeStamp") ? 10
             : incremental.get("StartVersion").getAsInt();
         int version = snapshot ? 11 : start + 1;
-        if ((version == 11 && snapshot == startWithSnapshot) || (version == 12 && !snapshot)) {
+        if ((version == 11 && snapshot == startWithSnapshot)
+            || (!snapshot && (version == 12 || version == 13 && third != null))) {
           sessions.add(new Session(type, request));
-          String json = "{\"SessionId\":\"window-" + version + "\",\"SessionStatus\":\"Normal\","
-              + "\"SessionType\":\"" + type + "\",\"SplitsCount\":1,\"SplitMode\":\"Bucket\","
-              + "\"SplitBucketId\":[3],\"LatestVersion\":" + version
-              + (snapshot ? "" : ",\"IncrementalReadOptions\":{\"StartVersion\":" + start
-                  + ",\"EndVersion\":" + version + ",\"Mode\":" + incremental.get("Mode") + "}") + "}";
+          String json =
+              "{\"SessionId\":\"window-"
+                  + version
+                  + "\",\"SessionStatus\":\"Normal\","
+                  + "\"SessionType\":\""
+                  + type
+                  + "\",\"SplitsCount\":1,\"SplitMode\":\"Bucket\","
+                  + "\"SplitBucketId\":[3],\"LatestVersion\":"
+                  + version
+                  + (snapshot
+                      ? ""
+                      : ",\"IncrementalReadOptions\":{\"StartVersion\":"
+                          + start
+                          + ",\"EndVersion\":"
+                          + version
+                          + ",\"Mode\":"
+                          + incremental.get("Mode")
+                          + "}")
+                  + "}";
           MaxComputeWireFixture.respond(
               exchange, "application/json", json.getBytes(StandardCharsets.UTF_8));
           return;
@@ -131,6 +171,10 @@ final class MaxComputeContinuousReadFixture implements AutoCloseable {
         }
         if (params.contains("session_id=window-12")) {
           MaxComputeWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", second);
+          return;
+        }
+        if (third != null && params.contains("session_id=window-13")) {
+          MaxComputeWireFixture.respond(exchange, "application/vnd.apache.arrow.stream", third);
           return;
         }
       }

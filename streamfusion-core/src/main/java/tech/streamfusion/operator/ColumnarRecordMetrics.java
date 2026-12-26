@@ -32,9 +32,17 @@ public final class ColumnarRecordMetrics {
       Output<StreamRecord<ArrowBatch>> output,
       OperatorMetricGroup metrics,
       org.apache.arrow.vector.VectorSchemaRoot root) {
+    emitOwned(output, metrics, root, -1);
+  }
+
+  public static void emitOwned(
+      Output<StreamRecord<ArrowBatch>> output,
+      OperatorMetricGroup metrics,
+      org.apache.arrow.vector.VectorSchemaRoot root,
+      int route) {
     ArrowBatch batch = null;
     try {
-      batch = new ArrowBatch(root);
+      batch = new ArrowBatch(root, route);
       emit(output, metrics, batch);
     } catch (RuntimeException | Error failure) {
       try {

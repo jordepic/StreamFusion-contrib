@@ -134,9 +134,12 @@ public final class CanonicalStateBackend extends FlinkStateBackendCompat {
     var contract = contractForOperator(context.operatorIdentifier());
     if (contract == null) return context.delegateFactory().apply(context.stateHandles());
     List<KeyedStateHandle> stockHandles = new ArrayList<>();
+    boolean stockCheckpoint = false;
     for (KeyedStateHandle handle : context.stateHandles()) {
-      if (handle instanceof SavepointKeyedStateHandle
-          || alignedRocksDBImport && AlignedRocksDBCheckpoint.stockKeyedState(handle)) {
+      if (handle instanceof SavepointKeyedStateHandle) {
+        stockHandles.add(handle);
+      } else if (alignedRocksDBImport && AlignedRocksDBCheckpoint.stockKeyedState(handle)) {
+        stockCheckpoint = true;
         stockHandles.add(handle);
       }
     }
@@ -144,23 +147,21 @@ public final class CanonicalStateBackend extends FlinkStateBackendCompat {
       throw new IllegalStateException(
           "restore mixes stock and native keyed-state handles for " + context.operatorIdentifier());
     }
+    if (stockCheckpoint && stockHandles.stream().anyMatch(SavepointKeyedStateHandle.class::isInstance)) {
+      throw new IllegalStateException(
+          "restore mixes stock checkpoint and canonical state handles for "
+              + context.operatorIdentifier());
+    }
     var serializer = contract.keySerializer();
     CanonicalProjection projection =
         new CanonicalProjection(
             () -> context.stockBackendFactory().create(serializer, stockHandles),
             () -> context.stockBackendFactory().create(serializer, java.util.List.of()),
-            !stockHandles.isEmpty());
+            !stockHandles.isEmpty(),
+            stockCheckpoint,
+            alignedRocksDBImport && context.stateHandles().isEmpty());
     try {
-      if (projection.isRestored()) {
-        Map<String, StockStateInventory.State> states = new HashMap<>();
-        for (var entry : contract.stateDescriptors().entrySet())
-          states.put(
-              entry.getKey(),
-              new StockStateInventory.State(
-                  entry.getValue(), contract.namespaceSerializer(entry.getKey())));
-        StockStateInventory.validate(
-            projection.backend(), states, contract.timerSchema(), contract.keySerializer());
-      }
+      if (projection.isRestored()) projection.validate(contract);
       CheckpointableKeyedStateBackend<K> backend =
           context
               .delegateFactory()

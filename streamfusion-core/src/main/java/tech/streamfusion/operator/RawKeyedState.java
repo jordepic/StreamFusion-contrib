@@ -38,8 +38,13 @@ final class RawKeyedState {
 
   /** Reads every raw keyed-state partition Flink assigned to this subtask after restore/rescale. */
   static List<byte[]> restore(StateInitializationContext context) throws Exception {
+    return restore(context.getRawKeyedStateInputs());
+  }
+
+  static List<byte[]> restore(Iterable<KeyGroupStatePartitionStreamProvider> partitions)
+      throws Exception {
     List<byte[]> snapshots = new ArrayList<>();
-    for (KeyGroupStatePartitionStreamProvider provider : context.getRawKeyedStateInputs()) {
+    for (KeyGroupStatePartitionStreamProvider provider : partitions) {
       // Flink's iterator reuses one seekable stream for every key-group provider in a state handle.
       // The initialization context owns and closes it after initializeState; closing an individual
       // provider here truncates the remaining providers in that same handle.
@@ -50,9 +55,14 @@ final class RawKeyedState {
 
   /** Restores native payloads and the latest task cleanup deadline copied into each key group. */
   static TimedRestore restoreWithTimer(StateInitializationContext context) throws Exception {
+    return restoreWithTimer(context.getRawKeyedStateInputs());
+  }
+
+  static TimedRestore restoreWithTimer(Iterable<KeyGroupStatePartitionStreamProvider> partitions)
+      throws Exception {
     List<byte[]> snapshots = new ArrayList<>();
     long deadline = Long.MIN_VALUE;
-    for (KeyGroupStatePartitionStreamProvider provider : context.getRawKeyedStateInputs()) {
+    for (KeyGroupStatePartitionStreamProvider provider : partitions) {
       byte[] partition = readPartition(provider.getStream());
       if (partition.length >= TIMER_FRAME_BYTES
           && ByteBuffer.wrap(partition).getInt() == TIMER_FRAME_MAGIC) {
@@ -67,6 +77,38 @@ final class RawKeyedState {
       }
     }
     return new TimedRestore(snapshots, deadline);
+  }
+
+  /** Timer-only stock snapshots can have a raw handle and no managed RocksDB handle. */
+  static RestoreInput inspect(Iterable<KeyGroupStatePartitionStreamProvider> partitions)
+      throws Exception {
+    var remaining = partitions.iterator();
+    if (!remaining.hasNext()) return new RestoreInput(List.of(), false);
+    var first = remaining.next();
+    var input = new java.io.PushbackInputStream(first.getStream(), Integer.BYTES);
+    byte[] header = new byte[Integer.BYTES];
+    new DataInputStream(input).readFully(header);
+    input.unread(header);
+    var replay = new KeyGroupStatePartitionStreamProvider(input, first.getKeyGroupId());
+    Iterable<KeyGroupStatePartitionStreamProvider> tail = () -> remaining;
+    return new RestoreInput(
+        () ->
+            java.util.stream.Stream.concat(
+                    java.util.stream.Stream.of(replay),
+                    java.util.stream.StreamSupport.stream(tail.spliterator(), false))
+                .iterator(),
+        ByteBuffer.wrap(header).getInt()
+            == tech.streamfusion.compat.FlinkStateBackendCompat.stockTimerHeader());
+  }
+
+  static final class RestoreInput {
+    final Iterable<KeyGroupStatePartitionStreamProvider> partitions;
+    final boolean stockTimers;
+
+    RestoreInput(Iterable<KeyGroupStatePartitionStreamProvider> partitions, boolean stockTimers) {
+      this.partitions = partitions;
+      this.stockTimers = stockTimers;
+    }
   }
 
   /** Writes each non-empty native key group to Flink's corresponding raw keyed-state partition. */

@@ -45,6 +45,7 @@ public final class CanonicalJobWorker {
   private static void run(String[] arguments) throws Exception {
     boolean nativeRun = arguments[0].equals("native");
     Path root = Path.of(arguments[1]);
+    boolean exactHandoff = Files.exists(root.resolve("middle-read-stock-checkpoint"));
     int limit = Integer.parseInt(arguments[2]);
     String restore = arguments[3];
     String stage = arguments[4];
@@ -111,6 +112,9 @@ public final class CanonicalJobWorker {
     if (incremental != null) {
       config.setString("state.backend.incremental", incremental);
     }
+    boolean stockHeapTimers = Files.exists(root.resolve(stage + "-stock-heap-timers"));
+    if (stockHeapTimers)
+      config.setString("state.backend.rocksdb.timer-service.factory", "HEAP");
     if (!restore.equals("none")) {
       config.setString(
           "execution.savepoint.path",
@@ -148,6 +152,8 @@ public final class CanonicalJobWorker {
               environment,
               EnvironmentSettings.newInstance().inStreamingMode().withClassLoader(loader).build());
       table.getConfig().set("streamfusion.native.enabled", Boolean.toString(nativeRun));
+      if (nativeRun && exactHandoff)
+        table.getConfig().set("streamfusion.flink118.aligned-checkpoint-import", "true");
       if (Files.exists(root.resolve("uid-generation")))
         table
             .getConfig()
@@ -390,29 +396,18 @@ public final class CanonicalJobWorker {
       if (!ordinarySql) verifyNativePlan(root, nativeRun, expectedOperator, explain);
       else if (Files.exists(planFile))
         throw new AssertionError("ordinary SQL fixture must not load a compiled plan");
-      org.apache.flink.core.execution.JobClient job;
-      if (nativeRun && Files.exists(root.resolve(stage + "-read-stock-checkpoint"))) {
-        var fixture = Class.forName("tech.streamfusion.state.StockCheckpointFixture", true, loader);
-        job =
-            (org.apache.flink.core.execution.JobClient)
-                fixture
-                    .getMethod(
-                        "submit",
-                        StreamTableEnvironment.class,
-                        StreamExecutionEnvironment.class,
-                        MiniCluster.class,
-                        org.apache.flink.table.api.CompiledPlan.class,
-                        String.class,
-                        ClassLoader.class)
-                    .invoke(
-                        null, table, environment, cluster, plan,
-                        Files.readString(root.resolve("query.sql")), loader);
-      } else {
-        var result =
-            ordinarySql
-                ? table.executeSql(Files.readString(root.resolve("query.sql")))
-                : plan.execute();
-        job = result.getJobClient().orElseThrow();
+      var result =
+          ordinarySql
+              ? table.executeSql(Files.readString(root.resolve("query.sql")))
+              : plan.execute();
+      var job = result.getJobClient().orElseThrow();
+      if (nativeRun && exactHandoff && ordinarySql) {
+        var planner =
+            ((org.apache.flink.table.api.internal.TableEnvironmentImpl) table).getPlanner();
+        var decision = planner.getClass().getDeclaredField("checkpointHandoffDecision");
+        decision.setAccessible(true);
+        explain = String.valueOf(decision.get(planner));
+        verifyNativePlan(root, true, expectedOperator, explain);
       }
       if (nativeRun) {
         if (Files.exists(root.resolve("required-over-distinct-views"))) {
@@ -535,6 +530,7 @@ public final class CanonicalJobWorker {
             if (!nativeRun && Boolean.parseBoolean(incremental)) {
               savepoint = cluster.triggerCheckpoint(job.getJobID()).get(90, TimeUnit.SECONDS);
             }
+            if (stockHeapTimers) CanonicalWorkerCompat.verifyHeapTimerCheckpoint(savepoint);
             if (!expectCommitFailure) job.cancel().get(30, TimeUnit.SECONDS);
           } else
             savepoint =
@@ -586,12 +582,29 @@ public final class CanonicalJobWorker {
           }
         }
       }
+      if (exactHandoff) {
+        var execution = cluster.getExecutionGraph(job.getJobID()).get(30, TimeUnit.SECONDS);
+        Files.write(
+            root.resolve(stage + "-vertices"),
+            execution.getAllVertices().entrySet().stream()
+                .map(
+                    entry ->
+                        entry.getKey()
+                            + "|"
+                            + entry.getValue().getName()
+                            + "|"
+                            + entry.getValue().getParallelism()
+                            + "|"
+                            + entry.getValue().getMaxParallelism())
+                .sorted()
+                .collect(java.util.stream.Collectors.toList()));
+      }
       if (ordinarySql) {
         var execution = cluster.getExecutionGraph(job.getJobID()).get(30, TimeUnit.SECONDS);
         var actualPlan = new StringBuilder(String.valueOf(CanonicalWorkerCompat.plan(execution)));
         for (var vertex : execution.getAllExecutionVertices())
           actualPlan.append('\n').append(vertex.getTaskNameWithSubtaskIndex());
-        explain = actualPlan.toString();
+        explain = exactHandoff && nativeRun ? explain + "\n" + actualPlan : actualPlan.toString();
         Files.writeString(root.resolve(stage + "-plan.txt"), explain);
         verifyNativePlan(root, nativeRun, expectedOperator, explain);
         Files.writeString(
@@ -834,8 +847,15 @@ public final class CanonicalJobWorker {
 
   private static void verifyNativePlan(
       Path root, boolean nativeRun, String expectedOperator, String explain) throws Exception {
+    boolean exactHandoff = Files.exists(root.resolve("middle-read-stock-checkpoint"));
+    if (nativeRun && exactHandoff && !explain.contains("Accelerated operators:"))
+      throw new AssertionError("Production checkpoint handoff fell back: " + explain);
     if (nativeRun
         && java.util.Arrays.stream(expectedOperator.split(","))
+            .filter(
+                expected ->
+                    !exactHandoff
+                        || !java.util.Set.of("RowDataToArrow", "ArrowToRowData").contains(expected))
             .anyMatch(expected -> !explain.contains(expected))) {
       throw new AssertionError("expected native operators: " + explain);
     }
@@ -939,6 +959,8 @@ public final class CanonicalJobWorker {
         new java.util.concurrent.CopyOnWriteArrayList<>();
     static final java.util.Map<String, java.util.List<org.apache.flink.metrics.Counter>>
         inputsByOperator = new java.util.concurrent.ConcurrentHashMap<>();
+    static final java.util.Map<String, String> handoffOperators =
+        new java.util.concurrent.ConcurrentHashMap<>();
 
     static final java.util.Map<String, java.util.List<org.apache.flink.metrics.Counter>>
         checkpointFlushesByOperator = new java.util.concurrent.ConcurrentHashMap<>();
@@ -965,12 +987,16 @@ public final class CanonicalJobWorker {
           && metric instanceof org.apache.flink.metrics.Counter)
         completedBundles.add((org.apache.flink.metrics.Counter) metric);
       if (name.equals("miniBatchCheckpointFlushes")
-          && metric instanceof org.apache.flink.metrics.Counter)
+          && metric instanceof org.apache.flink.metrics.Counter) {
+        var variables = group.getAllVariables();
         checkpointFlushesByOperator
             .computeIfAbsent(
-                group.getAllVariables().getOrDefault("<operator_name>", ""),
+                handoffOperators.getOrDefault(
+                    variables.getOrDefault("<operator_id>", ""),
+                    variables.getOrDefault("<operator_name>", "")),
                 ignored -> new java.util.concurrent.CopyOnWriteArrayList<>())
             .add((org.apache.flink.metrics.Counter) metric);
+      }
       if (name.equals("numRecordsIn")
           && metric instanceof org.apache.flink.metrics.Counter
           && group.getAllVariables().getOrDefault("<operator_name>", "").startsWith("Native")) {
@@ -980,6 +1006,16 @@ public final class CanonicalJobWorker {
                 group.getAllVariables().get("<operator_name>"),
                 ignored -> new java.util.concurrent.CopyOnWriteArrayList<>())
             .add((org.apache.flink.metrics.Counter) metric);
+      }
+      if (name.equals("handoffInputRows") && metric instanceof org.apache.flink.metrics.Counter) {
+        var counter = (org.apache.flink.metrics.Counter) metric;
+        var variables = group.getAllVariables();
+        var implementation = variables.get("<streamfusion_operator>");
+        handoffOperators.put(variables.get("<operator_id>"), implementation);
+        inputCounters.add(counter);
+        inputsByOperator
+            .computeIfAbsent(implementation, ignored -> new java.util.concurrent.CopyOnWriteArrayList<>())
+            .add(counter);
       }
     }
 
@@ -1001,10 +1037,17 @@ public final class CanonicalJobWorker {
             .filter(line -> !line.isEmpty())
             .filter(line -> !line.endsWith(".DefaultPlannerFactory"))
             .filter(line -> !line.endsWith(".DelegatePlannerFactory"))
+            .filter(
+                line ->
+                    !CanonicalWorkerCompat.supportsHandoffExecutor()
+                        || !line.endsWith(".DefaultExecutorFactory")
+                            && !line.endsWith(".DelegateExecutorFactory"))
             .forEach(providers::add);
       }
     }
     providers.add("tech.streamfusion.planner.StreamFusionPlannerFactory");
+    if (CanonicalWorkerCompat.supportsHandoffExecutor())
+      providers.add("tech.streamfusion.compat.HandoffExecutorFactory");
     Path file = directory.resolve("native-planner-services.txt");
     Files.write(file, providers);
     return new FactoryLoader(parent, file.toUri().toURL());

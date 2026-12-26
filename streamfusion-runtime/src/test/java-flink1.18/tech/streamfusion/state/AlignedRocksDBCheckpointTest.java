@@ -112,6 +112,87 @@ class AlignedRocksDBCheckpointTest {
   }
 
   @Test
+  void importsHeapTimerPartitionsThroughTheReleasedFlinkReader() throws Exception {
+    var backend = new EmbeddedRocksDBStateBackend(true);
+    backend.setDbStoragePath(directory.toString());
+    try (var stock = stockCounter(backend)) {
+      stock.setup(new RowDataSerializer(KEY_TYPE));
+      stock.open();
+      var operator = (AbstractStreamOperator<?>) stock.getOperator();
+      var keyed =
+          (org.apache.flink.runtime.state.CheckpointableKeyedStateBackend<RowData>)
+              operator.<RowData>getKeyedStateBackend();
+      var input =
+          new ArrayList<org.apache.flink.runtime.state.KeyGroupStatePartitionStreamProvider>();
+      var selector =
+          KeySelectorUtil.getRowDataSelector(
+              getClass().getClassLoader(), new int[] {0}, InternalTypeInfo.of(KEY_TYPE));
+      for (long id : new long[] {19, 73}) {
+        var key = selector.getKey(GenericRowData.of(id));
+        int group =
+            org.apache.flink.runtime.state.KeyGroupRangeAssignment.assignToKeyGroup(key, 128);
+        input.add(
+            new org.apache.flink.runtime.state.KeyGroupStatePartitionStreamProvider(
+                new java.io.ByteArrayInputStream(timerPartition(key)), group));
+      }
+      tech.streamfusion.compat.FlinkStateBackendCompat.restoreStockCheckpointTimers(
+          keyed, input, 128, getClass().getClassLoader());
+      try (var timers =
+          StockTimerSnapshot.<RowData, Long>iterator(keyed, "_timer_state/event_window")) {
+        var restored = new java.util.HashMap<Long, Long>();
+        while (timers.hasNext()) {
+          var timer = timers.next();
+          restored.put(timer.getKey().getLong(0), timer.getTimestamp());
+        }
+        assertEquals(Map.of(19L, 500L, 73L, 500L), restored);
+      }
+      try (var timers =
+          StockTimerSnapshot.<RowData, Long>iterator(keyed, "_timer_state/processing_window")) {
+        assertTrue(timers.hasNext());
+        assertEquals(750L, timers.next().getTimestamp());
+        assertTrue(timers.hasNext());
+        assertEquals(750L, timers.next().getTimestamp());
+        assertFalse(timers.hasNext());
+      }
+    }
+  }
+
+  private static byte[] timerPartition(RowData key) throws IOException {
+    var keySerializer = new RowDataSerializer(KEY_TYPE);
+    var namespace = org.apache.flink.api.common.typeutils.base.LongSerializer.INSTANCE;
+    var snapshot =
+        new org.apache.flink.streaming.api.operators.InternalTimersSnapshot<>(
+            keySerializer,
+            namespace,
+            java.util.Set.of(
+                new org.apache.flink.streaming.api.operators.TimerHeapInternalTimer<>(
+                    500, key, 501L)),
+            java.util.Set.of(
+                new org.apache.flink.streaming.api.operators.TimerHeapInternalTimer<>(
+                    750, key, 751L)));
+    var data = new org.apache.flink.core.memory.DataOutputSerializer(128);
+    int version =
+        org.apache.flink.streaming.api.operators.InternalTimerServiceSerializationProxy.VERSION;
+    new org.apache.flink.core.io.PostVersionedIOReadableWritable() {
+      @Override
+      public int getVersion() {
+        return version;
+      }
+
+      @Override
+      protected void read(org.apache.flink.core.memory.DataInputView input, boolean wasVersioned) {
+        throw new UnsupportedOperationException();
+      }
+    }.write(data);
+    data.writeInt(1);
+    data.writeUTF("window");
+    org.apache.flink.streaming.api.operators.InternalTimersSnapshotReaderWriters
+        .getWriterForVersion(version, snapshot, keySerializer, namespace)
+        .writeTimersSnapshot(data);
+    return data.getCopyOfBuffer();
+  }
+
+  @Test
   void readsOriginalCheckpointMetadataAndRejectsInputChannelState() throws Exception {
     var operator = new OperatorState(new OperatorID(), 1, 1);
     var checkpoint =

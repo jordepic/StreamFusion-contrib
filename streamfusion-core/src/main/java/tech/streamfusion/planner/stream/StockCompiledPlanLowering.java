@@ -141,13 +141,14 @@ final class StockCompiledPlanLowering {
               Integer maximum = operatorMaximums.get(new OperatorID(hash).toString());
               if (maximum != null) resolvedStockMaximums.put(id, maximum);
             });
-    nativeKeyedState =
+    var backendFallback =
         tech.streamfusion.compat.FlinkStateBackendCompat.prepareNativeStateBackend(
                 planner.getExecEnv(),
                 keepStockConnectors
                     ? planner.getTableConfig()
-                    : planner.getTableConfig().getConfiguration())
-            == null;
+                : planner.getTableConfig().getConfiguration());
+    nativeKeyedState = backendFallback == null;
+    if (keepStockConnectors && backendFallback != null) recordFallback(backendFallback);
     reader = FlinkPlanCompat.createJsonObjectReader(planner.createSerdeContext());
   }
 
@@ -164,7 +165,28 @@ final class StockCompiledPlanLowering {
   }
 
   ExecNodeGraph lower(ExecNodeGraph original) {
-    var result = lowerGraph(original);
+    ExecNodeGraph result;
+    if (keepStockConnectors && !canSerializeStockTemplate(original)) {
+      // The private template can look up catalog-specific table implementations by identifier.
+      // The deployed source and sink still come from the original Flink translations.
+      var config = planner.getTableConfig().getConfiguration();
+      var compile =
+          org.apache.flink.table.api.config.TableConfigOptions.PLAN_COMPILE_CATALOG_OBJECTS;
+      var restore =
+          org.apache.flink.table.api.config.TableConfigOptions.PLAN_RESTORE_CATALOG_OBJECTS;
+      var originalCompile = config.getOptional(compile);
+      var originalRestore = config.getOptional(restore);
+      config.setString(compile.key(), "IDENTIFIER");
+      config.setString(restore.key(), "ALL");
+      try {
+        result = lowerGraph(original);
+      } finally {
+        if (originalCompile.isPresent()) config.set(compile, originalCompile.get());
+        else config.removeConfig(compile);
+        if (originalRestore.isPresent()) config.set(restore, originalRestore.get());
+        else config.removeConfig(restore);
+      }
+    } else result = lowerGraph(original);
     logDiagnostics(result);
     return result;
   }
@@ -193,6 +215,7 @@ final class StockCompiledPlanLowering {
       }
       collectUids(original.getRootNodes());
       ExecNodeGraph copy = reader.forType(ExecNodeGraph.class).readValue(json);
+      if (keepStockConnectors) retainHandoffConnectors(copy);
       retainStringComparisonInputs(copy.getRootNodes());
       // Captured stock producers give string extrema the original caches through their transpose.
       if (!stringComparisonInputs.containsAll(representedCaseCalcs)) {
@@ -216,6 +239,27 @@ final class StockCompiledPlanLowering {
     } catch (IOException failure) {
       throw new TableException(
           "Cannot lower the stock compiled plan for native execution", failure);
+    }
+  }
+
+  private void retainHandoffConnectors(ExecNodeGraph graph) {
+    Set<ExecNode<?>> nodes = Collections.newSetFromMap(new IdentityHashMap<>());
+    collectOrdinaryNodes(graph.getRootNodes(), nodes);
+    for (var node : nodes) {
+      var original = stockNodes.get(node.getId());
+      if (node instanceof StreamExecTableSourceScan) {
+        var scan = ((StreamExecTableSourceScan) original).getTableSourceSpec();
+        ((StreamExecTableSourceScan) node)
+            .getTableSourceSpec()
+            .setTableSource(
+                scan.getScanTableSource(planner.getFlinkContext(), planner.getTypeFactory())
+                    .copy());
+      } else if (node instanceof StreamExecSink) {
+        var sink = ((StreamExecSink) original).getTableSinkSpec();
+        ((StreamExecSink) node)
+            .getTableSinkSpec()
+            .setTableSink(sink.getTableSink(planner.getFlinkContext()).copy());
+      }
     }
   }
 
@@ -266,7 +310,9 @@ final class StockCompiledPlanLowering {
     }
     if (node instanceof StreamExecCalc) {
       RexNode[] projections =
-          reader.forType(RexNode[].class).readValue(definitions.get(node.getId()).path("projection"));
+          reader
+              .forType(RexNode[].class)
+              .readValue(definitions.get(node.getId()).path("projection"));
       return Arrays.stream(projections).allMatch(HostStringInputs::preservesUtf8)
           && guaranteesUtf8(node.getInputEdges().get(0).getSource());
     }
@@ -382,18 +428,7 @@ final class StockCompiledPlanLowering {
   OperatorIdentityProjection identityProjection(
       StreamGraph stock, StreamGraph runtime, ExecNodeGraph runtimeGraph) {
     Map<Integer, Integer> anchors = new HashMap<>();
-    var transposes = new HashSet<Integer>();
-    var visited = Collections.newSetFromMap(new IdentityHashMap<ExecNode<?>, Boolean>());
-    for (ExecNode<?> root : runtimeGraph.getRootNodes()) {
-      collectIdentities(root, stock, runtime, anchors, transposes, visited);
-    }
-    for (var node : runtime.getStreamNodes()) {
-      if (node.getOperatorFactory() != null
-          && CanonicalGraphIdentities.isExtensionStatelessOperator(
-              node.getOperatorFactory()
-                  .getStreamOperatorClass(planner.getFlinkContext().getClassLoader()),
-              planner.getFlinkContext().getClassLoader())) transposes.add(node.getId());
-    }
+    var transposes = collectGraphBindings(stock, runtime, runtimeGraph, anchors);
     var identities =
         CanonicalGraphIdentities.bind(
             stock, runtime, anchors, transposes, planner.getFlinkContext().getClassLoader());
@@ -415,6 +450,34 @@ final class StockCompiledPlanLowering {
               node.getInEdges().stream().allMatch(edge -> edge.getPartitioner().isPointwise())));
     }
     return new OperatorIdentityProjection(identities, emptyHelpers);
+  }
+
+  Map<Integer, Integer> handoffBindings(
+      StreamGraph stock, StreamGraph runtime, ExecNodeGraph runtimeGraph) {
+    Map<Integer, Integer> anchors = new HashMap<>();
+    var helpers = collectGraphBindings(stock, runtime, runtimeGraph, anchors);
+    return CanonicalGraphIdentities.bindNodes(
+        stock, runtime, anchors, helpers, planner.getFlinkContext().getClassLoader());
+  }
+
+  private Set<Integer> collectGraphBindings(
+      StreamGraph stock,
+      StreamGraph runtime,
+      ExecNodeGraph runtimeGraph,
+      Map<Integer, Integer> anchors) {
+    var transposes = new HashSet<Integer>();
+    var visited = Collections.newSetFromMap(new IdentityHashMap<ExecNode<?>, Boolean>());
+    for (ExecNode<?> root : runtimeGraph.getRootNodes()) {
+      collectIdentities(root, stock, runtime, anchors, transposes, visited);
+    }
+    for (var node : runtime.getStreamNodes()) {
+      if (node.getOperatorFactory() != null
+          && CanonicalGraphIdentities.isExtensionStatelessOperator(
+              node.getOperatorFactory()
+                  .getStreamOperatorClass(planner.getFlinkContext().getClassLoader()),
+              planner.getFlinkContext().getClassLoader())) transposes.add(node.getId());
+    }
+    return transposes;
   }
 
   private void collectIdentities(
@@ -687,15 +750,33 @@ final class StockCompiledPlanLowering {
     return nodes.stream().allMatch(StockCompiledPlanLowering::canSerializeStockNode);
   }
 
+  static boolean canCaptureHandoff(ExecNodeGraph graph) {
+    Set<ExecNode<?>> nodes = Collections.newSetFromMap(new IdentityHashMap<>());
+    collectOrdinaryNodes(graph.getRootNodes(), nodes);
+    return nodes.stream()
+        .allMatch(
+            node -> {
+              if (canSerializeStockNode(node)) return true;
+              var table = catalogTable(node);
+              return !ExecNodeMetadataUtil.isUnsupported(node.getClass())
+                  && table != null
+                  && !table.isAnonymous();
+            });
+  }
+
   static boolean canSerializeStockNode(ExecNode<?> node) {
     if (ExecNodeMetadataUtil.isUnsupported(node.getClass())) return false;
-    ContextResolvedTable table = null;
-    if (node instanceof StreamExecSink)
-      table = ((StreamExecSink) node).getTableSinkSpec().getContextResolvedTable();
-    else if (node instanceof StreamExecTableSourceScan)
-      table = ((StreamExecTableSourceScan) node).getTableSourceSpec().getContextResolvedTable();
+    var table = catalogTable(node);
     return table == null
         || table.getResolvedTable().getOrigin().getClass() == DefaultCatalogTable.class;
+  }
+
+  private static ContextResolvedTable catalogTable(ExecNode<?> node) {
+    if (node instanceof StreamExecSink)
+      return ((StreamExecSink) node).getTableSinkSpec().getContextResolvedTable();
+    if (node instanceof StreamExecTableSourceScan)
+      return ((StreamExecTableSourceScan) node).getTableSourceSpec().getContextResolvedTable();
+    return null;
   }
 
   static boolean hasUnqualifiedConnectorState(
@@ -4143,7 +4224,8 @@ final class StockCompiledPlanLowering {
     if (!JvmFunctionTypes.scalarRow(typeFactory.createFieldTypeFromLogicalType(outputType))
         || inputTypes.stream()
             .anyMatch(type -> !JvmFunctionTypes.scalarRow(typeFactory.createFieldTypeFromLogicalType(type)))) {
-      recordFallback("process table function: input and output must have supported JVM scalar fields");
+      recordFallback(
+          "process table function: input and output must have supported JVM scalar fields");
       return stock;
     }
 
@@ -4187,7 +4269,8 @@ final class StockCompiledPlanLowering {
     owner.setInputEdges(inputs);
     bindings.put(owner, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
     columnar.add(owner);
-    var exit = new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
+    var exit =
+        new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
     connect(owner, exit);
     return exit;
   }
@@ -4237,7 +4320,8 @@ final class StockCompiledPlanLowering {
     connect(entry, owner);
     bindings.put(owner, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
     columnar.add(owner);
-    var exit = new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
+    var exit =
+        new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
     connect(owner, exit);
     byteStrings.put(exit, characterColumns(outputType));
     return exit;
@@ -4391,7 +4475,9 @@ final class StockCompiledPlanLowering {
       }
       nativeCalc = physical.adaptiveExecNode(config);
     } else {
-      nativeCalc = new NativeCalcExecNode(config, InputProperty.DEFAULT, "NativeCalc", specification.value());
+      nativeCalc =
+          new NativeCalcExecNode(
+              config, InputProperty.DEFAULT, "NativeCalc", specification.value());
     }
     ExecNode<?> entry;
     if (rawNested) {
@@ -4986,9 +5072,13 @@ final class StockCompiledPlanLowering {
       var node = pending.removeFirst();
       if (!visited.add(node)) continue;
       if (node instanceof NativeTableFunctionExecNode) {
-        recordFallback("correlate: " + ((NativeTableFunctionExecNode) node).functionName()
-            + " at " + consumer.getClass().getSimpleName() + " requires a verified StringData contract: "
-            + reason);
+        recordFallback(
+            "correlate: "
+                + ((NativeTableFunctionExecNode) node).functionName()
+                + " at "
+                + consumer.getClass().getSimpleName()
+                + " requires a verified StringData contract: "
+                + reason);
         return;
       }
       node.getInputEdges().forEach(edge -> pending.add(edge.getSource()));
@@ -5001,6 +5091,10 @@ final class StockCompiledPlanLowering {
 
   String checkpointFallbackReason() {
     if (fallbackReasons.isEmpty()) return "the stock state or operator shape is unbound";
+    return checkpointOperatorFallbacks();
+  }
+
+  String checkpointOperatorFallbacks() {
     return String.join(", ", new LinkedHashSet<>(fallbackReasons));
   }
 
@@ -5048,6 +5142,10 @@ final class StockCompiledPlanLowering {
   }
 
   void configureStateBackend(StreamGraph runtime) {
+    configureStateBackend(runtime, Map.of());
+  }
+
+  void configureStateBackend(StreamGraph runtime, Map<Integer, Integer> stockNodeIds) {
     var hashes = new StreamGraphHasherV2().traverseStreamGraphAndGenerateHashes(runtime);
     bindings.forEach(
         (node, binding) -> {
@@ -5067,7 +5165,8 @@ final class StockCompiledPlanLowering {
             transformation = ((ExecNodeBase<?>) node).getTransformation();
             operator = nativeOperator(node);
           }
-          byte[] hash = hashes.get(transformation.getId());
+          int id = transformation.getId();
+          byte[] hash = hashes.get(stockNodeIds.getOrDefault(id, id));
           if (hash == null)
             throw new IllegalStateException("Native state owner has no physical primary identity");
           CanonicalStateBackend.install(

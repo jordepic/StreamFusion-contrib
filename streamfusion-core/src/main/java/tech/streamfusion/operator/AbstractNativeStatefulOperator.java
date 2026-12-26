@@ -275,13 +275,31 @@ public abstract class AbstractNativeStatefulOperator<OUT>
           maxParallelism,
           deployedMaxParallelism);
     }
+    var raw = context.getRawKeyedStateInputs();
+    if (canonicalProjection != null && canonicalProjection.inspectRawTimers()) {
+      var inspected = RawKeyedState.inspect(raw);
+      raw = inspected.partitions;
+      if (inspected.stockTimers) canonicalProjection.markStockTimerRestore();
+    }
     List<byte[]> snapshots;
-    if (carriesProcessingTimeTimer()) {
-      RawKeyedState.TimedRestore restored = RawKeyedState.restoreWithTimer(context);
+    if (canonicalProjection != null && canonicalProjection.stockCheckpoint()) {
+      var partitions = raw.iterator();
+      if (partitions.hasNext()) {
+        tech.streamfusion.compat.FlinkStateBackendCompat.restoreStockCheckpointTimers(
+            canonicalProjection.backend(),
+            () -> partitions,
+            maxParallelism,
+            getUserCodeClassloader());
+        canonicalProjection.validate(stockStateContract);
+      }
+      snapshots = new java.util.ArrayList<>();
+      restoredProcessingTimeTimerDeadline = Long.MIN_VALUE;
+    } else if (carriesProcessingTimeTimer()) {
+      RawKeyedState.TimedRestore restored = RawKeyedState.restoreWithTimer(raw);
       snapshots = restored.snapshots();
       restoredProcessingTimeTimerDeadline = restored.deadline();
     } else {
-      snapshots = RawKeyedState.restore(context);
+      snapshots = RawKeyedState.restore(raw);
       restoredProcessingTimeTimerDeadline = Long.MIN_VALUE;
     }
     if (!isStatelessAtBarrier()

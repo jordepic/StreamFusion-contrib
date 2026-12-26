@@ -607,3 +607,12 @@ service run.
 
 The [Arrow schema binding profile](../optimizations/maxcompute-arrow-schema-binding.md) records the
 read and write allocation diagnostic.
+
+## Flink 1.18 aligned checkpoint handoff
+
+[Aligned checkpoint handoff](../backends/canonical-state.md#flink-118-aligned-checkpoint-handoff)
+keeps the released MaxCompute source and sink on their existing Flink nodes. Their reader offsets,
+enumerator progress and writer and coordinator state restore through Flink. StreamFusion converts
+records at the existing boundaries and accelerates eligible SQL operators between them. The
+emulator integration tests check source progress, coordinated Tunnel upserts, and Storage API
+appends across a stock checkpoint and a subsequent StreamFusion checkpoint.

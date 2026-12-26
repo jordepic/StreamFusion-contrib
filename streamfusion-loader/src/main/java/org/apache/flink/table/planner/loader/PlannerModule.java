@@ -142,6 +142,17 @@ public class PlannerModule {
   }
 
   public ExecutorFactory loadExecutorFactory() {
+    try {
+      if ("1.18".equals(FlinkPayloadIdentity.loaderLine())) {
+        return (ExecutorFactory)
+            Class.forName(
+                    "tech.streamfusion.compat.HandoffExecutorFactory", true, submoduleClassLoader)
+                .getConstructor()
+                .newInstance();
+      }
+    } catch (IOException | ReflectiveOperationException | LinkageError e) {
+      throw new TableException("Could not load the StreamFusion Flink 1.18 executor.", e);
+    }
     return FactoryUtil.discoverFactory(
         submoduleClassLoader, ExecutorFactory.class, ExecutorFactory.DEFAULT_IDENTIFIER);
   }

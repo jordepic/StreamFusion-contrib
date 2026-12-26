@@ -89,9 +89,6 @@ class CanonicalJobRunner {
             CanonicalJobWorker.class.getProtectionDomain().getCodeSource().getLocation().toURI());
     List<String> classpath = new ArrayList<>();
     classpath.add(fixture.toString());
-    if (nativeRun && Files.exists(root.resolve(stage + "-read-stock-checkpoint"))) {
-      classpath.add(tests.toString());
-    }
     for (String entry : sourceClasspath.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
       if (Path.of(entry).equals(tests)) continue;
       boolean streamfusion =
@@ -307,6 +304,8 @@ class CanonicalJobRunner {
     Files.createFile(root.resolve("prefix-native-checkpoint"));
     Files.createFile(root.resolve("middle-read-stock-checkpoint"));
     Files.createFile(root.resolve("middle-native-checkpoint"));
+    if (Boolean.getBoolean("streamfusion.test.stockRocksDBHeapTimers"))
+      Files.createFile(root.resolve("prefix-stock-heap-timers"));
     Files.writeString(
         root.resolve("stock-checkpoint-incremental"),
         Boolean.toString(!Boolean.getBoolean("streamfusion.test.stockRocksDBFullCheckpoint")));
@@ -318,6 +317,11 @@ class CanonicalJobRunner {
 
   String verifyHandoffFiles(Path switched, boolean nativeFirst) throws Exception {
     boolean stockCheckpoint = Files.exists(switched.resolve("middle-read-stock-checkpoint"));
+    if (stockCheckpoint) {
+      var stock = Files.readAllLines(switched.resolve("prefix-vertices"));
+      assertEquals(stock, Files.readAllLines(switched.resolve("middle-vertices")));
+      assertEquals(stock, Files.readAllLines(switched.resolve("suffix-vertices")));
+    }
     for (String stage : List.of("prefix", "middle")) {
       if (Files.exists(switched.resolve(stage + "-native-checkpoint"))) continue;
       var savepoint =

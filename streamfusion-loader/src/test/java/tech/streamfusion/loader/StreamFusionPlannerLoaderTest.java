@@ -158,6 +158,25 @@ class StreamFusionPlannerLoaderTest {
   }
 
   @Test
+  void submitsAlignedHandoffThroughThePackagedFlinkExecutor() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue("1.18".equals(loaderLine()));
+    var table = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
+    table.getConfig().set("state.backend.type", "rocksdb");
+    table.getConfig().set("parallelism.default", "2");
+    table.getConfig().set("streamfusion.flink118.aligned-checkpoint-import", "true");
+    table.executeSql(
+        "CREATE TABLE output_table(g INT, total INT) WITH ('connector'='blackhole')");
+    String insert = "INSERT INTO output_table SELECT g,SUM(v)"
+        + " FROM (VALUES (1,2),(1,3),(2,4)) AS input_rows(g,v) GROUP BY g";
+    String explain = table.explainSql(insert, org.apache.flink.table.api.ExplainDetail.JSON_EXECUTION_PLAN);
+    assertTrue(explain.contains("Accelerated operators:"), explain);
+    assertTrue(explain.contains("NativeColumnarGroupAggregate"), explain);
+    assertFalse(explain.contains("RowDataToArrow"), explain);
+    assertFalse(explain.contains("ArrowToRowData"), explain);
+    table.executeSql(insert).await(45, java.util.concurrent.TimeUnit.SECONDS);
+  }
+
+  @Test
   void installsBatchPlannerFromThePackagedPayload() throws Exception {
     TableEnvironment table = TableEnvironment.create(EnvironmentSettings.inBatchMode());
     table.getConfig().set("parallelism.default", "1");
