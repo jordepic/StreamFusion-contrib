@@ -64,6 +64,18 @@ final class MaxComputeContinuousReadFixture implements AutoCloseable {
         encode(new long[] {30}, new byte[] {2}));
   }
 
+  static MaxComputeContinuousReadFixture manualCdcDiscovery(String emulator, String table)
+      throws IOException {
+    return new MaxComputeContinuousReadFixture(
+        emulator,
+        table,
+        false,
+        false,
+        encode(new long[] {10}, new byte[] {2}),
+        encode(new long[] {10, 20}, new byte[] {16, 8}),
+        encode(new long[] {20, 30}, new byte[] {16, 8}));
+  }
+
   private MaxComputeContinuousReadFixture(
       String emulator, String table, boolean startWithSnapshot, boolean advanceOnRead)
       throws IOException {

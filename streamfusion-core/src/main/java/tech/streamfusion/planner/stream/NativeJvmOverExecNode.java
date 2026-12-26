@@ -28,12 +28,41 @@ final class NativeJvmOverExecNode extends ExecNodeBase<ArrowBatch>
     implements StreamExecNode<ArrowBatch>, SingleTransformationTranslator<ArrowBatch> {
   private final RowType inputType;
   private final ExecNode<?> released;
+  private final OneInputTransformation<?, ?> stockTransformation;
+  private final int stockMaxParallelism;
 
   NativeJvmOverExecNode(
       ReadableConfig config,
       RowType inputType,
       RowType outputType,
       ExecNode<?> released,
+      String description) {
+    this(config, inputType, outputType, released, null, -1, description);
+  }
+
+  NativeJvmOverExecNode(
+      ReadableConfig config,
+      RowType inputType,
+      RowType outputType,
+      OneInputTransformation<?, ?> stockTransformation,
+      int stockMaxParallelism) {
+    this(
+        config,
+        inputType,
+        outputType,
+        null,
+        stockTransformation,
+        stockMaxParallelism,
+        "NativeJvmOver");
+  }
+
+  private NativeJvmOverExecNode(
+      ReadableConfig config,
+      RowType inputType,
+      RowType outputType,
+      ExecNode<?> released,
+      OneInputTransformation<?, ?> stockTransformation,
+      int stockMaxParallelism,
       String description) {
     super(
         ExecNodeContext.newNodeId(),
@@ -44,6 +73,8 @@ final class NativeJvmOverExecNode extends ExecNodeBase<ArrowBatch>
         description);
     this.inputType = inputType;
     this.released = released;
+    this.stockTransformation = stockTransformation;
+    this.stockMaxParallelism = stockMaxParallelism;
   }
 
   @Override
@@ -53,8 +84,11 @@ final class NativeJvmOverExecNode extends ExecNodeBase<ArrowBatch>
     var input = (Transformation<ArrowBatch>) getInputEdges().get(0).translateToPlan(planner);
     // Only the unopened handler and selector are retained; the temporary row transformation
     // never becomes a runtime edge. Released Flink owns version-specific frame generation.
-    released.setInputEdges(getInputEdges());
-    var host = (OneInputTransformation<RowData, RowData>) released.translateToPlan(planner);
+    var host = stockTransformation;
+    if (host == null) {
+      released.setInputEdges(getInputEdges());
+      host = (OneInputTransformation<?, ?>) released.translateToPlan(planner);
+    }
     var process = (KeyedProcessOperator<RowData, RowData, RowData>) host.getOperator();
     var selector = (RowDataKeySelector) host.getStateKeySelector();
     var operator =
@@ -73,7 +107,9 @@ final class NativeJvmOverExecNode extends ExecNodeBase<ArrowBatch>
             input.getParallelism(),
             false);
     transform.setMaxParallelism(
-        FlinkKeyGroupUtils.maxParallelism(planner.getExecEnv(), input.getParallelism()));
+        stockTransformation == null
+            ? FlinkKeyGroupUtils.maxParallelism(planner.getExecEnv(), input.getParallelism())
+            : stockMaxParallelism);
     transform.setStateKeySelector(new ArrowBatchRowKeySelector(inputType, selector));
     transform.setStateKeyType(selector.getProducedType());
     return transform;

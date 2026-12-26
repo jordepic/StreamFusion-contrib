@@ -614,5 +614,7 @@ read and write allocation diagnostic.
 keeps the released MaxCompute source and sink on their existing Flink nodes. Their reader offsets,
 enumerator progress and writer and coordinator state restore through Flink. StreamFusion converts
 records at the existing boundaries and accelerates eligible SQL operators between them. The
-emulator integration tests check source progress, coordinated Tunnel upserts, and Storage API
-appends across a stock checkpoint and a subsequent StreamFusion checkpoint.
+emulator integration tests check append and CDC source progress, coordinated Tunnel upserts, and
+Storage API appends across a stock checkpoint and a subsequent StreamFusion checkpoint. A wire
+fixture checks Storage API real-time upserts through the same handoff, with the released writer's
+at-least-once semantics.

@@ -239,6 +239,13 @@
                                     </includes>
                                 </resource>
                                 <resource>
+                                    <directory>${project.basedir}/../streamfusion-paimon/src/test/java-flink1.18</directory>
+                                    <filtering>false</filtering>
+                                    <includes>
+                                        <include>**/PaimonAlignedCheckpointHandoffTest.java</include>
+                                    </includes>
+                                </resource>
+                                <resource>
                                     <directory>${project.basedir}/src/test/java</directory>
                                     <filtering>false</filtering>
                                 </resource>

@@ -2179,5 +2179,6 @@ With [aligned checkpoint handoff](../backends/canonical-state.md#flink-118-align
 enabled, the SQL planner retains the released Paimon reader, writer and committer. Flink restores
 their checkpoint state and StreamFusion converts rows at their existing graph boundaries.
 `PaimonAlignedCheckpointHandoffTest` checks committed results for fixed and dynamic buckets
-across a stock checkpoint and a subsequent StreamFusion checkpoint. It compares the deployed graph
-at each restart.
+with both append-only input and primary-key changelogs containing updates and deletes. It compares
+the deployed graph across a stock checkpoint and a subsequent StreamFusion checkpoint. The current
+Paimon 2.0.0 profile and the Paimon 1.0.0 compatibility profile share this test.

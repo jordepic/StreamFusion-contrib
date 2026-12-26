@@ -120,10 +120,6 @@ public class ArrowToRowDataOperator extends FlinkStreamOperator<RowData>
     convertTime = getMetricGroup().counter("convertTime");
   }
 
-  public RowType rowType() {
-    return rowType;
-  }
-
   @Override
   public void processElement(StreamRecord<ArrowBatch> element) {
     ColumnarRecordMetrics.countIngested(getMetricGroup(), element.getValue().rowCount());

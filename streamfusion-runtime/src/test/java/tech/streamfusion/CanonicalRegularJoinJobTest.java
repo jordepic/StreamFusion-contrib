@@ -287,7 +287,7 @@ class CanonicalRegularJoinJobTest {
     return root;
   }
 
-  private static Map<String, Long> materialized(List<String> rows) {
+  static Map<String, Long> materialized(List<String> rows) {
     var result = new HashMap<String, Long>();
     for (String row : rows)
       result.merge(row.substring(3), row.charAt(0) == '-' ? -1L : 1L, Long::sum);

@@ -51,6 +51,13 @@ runner, so none of these narrow admission further.
 - the join type isn't INNER or LEFT;
 - the temporal table is a legacy (pre-`TableSourceTable`) connector.
 
+## Flink 1.18 aligned checkpoint handoff
+
+For an insert-only probe with the released async lookup runner, StreamFusion keeps the original
+operator ID and chaining boundary. It reads Flink's managed queue with the original row serializer,
+replays probes in queue order around saved watermarks, and clears the queue before taking its
+first checkpoint. Subsequent checkpoints occur between completed Arrow batches.
+
 ## Bounded async queue diagnostic
 
 The timeout/cancellation correction was measured against `762efc8` using a separate synthetic

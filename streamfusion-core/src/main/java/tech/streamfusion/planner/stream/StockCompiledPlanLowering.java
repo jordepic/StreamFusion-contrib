@@ -1048,6 +1048,8 @@ final class StockCompiledPlanLowering {
   private ExecNode<?> lower(ExecNode<?> node) throws IOException {
     if (lowered.containsKey(node)) return lowered.get(node);
     if (stringComparisonInputs.contains(node.getId())) {
+      if (keepStockConnectors)
+        recordFallback(node.getDescription() + ": retains Flink's string comparison semantics");
       lowered.put(node, node);
       return node;
     }
@@ -1057,6 +1059,7 @@ final class StockCompiledPlanLowering {
           new ExecEdge(lower(edge.getSource()), node, edge.getShuffle(), edge.getExchangeMode()));
     node.setInputEdges(edges);
     ExecNode<?> result = node;
+    int reasonsBefore = fallbackReasons.size();
     if (!byteStrings.isEmpty()
         && !(node instanceof StreamExecCalc)
         && edges.stream()
@@ -1069,6 +1072,8 @@ final class StockCompiledPlanLowering {
                         : hasNestedByteStrings(edge.getSource()))) {
       // The existing Arrow-to-row edge is lossless. An unverified native consumer must
       // neither bypass that edge nor repartition the byte-backed fields as Utf8.
+      if (keepStockConnectors)
+        recordFallback(node.getDescription() + ": its byte-backed string input needs Flink rows");
       lowered.put(node, node);
       return node;
     }
@@ -1082,6 +1087,16 @@ final class StockCompiledPlanLowering {
     else if (node instanceof StreamExecSink) result = lowerSink(node);
     else if (node instanceof StreamExecCalc && NativeConfig.operatorEnabled("calc"))
       result = lowerCalc((StreamExecCalc) node);
+    else if (keepStockConnectors && node instanceof StreamExecLookupJoin) {
+      boolean enabled = NativeConfig.operatorEnabled("lookupJoin");
+      if (enabled) result = lowerAsyncLookup(node);
+      if (result == node)
+        recordFallback(
+            node.getDescription()
+                + (enabled
+                    ? ": the released append-only async lookup contract is unbound"
+                    : ": native lookup execution is disabled"));
+    }
     else if (node
             instanceof org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecTemporalJoin
         && nativeKeyedState
@@ -1152,6 +1167,22 @@ final class StockCompiledPlanLowering {
     else if (node instanceof org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecRank
         && nativeKeyedState
         && NativeConfig.operatorEnabled("topN")) result = lowerRank(node);
+    if (keepStockConnectors && result == node && fallbackReasons.size() == reasonsBefore) {
+      var original = stockTransformations.get(node.getId());
+      if (original instanceof OneInputTransformation
+              && ((OneInputTransformation<?, ?>) original).getStateKeyType() != null
+          || original
+                  instanceof org.apache.flink.streaming.api.transformations.TwoInputTransformation
+              && ((org.apache.flink.streaming.api.transformations.TwoInputTransformation<?, ?, ?>)
+                          original)
+                      .getStateKeyType()
+                  != null) {
+        recordFallback(
+            node.getDescription()
+                + ": retains Flink-managed state because native execution is disabled or this state"
+                + " layout is unbound");
+      }
+    }
     lowered.put(node, result);
     return result;
   }
@@ -2064,6 +2095,13 @@ final class StockCompiledPlanLowering {
                 definitions.get(stock.getId()).path("overSpec"));
     var input = stock.getInputEdges().get(0).getSource();
     var inputType = (RowType) input.getOutputType();
+    if (keepStockConnectors
+        && spec.getGroups().stream()
+            .flatMap(group -> group.getAggCalls().stream())
+            .anyMatch(
+                call -> JvmOverAggregateMatcher.userFunction(call.getAggregation()) != null)) {
+      return lowerJvmOver(stock, original, function, spec, input, inputType);
+    }
     var prepared = StockOverPlan.prepare(spec, inputType);
     if (!prepared.isAccepted()) return stock;
     StockOverPlan declaration = prepared.value();
@@ -2071,7 +2109,7 @@ final class StockCompiledPlanLowering {
     int[] keys = frame.keyColumns();
     boolean bounded = frame.bounded(), processing = frame.processingTime();
     long offset = frame.offset();
-    if (!declaration.acceptsStockFunction(function)) return stock;
+    if (!StockOverPlan.acceptsStockFunction(frame, function)) return stock;
     boolean binaryRowKeys = rowKeys(inputType, keys);
     if (binaryRowKeys && (!processing || bounded)) return stock;
     int eventTimeVersion = declaration.eventTimeVersion(function);
@@ -2324,6 +2362,46 @@ final class StockCompiledPlanLowering {
         new ArrowToRowDataExecNode(
             config, InputProperty.DEFAULT, (RowType) stock.getOutputType(), "ArrowToRowData");
     connect(over, exit);
+    return exit;
+  }
+
+  private ExecNode<?> lowerJvmOver(
+      ExecNode<?> stock,
+      OneInputTransformation<?, ?> original,
+      Object function,
+      org.apache.flink.table.planner.plan.nodes.exec.spec.OverSpec spec,
+      ExecNode<?> input,
+      RowType inputType) {
+    var frame = OverWindowSpec.compiled(spec, inputType);
+    if (!frame.isAccepted() || !StockOverPlan.acceptsStockFunction(frame.value(), function))
+      return stock;
+    var outputType = (RowType) stock.getOutputType();
+    if (!tech.streamfusion.planner.JvmFunctionTypes.scalarRow(
+            planner.getTypeFactory().createFieldTypeFromLogicalType(inputType))
+        || !tech.streamfusion.planner.JvmFunctionTypes.scalarRow(
+            planner.getTypeFactory().createFieldTypeFromLogicalType(outputType))
+        || spec.getGroups().get(0).getAggCalls().stream()
+            .anyMatch(
+                call ->
+                    JvmOverAggregateMatcher.unsupportedCall(call.getAggregation(), call.getType())
+                        != null)) return stock;
+    var config = new Configuration(planner.getTableConfig().getConfiguration());
+    FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
+    if (Boolean.parseBoolean(config.getString("table.exec.async-state.enabled", "false")))
+      return stock;
+    int maximum = stockMaximum(original);
+    var exchange =
+        (NativeColumnarExchangeExecNode)
+            canonicalJoinInput(input, config, inputType, frame.value().keyColumns(), false);
+    exchange.withStateMaxParallelism(maximum);
+    var owner = new NativeJvmOverExecNode(config, inputType, outputType, original, maximum);
+    connect(exchange, owner);
+    // The released function and key serializer already understand the original managed state.
+    bindings.put(owner, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
+    columnar.add(owner);
+    var exit =
+        new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
+    connect(owner, exit);
     return exit;
   }
 
@@ -4521,6 +4599,61 @@ final class StockCompiledPlanLowering {
   private static boolean referencesAny(RexNode expression, BitSet columns) {
     var references = org.apache.calcite.plan.RelOptUtil.InputFinder.bits(expression);
     return columns.stream().anyMatch(references::get);
+  }
+
+  @SuppressWarnings("unchecked")
+  private ExecNode<?> lowerAsyncLookup(ExecNode<?> stock) throws IOException {
+    var transformation = stockTransformations.get(stock.getId());
+    if (!(transformation instanceof OneInputTransformation)) return stock;
+    var original = (OneInputTransformation<?, ?>) transformation;
+    var factory = original.getOperatorFactory();
+    if (factory.getClass()
+            != org.apache.flink.streaming.api.operators.async.AsyncWaitOperatorFactory.class
+        || original.getStateKeySelector() != null) return stock;
+    var runner = releasedField(factory, "asyncFunction");
+    if (!(runner
+        instanceof org.apache.flink.table.runtime.operators.join.lookup.AsyncLookupJoinRunner))
+      return stock;
+    var input = stock.getInputEdges().get(0).getSource();
+    var changelog = definitions.get(stock.getId()).path("inputChangelogMode");
+    if (!changelog.isMissingNode() && !changelog.isNull()) {
+      var mode =
+          reader
+              .forType(org.apache.flink.table.connector.ChangelogMode.class)
+              .<org.apache.flink.table.connector.ChangelogMode>readValue(changelog);
+      if (!mode.containsOnly(org.apache.flink.types.RowKind.INSERT)) return stock;
+    } else if (!stockProducesOnlyInserts(input)) return stock;
+    var inputType = (RowType) input.getOutputType();
+    var outputType = (RowType) stock.getOutputType();
+    if (!RowDataArrowConverter.supports(inputType) || !RowDataArrowConverter.supports(outputType))
+      return stock;
+    var serializer =
+        (TypeSerializer<RowData>)
+            original
+                .getInputs()
+                .get(0)
+                .getOutputType()
+                .createSerializer(
+                    FlinkPlanCompat.serializerConfig(planner.getExecEnv().getConfig()));
+    var operator =
+        new tech.streamfusion.operator.NativeAsyncLookupHandoffOperator(
+            (org.apache.flink.streaming.api.functions.async.RichAsyncFunction<RowData, RowData>)
+                runner,
+            inputType,
+            outputType,
+            (Integer) releasedField(factory, "capacity"),
+            (Long) releasedField(factory, "timeout"),
+            serializer);
+    var config = new Configuration(planner.getTableConfig().getConfiguration());
+    FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
+    var owner = new CapturedAsyncLookupExecNode(config, outputType, operator);
+    connect(arrowInput(input, config, inputType, false), owner);
+    bindings.put(owner, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
+    columnar.add(owner);
+    var exit =
+        new ArrowToRowDataExecNode(config, InputProperty.DEFAULT, outputType, "ArrowToRowData");
+    connect(owner, exit);
+    return exit;
   }
 
   private ExecNode<?> lowerTemporalJoin(ExecNode<?> stock) throws IOException {

@@ -41,7 +41,7 @@ final class StockOverPlan {
     return Admission.accepted(new StockOverPlan(frame.value(), spec));
   }
 
-  boolean acceptsStockFunction(Object function) {
+  static boolean acceptsStockFunction(OverWindowSpec window, Object function) {
     Class<?> expected =
         !window.bounded()
             ? window.processingTime()

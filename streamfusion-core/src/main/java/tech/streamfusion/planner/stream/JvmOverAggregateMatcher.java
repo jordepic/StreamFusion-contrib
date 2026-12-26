@@ -45,7 +45,7 @@ final class JvmOverAggregateMatcher {
         .anyMatch(call -> userFunction(call.getOperator()) != null);
   }
 
-  private static AggregateFunction<?, ?> userFunction(SqlOperator operator) {
+  static AggregateFunction<?, ?> userFunction(SqlOperator operator) {
     return operator instanceof SqlAggFunction
         ? JvmGroupAggregateMatcher.userFunction((SqlAggFunction) operator)
         : null;
@@ -82,21 +82,27 @@ final class JvmOverAggregateMatcher {
     if (proctime && !group.isRows && !group.lowerBound.isUnbounded())
       return "OVER: JVM processing-time bounded RANGE is outside the verified frame boundary";
     for (var call : group.aggCalls) {
-      var aggregation = call.getOperator();
-      var function = userFunction(aggregation);
-      if (function == null && !COMPANIONS.contains(aggregation.getKind()))
-        return "OVER: unverified companion aggregate";
-      if (aggregation instanceof AggSqlFunction && aggregation.getClass() != AggSqlFunction.class
-          || function instanceof SpecializedFunction
-          || function instanceof PythonFunction
-          || aggregation instanceof BridgingSqlAggFunction
-              && ((BridgingSqlAggFunction) aggregation).getDefinition()
-                  instanceof SpecializedFunction)
-        return "OVER: specialized, Python and custom legacy JVM wrappers are not verified";
-      if (!JvmFunctionTypes.scalar(call.getType()))
-        return "OVER: JVM aggregates require verified scalar results";
+      String reason = unsupportedCall(call.getOperator(), call.getType());
+      if (reason != null) return reason;
     }
     return null;
+  }
+
+  static String unsupportedCall(
+      SqlOperator aggregation, org.apache.calcite.rel.type.RelDataType type) {
+    var function = userFunction(aggregation);
+    if (function == null && !COMPANIONS.contains(aggregation.getKind()))
+      return "OVER: unverified companion aggregate";
+    if (aggregation instanceof AggSqlFunction && aggregation.getClass() != AggSqlFunction.class
+        || function instanceof SpecializedFunction
+        || function instanceof PythonFunction
+        || aggregation instanceof BridgingSqlAggFunction
+            && ((BridgingSqlAggFunction) aggregation).getDefinition()
+                instanceof SpecializedFunction)
+      return "OVER: specialized, Python and custom legacy JVM wrappers are not verified";
+    return JvmFunctionTypes.scalar(type)
+        ? null
+        : "OVER: JVM aggregates require verified scalar results";
   }
 
   static RelNode substitute(StreamPhysicalOverAggregate node, PlanContext context) {

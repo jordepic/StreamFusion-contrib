@@ -50,9 +50,13 @@ public final class AlignedCheckpointJobGraph {
     var resources = resourceAssignments(stock);
     return accelerated -> {
       var replacements = resourceAssignments(accelerated);
-      for (var entry : resources.entrySet())
-        if (!entry.getValue().equals(replacements.get(entry.getKey())))
+      for (var entry : resources.entrySet()) {
+        var replacement = replacements.get(entry.getKey());
+        if (replacement == null)
+          return "operator identity or chaining changed for " + entry.getKey();
+        if (!entry.getValue().equals(replacement))
           return "operator resource assignment changed for " + entry.getKey();
+      }
       return null;
     };
   }

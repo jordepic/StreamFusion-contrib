@@ -59,6 +59,10 @@ Owned BinaryRow input copies preserve Flink's compact timestamp layout and let h
 state outlive the input Arrow batch. Output is copied immediately, with Java string-cache
 sidecars retaining UDF-produced UTF-16 values before UTF-8 materialization.
 
+Flink 1.18 aligned checkpoint handoff captures the same released key selector and frame function
+on the original operator ID. The SQL tests restore all seven frames from stock RocksDB, continue
+through the Arrow operator, and recover again from a StreamFusion checkpoint.
+
 Released handler generation retains DISTINCT membership, constants, multiple arguments,
 shared function instances, accumulate/retract/reset ordering, lifecycle and errors. Frame
 functions retain peer ordering, late-row decisions, watermark timers and applicable idle

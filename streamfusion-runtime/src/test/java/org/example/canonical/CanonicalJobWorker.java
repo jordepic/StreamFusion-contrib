@@ -154,6 +154,12 @@ public final class CanonicalJobWorker {
       table.getConfig().set("streamfusion.native.enabled", Boolean.toString(nativeRun));
       if (nativeRun && exactHandoff)
         table.getConfig().set("streamfusion.flink118.aligned-checkpoint-import", "true");
+      var retained = root.resolve("retain-stock-operator");
+      if (Files.exists(retained))
+        table
+            .getConfig()
+            .set(
+                "streamfusion.operator." + Files.readString(retained).trim() + ".enabled", "false");
       if (Files.exists(root.resolve("uid-generation")))
         table
             .getConfig()
@@ -716,6 +722,12 @@ public final class CanonicalJobWorker {
                     .anyMatch(counter -> counter.getCount() > 1))
             && EvidenceReporter.jvmCacheHits.stream().noneMatch(counter -> counter.getCount() > 0))
           throw new AssertionError("JVM accumulator cache handled no repeated keys");
+      } else if (nativeRun && Files.exists(root.resolve("retain-stock-operator"))) {
+        var execution = cluster.getExecutionGraph(job.getJobID()).get(5, TimeUnit.SECONDS);
+        String stateBackend =
+            execution.getStateBackendName().orElseThrow().toLowerCase(java.util.Locale.ROOT);
+        if (!stateBackend.contains("rocksdb"))
+          throw new AssertionError("The retained operator did not use RocksDB: " + stateBackend);
       } else if (nativeRun) {
         String expectedStorage = backend.equals("rocksdb") ? "rocksdb" : "memory";
         if (Files.exists(root.resolve("native-storage"))) {
@@ -850,6 +862,11 @@ public final class CanonicalJobWorker {
     boolean exactHandoff = Files.exists(root.resolve("middle-read-stock-checkpoint"));
     if (nativeRun && exactHandoff && !explain.contains("Accelerated operators:"))
       throw new AssertionError("Production checkpoint handoff fell back: " + explain);
+    if (nativeRun
+        && Files.exists(root.resolve("retain-stock-operator"))
+        && !explain.contains("retains Flink-managed state"))
+      throw new AssertionError(
+          "The mixed plan did not explain its retained state owner: " + explain);
     if (nativeRun
         && java.util.Arrays.stream(expectedOperator.split(","))
             .filter(

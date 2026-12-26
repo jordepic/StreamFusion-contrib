@@ -52,6 +52,8 @@ import tech.streamfusion.compat.FlinkStreamOperator;
  */
 public class NativeAsyncLookupJoinOperator extends FlinkStreamOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch> {
+  private static final long serialVersionUID = 1333083536447046002L;
+
   private final RichAsyncFunction<RowData, RowData> runner;
   private final RowType probeType;
   private final RowType outputType;
@@ -87,6 +89,7 @@ public class NativeAsyncLookupJoinOperator extends FlinkStreamOperator<ArrowBatc
     runnerNeedsClose = true;
     try {
       FlinkLookupCompat.open(runner);
+      afterLookupOpen();
     } catch (Exception | Error failure) {
       try {
         closeRunner();
@@ -96,6 +99,8 @@ public class NativeAsyncLookupJoinOperator extends FlinkStreamOperator<ArrowBatc
       throw failure;
     }
   }
+
+  protected void afterLookupOpen() throws Exception {}
 
   @Override
   public void close() throws Exception {
@@ -123,7 +128,10 @@ public class NativeAsyncLookupJoinOperator extends FlinkStreamOperator<ArrowBatc
         probes.add(probeSerializer.copy(reader.read(i)));
       }
     }
+    lookup(probes);
+  }
 
+  protected final void lookup(List<RowData> probes) throws Exception {
     Deque<PendingLookup> pending = new ArrayDeque<>();
     CompletableFuture<Collection<RowData>> failure = new CompletableFuture<>();
     List<RowData> outRows = new ArrayList<>();

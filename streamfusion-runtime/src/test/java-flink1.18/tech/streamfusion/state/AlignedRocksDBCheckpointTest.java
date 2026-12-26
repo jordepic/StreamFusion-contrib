@@ -154,6 +154,18 @@ class AlignedRocksDBCheckpointTest {
         assertEquals(750L, timers.next().getTimestamp());
         assertFalse(timers.hasNext());
       }
+      var key = selector.getKey(GenericRowData.of(19L));
+      int group =
+          org.apache.flink.runtime.state.KeyGroupRangeAssignment.assignToKeyGroup(key, 128);
+      var mismatched =
+          new org.apache.flink.runtime.state.KeyGroupStatePartitionStreamProvider(
+              new java.io.ByteArrayInputStream(timerPartition(key)), group ^ 1);
+      var failure =
+          assertThrows(
+              IOException.class,
+              () -> tech.streamfusion.compat.FlinkStateBackendCompat.restoreStockCheckpointTimers(
+                  keyed, List.of(mismatched), 128, getClass().getClassLoader()));
+      assertTrue(failure.getMessage().contains("belongs to key group"), failure.getMessage());
     }
   }
 

@@ -598,9 +598,20 @@ class MaxComputeSqlIT {
   }
 
   @ParameterizedTest
-  @CsvSource({"true,false", "false,true"})
+  @CsvSource({
+    "true,false,false,false",
+    "false,true,false,false",
+    "true,true,true,false",
+    "false,false,true,false",
+    "true,true,false,true",
+    "false,true,true,true"
+  })
   void stockSourceAndUpsertSinkContinueAcrossAlignedCheckpointHandoff(
-      boolean incremental, boolean partitioned, @TempDir Path checkpoints)
+      boolean incremental,
+      boolean partitioned,
+      boolean cdc,
+      boolean storageApi,
+      @TempDir Path checkpoints)
       throws Exception {
     String endpoint = endpoint();
     var odps = client(endpoint);
@@ -619,12 +630,18 @@ class MaxComputeSqlIT {
           odps,
           "CREATE TABLE "
               + target
-              + "(id BIGINT NOT NULL,total BIGINT,PRIMARY KEY(id))"
+              + (storageApi ? "(id BIGINT NOT NULL,v STRING" : "(id BIGINT NOT NULL,total BIGINT")
+              + ",PRIMARY KEY(id))"
               + (partitioned ? " PARTITIONED BY(ds STRING)" : "")
               + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
       if (partitioned) sql(odps, "ALTER TABLE " + target + " ADD PARTITION(ds='out')");
-      try (var storage = MaxComputeContinuousReadFixture.manualAppendDiscovery(endpoint, source);
+      try (var storage =
+              cdc
+                  ? MaxComputeContinuousReadFixture.manualCdcDiscovery(endpoint, source)
+                  : MaxComputeContinuousReadFixture.manualAppendDiscovery(endpoint, source);
+          var writer = storageApi ? new MaxComputeRealtimeWriteFixture(endpoint, target) : null;
           var fixture = new CheckpointHandoffFixture(checkpoints, incremental)) {
+        String writeEndpoint = writer == null ? endpoint : writer.endpoint();
         java.util.function.Consumer<StreamTableEnvironment> catalog =
             tables -> {
               tables.executeSql(
@@ -632,40 +649,57 @@ class MaxComputeSqlIT {
                       + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
                       + options(storage.endpoint(), source)
                       + ",'scan.mode'='from-snapshot','scan.snapshot-version'='10',"
-                      + "'scan.incremental.mode'='append','continuousDiscoveryInterval'='30 s')");
+                      + "'scan.incremental.mode'='"
+                      + (cdc ? "cdc" : "append")
+                      + "','continuousDiscoveryInterval'='30 s')");
               tables.executeSql(
-                  "CREATE TABLE dst(id BIGINT NOT NULL,total BIGINT"
+                  "CREATE TABLE dst(id BIGINT NOT NULL,"
+                      + (storageApi ? "v STRING" : "total BIGINT")
                       + (partitioned ? ",ds STRING" : "")
-                      + ",PRIMARY KEY(id) NOT ENFORCED)"
+                      + (storageApi ? ",PRIMARY KEY(id,ds)" : ",PRIMARY KEY(id)")
+                      + " NOT ENFORCED)"
                       + (partitioned ? " PARTITIONED BY(ds)" : "")
                       + " WITH ("
-                      + options(endpoint, target)
-                      + ",'sink.operation'='upsert','sink.coordinator.enable'='true')");
+                      + options(writeEndpoint, target)
+                      + ",'sink.operation'='upsert','sink.coordinator.enable'='"
+                      + !storageApi
+                      + "')");
             };
         String query =
             "INSERT INTO dst"
                 + (partitioned ? " PARTITION(ds='out')" : "")
-                + " SELECT MOD(id,CAST(16 AS BIGINT)), SUM(quantity) FROM src WHERE ds='west'"
+                + " SELECT MOD(id,CAST(16 AS BIGINT)), "
+                + (storageApi ? "CAST(SUM(quantity) AS STRING)" : "SUM(quantity)")
+                + " FROM src WHERE ds='west'"
                 + " GROUP BY MOD(id,CAST(16 AS BIGINT))";
         var stock = fixture.submit(query, catalog, null, false);
-        awaitHandoffRows(odps, endpoint, target, partition, stock, List.of("1:10"));
+        awaitHandoffRows(odps, endpoint, target, partition, writer, stock, List.of("1:10"));
         var vertices = fixture.vertices(stock);
         var stockCheckpoint = fixture.checkpoint(stock);
         stock.cancel().get(30, TimeUnit.SECONDS);
+        long stockReads = handoffReads(storage, 11);
+        assertTrue(stockReads > 0);
 
         storage.publishNextVersion();
         var nativeJob = fixture.submit(query, catalog, stockCheckpoint, true);
         assertEquals(vertices, fixture.vertices(nativeJob));
-        awaitHandoffRows(odps, endpoint, target, partition, nativeJob, List.of("1:30"));
+        awaitHandoffRows(
+            odps, endpoint, target, partition, writer, nativeJob, List.of(cdc ? "1:20" : "1:30"));
         var nativeCheckpoint = fixture.checkpoint(nativeJob);
         nativeJob.cancel().get(30, TimeUnit.SECONDS);
+        assertEquals(stockReads, handoffReads(storage, 11), storage.dataRequests.toString());
+        long nativeReads = handoffReads(storage, 12);
+        assertTrue(nativeReads > 0);
 
         storage.publishThirdVersion();
         var resumed = fixture.submit(query, catalog, nativeCheckpoint, true);
         assertEquals(vertices, fixture.vertices(resumed));
-        awaitHandoffRows(odps, endpoint, target, partition, resumed, List.of("1:60"));
+        awaitHandoffRows(
+            odps, endpoint, target, partition, writer, resumed, List.of(cdc ? "1:30" : "1:60"));
         resumed.cancel().get(30, TimeUnit.SECONDS);
-        assertEquals(3, storage.dataRequests.size(), storage.dataRequests.toString());
+        assertEquals(stockReads, handoffReads(storage, 11), storage.dataRequests.toString());
+        assertEquals(nativeReads, handoffReads(storage, 12), storage.dataRequests.toString());
+        assertTrue(handoffReads(storage, 13) > 0);
       }
     } finally {
       sql(odps, "DROP TABLE IF EXISTS " + target);
@@ -753,16 +787,40 @@ class MaxComputeSqlIT {
       String endpoint,
       String target,
       String partition,
+      MaxComputeRealtimeWriteFixture writer,
       JobClient job,
       List<String> expected)
       throws Exception {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(55);
-    while (!readKeyValues(odps, endpoint, target, partition).equals(expected)) {
+    while (!(writer == null
+            ? readKeyValues(odps, endpoint, target, partition)
+            : storageRows(writer, partition))
+        .equals(expected)) {
       assertTrue(System.nanoTime() < deadline, "MaxCompute commits did not reach " + expected);
       if (job.getJobStatus().get(5, TimeUnit.SECONDS).isGloballyTerminalState())
         job.getJobExecutionResult().get(5, TimeUnit.SECONDS);
       Thread.sleep(150);
     }
+  }
+
+  private static List<String> storageRows(MaxComputeRealtimeWriteFixture writer, String partition) {
+    var values = new java.util.TreeMap<Long, String>();
+    for (var mutation : writer.mutations) {
+      assertEquals(partition, mutation.partition);
+      if (mutation.operation == 'D') values.remove(mutation.id);
+      else values.put(mutation.id, mutation.value);
+    }
+    return values.entrySet().stream()
+        .map(entry -> entry.getKey() + ":" + entry.getValue())
+        .collect(java.util.stream.Collectors.toList());
+  }
+
+  private static long handoffReads(MaxComputeContinuousReadFixture storage, int version) {
+    String session = "session_id=window-" + version;
+    // A split can open another HTTP request within one job. A restart must skip prior windows.
+    return storage.dataRequests.stream()
+        .filter(uri -> List.of(uri.getQuery().split("&")).contains(session))
+        .count();
   }
 
   @ParameterizedTest

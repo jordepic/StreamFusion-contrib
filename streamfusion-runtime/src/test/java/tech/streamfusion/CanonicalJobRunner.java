@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -301,14 +302,17 @@ class CanonicalJobRunner {
       throw new IllegalArgumentException(
           "Stock checkpoint coverage requires a Flink 1.18 RocksDB continuation");
     }
+    configureStockCheckpoint(
+        root, !Boolean.getBoolean("streamfusion.test.stockRocksDBFullCheckpoint"));
+    if (Boolean.getBoolean("streamfusion.test.stockRocksDBHeapTimers"))
+      Files.createFile(root.resolve("prefix-stock-heap-timers"));
+  }
+
+  static void configureStockCheckpoint(Path root, boolean incremental) throws IOException {
     Files.createFile(root.resolve("prefix-native-checkpoint"));
     Files.createFile(root.resolve("middle-read-stock-checkpoint"));
     Files.createFile(root.resolve("middle-native-checkpoint"));
-    if (Boolean.getBoolean("streamfusion.test.stockRocksDBHeapTimers"))
-      Files.createFile(root.resolve("prefix-stock-heap-timers"));
-    Files.writeString(
-        root.resolve("stock-checkpoint-incremental"),
-        Boolean.toString(!Boolean.getBoolean("streamfusion.test.stockRocksDBFullCheckpoint")));
+    Files.writeString(root.resolve("stock-checkpoint-incremental"), Boolean.toString(incremental));
   }
 
   static boolean canRestoreStockCheckpoint(Object mode) {
