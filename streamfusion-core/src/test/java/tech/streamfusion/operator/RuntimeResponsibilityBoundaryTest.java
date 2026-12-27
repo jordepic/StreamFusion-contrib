@@ -13,6 +13,7 @@ import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.VarCharType;
@@ -58,7 +59,7 @@ class RuntimeResponsibilityBoundaryTest {
         ObjectStreamClass descriptor = ObjectStreamClass.lookup(type);
         assertNotNull(descriptor, expected[0]);
         assertEquals(Long.parseLong(expected[1]), descriptor.getSerialVersionUID(), expected[0]);
-        String fields =
+        List<String> fields =
             Arrays.stream(descriptor.getFields())
                 .map(
                     field ->
@@ -67,8 +68,21 @@ class RuntimeResponsibilityBoundaryTest {
                             + (field.getTypeString() == null
                                 ? field.getTypeCode()
                                 : field.getTypeString()))
+                .collect(Collectors.toList());
+        // Both flags default to false in operator graphs serialized before aligned handoff.
+        Set<String> additions =
+            type == NativeColumnarTopNOperator.class
+                ? Set.of("floatingWide:Z", "stockRankTtlCache:Z")
+                : Set.of();
+        assertEquals(
+            additions,
+            fields.stream().filter(additions::contains).collect(Collectors.toSet()),
+            expected[0]);
+        String historicalFields =
+            fields.stream()
+                .filter(field -> !additions.contains(field))
                 .collect(Collectors.joining(","));
-        assertEquals(expected[2].equals("-") ? "" : expected[2], fields, expected[0]);
+        assertEquals(expected[2].equals("-") ? "" : expected[2], historicalFields, expected[0]);
         for (var field : type.getDeclaredFields()) {
           if (HELPERS.contains(field.getType())) {
             assertTrue(Modifier.isPrivate(field.getModifiers()), field.toString());
