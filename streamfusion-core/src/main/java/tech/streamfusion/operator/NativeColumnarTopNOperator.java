@@ -252,6 +252,7 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
       .TABLE_EXEC_RANK_TOPN_CACHE_SIZE.defaultValue();
   private boolean tiedRowKeyOrder;
   private boolean stockRankTtlCache;
+  private boolean floatingWide;
 
   public void setTiedRowKeyOrder(boolean enabled) {
     tiedRowKeyOrder = enabled;
@@ -265,6 +266,10 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
     stockRankTtlCache = enabled;
   }
 
+  public void setFloatingWide(boolean enabled) {
+    floatingWide = enabled;
+  }
+
   private RowType keyType(int[] columns) {
     return RowType.of(java.util.Arrays.stream(columns).mapToObj(rowType::getTypeAt)
         .toArray(org.apache.flink.table.types.logical.LogicalType[]::new));
@@ -272,8 +277,8 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
 
   private boolean usesStockTtlCache() {
     return updateFast()
-        && stateTtlMillis > 0
-        && (firstBound || hasStockStateContract() || stockRankTtlCache);
+        && (floatingWide || (stateTtlMillis > 0
+            && (firstBound || hasStockStateContract() || stockRankTtlCache)));
   }
 
   private void flushStockTtlCache() {
@@ -561,30 +566,33 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
   protected void configureStateHandle() {
     if (nonTimeRowNumber) Native.enableNonTimeRowNumber(handle, directRocksDBState());
     if (firstBound) Native.enableTopNFirstBound(handle, directRocksDBState(), generateUpdateBefore);
-    if (usesStockTtlCache()) {
-      if (tiedRowKeyOrder && directRocksDBState()) {
+    if (floatingWide || usesStockTtlCache()) {
+      boolean maintainHeapOrder = tiedRowKeyOrder || (floatingWide && !updateFast());
+      RowType orderType = maintainHeapOrder ? keyType(updateFast() ? rowKeyColumns : sortIndices) : null;
+      if (maintainHeapOrder && directRocksDBState()) {
         var backend = (tech.streamfusion.state.RocksDBNativeKeyedStateBackend<?>)
             getKeyedStateBackend();
         try {
           backend.discardRestoredCanonicalState(
               RankRowKeyOrder.NamespaceSerializer.INSTANCE,
-              RankRowKeyOrder.descriptor(keyType(rowKeyColumns), stateTtlMillis));
+              RankRowKeyOrder.descriptor(orderType, stateTtlMillis));
         } catch (Exception e) {
           throw new IllegalStateException("Cannot import Top-N heap row-key state into RocksDB", e);
         }
       }
-      RankRowKeyOrder rowKeyOrder = tiedRowKeyOrder && !directRocksDBState()
+      RankRowKeyOrder rowKeyOrder = maintainHeapOrder && !directRocksDBState()
           ? new RankRowKeyOrder(this.<Integer>getKeyedStateBackend(), partitionColumns.length,
-              keyType(rowKeyColumns), stateTtlMillis,
+              orderType, stateTtlMillis,
               () -> getProcessingTimeService().getCurrentProcessingTime())
           : null;
-      Native.enableTopNTtlCache(handle, directRocksDBState(),
-          new RankPartitionCache(
-              partitionColumns.length,
-              rankCacheSize,
-              firstBound ? 100 : limit,
-              stateTtlMillis,
-              rowKeyOrder));
+      var cache = new RankPartitionCache(
+          partitionColumns.length, rankCacheSize, firstBound ? 100 : limit, stateTtlMillis, rowKeyOrder);
+      if (floatingWide) {
+        Native.enableFloatingTopN(handle, directRocksDBState(), cache,
+            tech.streamfusion.planner.FlinkKeyGroupUtils.stockKeyDescriptor(rowType, sortIndices));
+      } else {
+        Native.enableTopNTtlCache(handle, directRocksDBState(), cache);
+      }
     }
   }
 

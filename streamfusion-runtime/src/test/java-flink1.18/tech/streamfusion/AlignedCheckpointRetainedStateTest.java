@@ -62,10 +62,18 @@ class AlignedCheckpointRetainedStateTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"append,FLOAT,false", "update,DOUBLE,true", "retract,FLOAT,true"})
+  @CsvSource({
+    "append,FLOAT,false,false,true",
+    "append,DOUBLE,true,true,false",
+    "update,DOUBLE,true,false,true",
+    "update,FLOAT,false,true,false",
+    "retract,FLOAT,true,false,true",
+    "retract,DOUBLE,false,true,false"
+  })
   @Timeout(value = 4, unit = TimeUnit.MINUTES)
   void wideRanksWithNanContinueWithReleasedStateAndComparator(
-      String strategy, String type, boolean incremental) throws Exception {
+      String strategy, String type, boolean incremental, boolean numbered, boolean ttl)
+      throws Exception {
     var append = new CanonicalAppendTopNJobTest();
     var update = new CanonicalUpdateTopNJobTest();
     var retract = new CanonicalRetractingTopNJobTest();
@@ -79,12 +87,8 @@ class AlignedCheckpointRetainedStateTest {
               : updating
                   ? update.prepare(stage, "two-sort", "continue")
                   : retract.prepare(stage, "two-sort", "continue");
-      Files.createFile(root.resolve("stock-managed-state"));
-      Files.writeString(root.resolve("state-ttl"), "1 h");
-      Files.writeString(root.resolve("native-absent-operators"), "NativeColumnarTopN");
-      Files.writeString(root.resolve("native-operator"), "NativeCalc");
-      Files.writeString(root.resolve("native-input-families"), "NativeCalcOperator");
-      Files.writeString(root.resolve("expected-fallback"), "floating-point sort comparator");
+      if (ttl) Files.writeString(root.resolve("state-ttl"), "1 h");
+      Files.writeString(root.resolve("native-operator"), "NativeColumnarTopN");
       Files.writeString(
           root.resolve("required-rank-strategy"),
           inserting ? "AppendFast" : updating ? "UpdateFast" : "Retract");
@@ -124,11 +128,13 @@ class AlignedCheckpointRetainedStateTest {
               : "(SELECT k,v,score,COUNT(*) AS c FROM input_table GROUP BY k,v,score)";
       var order =
           inserting
-              ? "score ASC NULLS LAST"
+              ? (numbered ? "score DESC NULLS FIRST,v ASC" : "score ASC NULLS LAST")
               : "c " + (updating ? "DESC" : "ASC") + ",score ASC NULLS LAST,v ASC NULLS LAST";
       Files.writeString(
           root.resolve("query.sql"),
-          "INSERT INTO output_table SELECT k,v+1,CAST(0 AS BIGINT) FROM (SELECT k,v,"
+          "INSERT INTO output_table SELECT k,v+1,"
+              + (numbered ? "rn" : "CAST(0 AS BIGINT)")
+              + " FROM (SELECT k,v,"
               + "ROW_NUMBER() OVER (PARTITION BY k ORDER BY "
               + order
               + ") AS rn FROM "
@@ -163,7 +169,7 @@ class AlignedCheckpointRetainedStateTest {
         AlignedCheckpointEvidence.stockManagedOperators(switched.resolve("prefix-savepoint"));
     owners.retainAll(
         AlignedCheckpointEvidence.stockManagedOperators(switched.resolve("middle-savepoint")));
-    assertEquals(1, owners.size(), "The floating rank kept its RocksDB state owner");
+    assertEquals(0, owners.size(), "Unexpected retained Flink state owner");
   }
 
   @ParameterizedTest

@@ -1,3 +1,4 @@
+use super::flink_tree::FlinkTree;
 use super::*;
 use std::sync::atomic::{AtomicI8, Ordering as AtomicOrdering};
 
@@ -25,14 +26,14 @@ impl RetainedRow {
     }
 
     // Heap MapState reads alias retained RowData; serializing backends return independent rows.
-    fn alias(&self) -> Self {
+    pub(super) fn alias(&self) -> Self {
         Self {
             payload: Arc::clone(&self.payload),
             kind: Arc::clone(&self.kind),
         }
     }
 
-    fn equals(&self, other: &Self) -> bool {
+    pub(super) fn equals(&self, other: &Self) -> bool {
         self.kind() == other.kind() && self.payload.row() == other.payload.row()
     }
 }
@@ -45,8 +46,145 @@ pub(super) struct RetainedList {
 
 #[derive(Clone)]
 pub(super) struct RetainedCounts {
-    pub(super) entries: BTreeMap<OwnedRow, i64>,
+    pub(super) entries: CountEntries,
     pub(super) written_at: i64,
+}
+
+#[derive(Clone)]
+pub(super) enum CountEntries {
+    Bytes(BTreeMap<OwnedRow, i64>),
+    Serialized(Vec<(OwnedRow, i64)>),
+    Flink(FlinkTree<OwnedRow, i64>),
+}
+
+impl Default for CountEntries {
+    fn default() -> Self {
+        Self::Bytes(BTreeMap::new())
+    }
+}
+
+impl CountEntries {
+    pub(super) fn for_import(floating: bool) -> Self {
+        if floating {
+            Self::Serialized(Vec::new())
+        } else {
+            Self::default()
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&OwnedRow, &i64)> {
+        let (bytes, serialized, flink) = match self {
+            Self::Bytes(entries) => (Some(entries), None, None),
+            Self::Serialized(entries) => (None, Some(entries), None),
+            Self::Flink(entries) => (None, None, Some(entries)),
+        };
+        bytes
+            .into_iter()
+            .flatten()
+            .chain(
+                serialized
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, count)| (key, count)),
+            )
+            .chain(flink.into_iter().flat_map(FlinkTree::iter))
+    }
+
+    pub(super) fn contains_key(&self, key: &OwnedRow) -> bool {
+        match self {
+            Self::Bytes(entries) => entries.contains_key(key),
+            _ => self.iter().any(|(stored, _)| key == stored),
+        }
+    }
+
+    pub(super) fn insert_serialized(&mut self, key: OwnedRow, value: i64) {
+        match self {
+            Self::Bytes(entries) => {
+                entries.insert(key, value);
+            }
+            Self::Serialized(entries) => entries.push((key, value)),
+            Self::Flink(_) => unreachable!("canonical import starts with serialized counts"),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Bytes(entries) => entries.len(),
+            Self::Serialized(entries) => entries.len(),
+            Self::Flink(entries) => entries.len(),
+        }
+    }
+}
+
+struct LiveCounts<'a> {
+    entries: CountEntries,
+    order: Option<&'a FloatingTop1Order<'a>>,
+}
+
+impl<'a> LiveCounts<'a> {
+    fn new(
+        entries: CountEntries,
+        order: Option<&'a FloatingTop1Order<'a>>,
+        serializes: bool,
+    ) -> Self {
+        let entries = match (order, &entries) {
+            (Some(order), _) if serializes || !matches!(entries, CountEntries::Flink(_)) => {
+                let mut rebuilt = FlinkTree::default();
+                for (key, &count) in entries.iter() {
+                    rebuilt.put(key.clone(), count, |a, b| order.compare(a.row(), b.row()));
+                }
+                CountEntries::Flink(rebuilt)
+            }
+            _ => entries,
+        };
+        Self { entries, order }
+    }
+
+    fn change(&mut self, key: &OwnedRow, delta: i64) {
+        match &mut self.entries {
+            CountEntries::Bytes(entries) => {
+                if delta > 0 || entries.contains_key(key) {
+                    let count = entries.entry(key.clone()).or_insert(0);
+                    *count = count.wrapping_add(delta);
+                    if delta < 0 && *count == 0 {
+                        entries.remove(key);
+                    }
+                }
+            }
+            CountEntries::Flink(entries) => {
+                let order = self.order.expect("floating count comparator");
+                let compare = |a: &OwnedRow, b: &OwnedRow| order.compare(a.row(), b.row());
+                let before = entries.get(key, compare).copied();
+                if delta > 0 || before.is_some() {
+                    let after = before.unwrap_or(0).wrapping_add(delta);
+                    if delta < 0 && after == 0 {
+                        entries.remove(key, compare);
+                    } else {
+                        entries.put(key.clone(), after, compare);
+                    }
+                }
+            }
+            CountEntries::Serialized(_) => unreachable!("load counts before updating"),
+        }
+    }
+
+    fn remove_stale(&mut self, missing: Vec<(usize, OwnedRow)>) {
+        match &mut self.entries {
+            CountEntries::Bytes(entries) => {
+                for (_, key) in missing {
+                    entries.remove(&key);
+                }
+            }
+            CountEntries::Flink(entries) => {
+                // The stock iterator removes the visited node, including when a lookup by its
+                // key would find a different comparator-equal node.
+                for (removed, (position, _)) in missing.into_iter().enumerate() {
+                    entries.remove_ordered(position - removed);
+                }
+            }
+            CountEntries::Serialized(_) => unreachable!("load counts before updating"),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -76,24 +214,24 @@ pub(super) struct RankStep {
     pub(super) invalid_bound: bool,
 }
 
-struct Emissions {
-    options: RankOptions,
-    events: Vec<RankEvent>,
+pub(super) struct Emissions {
+    pub(super) options: RankOptions,
+    pub(super) events: Vec<RankEvent>,
 }
 
 impl Emissions {
-    fn in_end(&self, rank: i64) -> bool {
+    pub(super) fn in_end(&self, rank: i64) -> bool {
         rank <= self.options.end
     }
     fn in_range(&self, rank: i64) -> bool {
         rank >= self.options.start && self.in_end(rank)
     }
-    fn collect(&mut self, row: &RetainedRow, kind: i8, rank: i64) {
+    pub(super) fn collect(&mut self, row: &RetainedRow, kind: i8, rank: i64) {
         if self.in_range(rank) {
             self.unranked(row, kind, rank);
         }
     }
-    fn unranked(&mut self, row: &RetainedRow, kind: i8, rank: i64) {
+    pub(super) fn unranked(&mut self, row: &RetainedRow, kind: i8, rank: i64) {
         if kind == 1 && !self.options.before {
             return;
         }
@@ -145,11 +283,20 @@ impl RetractingState {
         };
         std::mem::size_of::<Self>()
             + self.counts.as_ref().map_or(0, |counts| {
-                counts
-                    .entries
-                    .keys()
-                    .map(|key| key_bytes(key) + 8)
-                    .sum::<usize>()
+                let index = match &counts.entries {
+                    CountEntries::Bytes(_) => 0,
+                    CountEntries::Serialized(rows) => {
+                        rows.capacity() * std::mem::size_of::<(OwnedRow, i64)>()
+                    }
+                    CountEntries::Flink(tree) => tree.index_bytes(),
+                };
+                index
+                    + counts
+                        .entries
+                        .iter()
+                        .map(|(key, _)| key)
+                        .map(|key| key_bytes(key) + 8)
+                        .sum::<usize>()
             })
             + self
                 .lists
@@ -219,6 +366,7 @@ impl RetractingState {
         proposed_bound: Option<i64>,
         ttl: StateTtl,
         mut options: RankOptions,
+        order: Option<&FloatingTop1Order<'_>>,
     ) -> Result<RankStep, DataFusionError> {
         let stamp = if ttl.enabled() { ttl.now() } else { 0 };
         let mut invalid_bound = false;
@@ -236,12 +384,13 @@ impl RetractingState {
             invalid_bound = bound.value != proposed;
             options.end = bound.value;
         }
-        let mut counts = self
+        let counts = self
             .counts
             .take()
             .filter(|counts| !ttl.expired(counts.written_at))
             .map(|counts| counts.entries)
             .unwrap_or_default();
+        let mut counts = LiveCounts::new(counts, order, options.serializes_values);
         let input = RetainedRow::new(payload, 0);
         let mut out = Emissions {
             options,
@@ -255,12 +404,7 @@ impl RetractingState {
                 self.retract_unnumbered(&mut counts, &sort, &input, ttl, &mut out)
             };
             removed.map(|removed| {
-                if let Some(count) = counts.get_mut(&sort) {
-                    *count = count.wrapping_sub(1);
-                    if *count == 0 {
-                        counts.remove(&sort);
-                    }
-                }
+                counts.change(&sort, -1);
                 if !removed {
                     if let Some(mut rows) = self.read_list(&sort, ttl, options.serializes_values) {
                         if let Some(index) = rows.iter().position(|row| row.equals(&input)) {
@@ -275,8 +419,7 @@ impl RetractingState {
                 }
             })
         } else {
-            let count = counts.entry(sort.clone()).or_insert(0);
-            *count = count.wrapping_add(1);
+            counts.change(&sort, 1);
             let emitted = if numbered {
                 self.accumulate_numbered(&mut counts, &sort, &input, ttl, &mut out)
             } else {
@@ -291,7 +434,7 @@ impl RetractingState {
             })
         };
         self.counts = Some(RetainedCounts {
-            entries: counts,
+            entries: counts.entries,
             written_at: stamp,
         });
         result?;
@@ -303,7 +446,7 @@ impl RetractingState {
 
     fn accumulate_numbered(
         &mut self,
-        counts: &mut BTreeMap<OwnedRow, i64>,
+        counts: &mut LiveCounts<'_>,
         sort: &OwnedRow,
         input: &RetainedRow,
         ttl: StateTtl,
@@ -313,7 +456,7 @@ impl RetractingState {
         let mut current = None;
         let mut found = false;
         let mut missing = Vec::new();
-        for (key, &count) in counts.iter() {
+        for (position, (key, &count)) in counts.entries.iter().enumerate() {
             if !out.in_end(rank) {
                 break;
             }
@@ -339,15 +482,13 @@ impl RetractingState {
                         rank = rank.wrapping_add(1);
                     }
                 } else {
-                    missing.push(key.clone());
+                    missing.push((position, key.clone()));
                 }
             } else {
                 rank = rank.wrapping_add(count);
             }
         }
-        for key in missing {
-            counts.remove(&key);
-        }
+        counts.remove_stale(missing);
         if out.in_end(rank) {
             if let Some(current) = current {
                 out.collect(&current, 0, rank);
@@ -358,7 +499,7 @@ impl RetractingState {
 
     fn accumulate_unnumbered(
         &mut self,
-        counts: &mut BTreeMap<OwnedRow, i64>,
+        counts: &mut LiveCounts<'_>,
         sort: &OwnedRow,
         input: &RetainedRow,
         ttl: StateTtl,
@@ -369,7 +510,7 @@ impl RetractingState {
         let mut collect = false;
         let mut delete = None;
         let mut missing = Vec::new();
-        for (key, &count) in counts.iter() {
+        for (position, (key, &count)) in counts.entries.iter().enumerate() {
             if !out.in_end(rank) {
                 break;
             }
@@ -392,15 +533,13 @@ impl RetractingState {
                         break;
                     }
                 } else {
-                    missing.push(key.clone());
+                    missing.push((position, key.clone()));
                 }
             } else {
                 rank = rank.wrapping_add(count);
             }
         }
-        for key in missing {
-            counts.remove(&key);
-        }
+        counts.remove_stale(missing);
         if let Some(delete) = delete {
             out.unranked(&delete, 3, 0);
         }
@@ -412,7 +551,7 @@ impl RetractingState {
 
     fn retract_numbered(
         &mut self,
-        counts: &mut BTreeMap<OwnedRow, i64>,
+        counts: &mut LiveCounts<'_>,
         sort: &OwnedRow,
         input: &RetainedRow,
         ttl: StateTtl,
@@ -422,7 +561,7 @@ impl RetractingState {
         let mut previous = None;
         let mut found = false;
         let mut missing = Vec::new();
-        for (key, &count) in counts.iter() {
+        for (position, (key, &count)) in counts.entries.iter().enumerate() {
             if !out.in_end(rank) {
                 break;
             }
@@ -462,7 +601,7 @@ impl RetractingState {
                         );
                     }
                 } else {
-                    missing.push(key.clone());
+                    missing.push((position, key.clone()));
                 }
             } else if found {
                 if let Some(rows) = self.read_list(key, ttl, out.options.serializes_values) {
@@ -482,15 +621,13 @@ impl RetractingState {
                         rank = rank.wrapping_add(1);
                     }
                 } else {
-                    missing.push(key.clone());
+                    missing.push((position, key.clone()));
                 }
             } else {
                 rank = rank.wrapping_add(count);
             }
         }
-        for key in missing {
-            counts.remove(&key);
-        }
+        counts.remove_stale(missing);
         if out.in_end(rank) {
             if let Some(previous) = previous {
                 out.collect(&previous, 3, rank);
@@ -501,7 +638,7 @@ impl RetractingState {
 
     fn retract_unnumbered(
         &mut self,
-        counts: &mut BTreeMap<OwnedRow, i64>,
+        counts: &mut LiveCounts<'_>,
         sort: &OwnedRow,
         input: &RetainedRow,
         ttl: StateTtl,
@@ -510,7 +647,7 @@ impl RetractingState {
         let mut next = 1i64;
         let mut found = false;
         let mut missing = Vec::new();
-        for (key, &count) in counts.iter() {
+        for (position, (key, &count)) in counts.entries.iter().enumerate() {
             if !out.in_end(next) {
                 break;
             }
@@ -543,7 +680,7 @@ impl RetractingState {
                         );
                     }
                 } else {
-                    missing.push(key.clone());
+                    missing.push((position, key.clone()));
                 }
             } else if found {
                 let last = next.wrapping_add(count).wrapping_sub(1);
@@ -560,16 +697,14 @@ impl RetractingState {
                         );
                         break;
                     } else {
-                        missing.push(key.clone());
+                        missing.push((position, key.clone()));
                     }
                 }
             } else {
                 next = next.wrapping_add(count);
             }
         }
-        for key in missing {
-            counts.remove(&key);
-        }
+        counts.remove_stale(missing);
         Ok(found)
     }
 }
@@ -637,7 +772,8 @@ impl RetractingState {
             + self.counts.as_ref().map_or(0, |counts| {
                 12 + counts
                     .entries
-                    .keys()
+                    .iter()
+                    .map(|(key, _)| key)
                     .map(|sort| 12 + sort.row().data().len())
                     .sum::<usize>()
             })
@@ -671,7 +807,7 @@ impl RetractingState {
                     .map_err(|_| invalid("too many count keys"))?
                     .to_le_bytes(),
             );
-            for (sort, count) in &counts.entries {
+            for (sort, count) in counts.entries.iter() {
                 write_blob(out, sort.row().as_ref())?;
                 out.extend_from_slice(&count.to_le_bytes());
             }
@@ -704,6 +840,7 @@ impl RetractingState {
         bytes: &[u8],
         sort: &RowConverter,
         payload: &RowConverter,
+        floating: bool,
     ) -> Result<Self, DataFusionError> {
         let mut input = StateReader { rest: bytes };
         if input.take(STATE_VERSION.len())? != STATE_VERSION {
@@ -721,13 +858,14 @@ impl RetractingState {
         let payload_parser = payload.parser();
         let counts = if input.present()? {
             let written_at = input.i64()?;
-            let mut entries = BTreeMap::new();
+            let mut entries = CountEntries::for_import(floating);
             for _ in 0..input.count(12)? {
                 let sort = sort_parser.parse(input.blob()?).owned();
                 let count = input.i64()?;
-                if entries.insert(sort, count).is_some() {
+                if !floating && entries.contains_key(&sort) {
                     return Err(invalid("duplicate count key"));
                 }
+                entries.insert_serialized(sort, count);
             }
             Some(RetainedCounts {
                 entries,

@@ -60,6 +60,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
   private final RowDataKeySelector sortSelector;
   private final boolean top1, variable;
   private final boolean ttl;
+  private final boolean explicitInnerRanks;
   private final int[] partitionColumns;
 
   public StockUpdatingTopNStateContract(
@@ -160,12 +161,9 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
     this.top1 = top1;
     rowKeyType = (RowType) rowKeySelector.getProducedType().toLogicalType();
     sortType = (RowType) sortSelector.getProducedType().toLogicalType();
-    if (!top1
-        && !integralFloatingSort
-        && sortType.getChildren().stream()
-            .anyMatch(type -> type.is(LogicalTypeRoot.FLOAT) || type.is(LogicalTypeRoot.DOUBLE)))
-      throw new IllegalArgumentException(
-          "Floating rank continuation requires the released comparison policy");
+    explicitInnerRanks = ttl || (!top1 && sortType.getChildren().stream().anyMatch(type ->
+        type.is(LogicalTypeRoot.FLOAT)
+            || type.is(LogicalTypeRoot.DOUBLE)));
     var fields = new ArrayList<RowType.RowField>();
     for (var field : rowType.getFields())
       fields.add(new RowType.RowField(field.getName(), field.getType().copy(true)));
@@ -486,8 +484,8 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
               var group = GenericRowData.of(key, bytes(sort));
               // After partial expiry, Flink may leave gaps or write duplicate positions.
               // Keep the original map iterator order within each tied position.
-              long position = ttl ? ((long) value.f1 << Integer.SIZE) | scanOrder++ : value.f1;
-              if (ttl && scanOrder > 0x1_0000_0000L)
+              long position = explicitInnerRanks ? ((long) value.f1 << Integer.SIZE) | scanOrder++ : value.f1;
+              if (explicitInnerRanks && scanOrder > 0x1_0000_0000L)
                 throw new IllegalStateException("Too many update rank tuples in a partition");
               if (!inventory.add(3, group, position))
                 throw new IllegalStateException("Duplicate update rank inner position");
@@ -509,7 +507,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
               long next = 1;
               while (positions.hasNext()) {
                 long position = positions.next();
-                if (!ttl && position != next++)
+                if (!explicitInnerRanks && position != next++)
                   throw new IllegalStateException("Nonconsecutive update rank inner positions");
                 if (!rows.hasNext()) throw new IllegalStateException("Missing update rank tuple");
                 var row = rows.next();
@@ -518,7 +516,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
                         row.f1,
                         encoded,
                         bytes(rowKeySerializer.toBinaryRow(row.f0)),
-                        Math.toIntExact(ttl ? position >>> Integer.SIZE : position),
+                        Math.toIntExact(explicitInnerRanks ? position >>> Integer.SIZE : position),
                         row.f2));
               }
               if (rows.hasNext()) throw new IllegalStateException("Unexpected update rank tuple");

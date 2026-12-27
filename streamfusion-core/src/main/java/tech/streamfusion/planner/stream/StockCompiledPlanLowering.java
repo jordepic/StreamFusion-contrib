@@ -3797,10 +3797,7 @@ final class StockCompiledPlanLowering {
                 stockNodes.get(stock.getId()).getInputEdges().get(0).getSource(),
                 inputType,
                 sort.getFieldIndices());
-    if (floatingSort && !top1 && !integralFloatingSort) {
-      if (keepStockConnectors) recordFallback(TopNMatcher.FLOATING_SORT_FALLBACK);
-      return stock;
-    }
+    boolean floatingAppend = floatingSort && !top1 && !retracting && !updating && !integralFloatingSort;
     if (updating && ttl.isEnabled() && !keepStockConnectors && !floatingSort)
       return stock;
     // FastTop1Function uses the same ValueState and cache for append and update-fast input.
@@ -3861,6 +3858,9 @@ final class StockCompiledPlanLowering {
               keys,
               ttl.isEnabled(),
               integralFloatingSort);
+    } else if (floatingAppend) {
+      contract = tech.streamfusion.state.StockRetractingTopNStateContract.append(
+          serializer, selector, sortSelector, keyType, inputType, bound >= 0, ttl.isEnabled(), keys);
     } else {
       contract =
           new tech.streamfusion.state.StockAppendTopNStateContract(
@@ -3908,6 +3908,7 @@ final class StockCompiledPlanLowering {
                 bound >= 0)
             .withTiedRowKeyOrder(updateFunction && ttl.isEnabled())
             .withStateMaxParallelism(maximum);
+    rank.withFloatingAppend(floatingAppend);
     connect(exchange, rank);
     bindings.put(rank, new StockBinding(stock.getId(), stockUids.get(stock.getId()), contract));
     columnar.add(rank);

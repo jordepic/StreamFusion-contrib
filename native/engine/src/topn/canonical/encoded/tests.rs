@@ -1,6 +1,8 @@
 use super::*;
 use crate::state::RocksStateCodec;
-use crate::topn::retract_state::{RetainedCounts, RetainedList, RetainedRow, RetractingState};
+use crate::topn::retract_state::{
+    CountEntries, RetainedCounts, RetainedList, RetainedRow, RetractingState,
+};
 
 struct Fixture {
     schema: SchemaRef,
@@ -91,7 +93,7 @@ impl Fixture {
                 written_at: 71,
             }),
             counts: Some(RetainedCounts {
-                entries: BTreeMap::from([(sort.clone(), -5)]),
+                entries: CountEntries::Bytes(BTreeMap::from([(sort.clone(), -5)])),
                 written_at: 92,
             }),
             ..Default::default()
@@ -240,7 +242,7 @@ fn retract_independent_counts_empty_state_and_original_ages_match() {
     for empty in [false, true] {
         if empty {
             let state = partition.retract.as_mut().unwrap();
-            state.counts.as_mut().unwrap().entries.clear();
+            state.counts.as_mut().unwrap().entries = CountEntries::default();
             state.lists.values_mut().for_each(|list| list.rows.clear());
         }
         let mut bytes = Vec::new();

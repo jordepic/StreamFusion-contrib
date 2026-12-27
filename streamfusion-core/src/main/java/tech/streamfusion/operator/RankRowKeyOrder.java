@@ -163,6 +163,24 @@ public final class RankRowKeyOrder {
     if (retire) working.remove(token);
   }
 
+  void editMap(byte[] partition, byte[] keys, int[] ends, long stamp) throws Exception {
+    var prior = backend.getCurrentKey();
+    stateTime = stamp;
+    try {
+      var saved = state(partition);
+      visit(keys, ends, (key, position, add) -> {
+        if (add) saved.put(key.copy(), Boolean.TRUE);
+        else saved.remove(key);
+      });
+    } finally {
+      try {
+        backend.setCurrentKey(prior);
+      } finally {
+        stateTime = Long.MIN_VALUE;
+      }
+    }
+  }
+
   private MapState<RowData, Boolean> state(byte[] partition) throws Exception {
     var row = new BinaryRowData(partitionArity);
     row.pointTo(MemorySegmentFactory.wrap(partition), 0, partition.length);

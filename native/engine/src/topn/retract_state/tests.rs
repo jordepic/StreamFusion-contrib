@@ -225,6 +225,7 @@ fn original_released_traces_match_changes_and_complete_state_before_and_after_ev
                             step["now"].as_i64().unwrap_or(0),
                         ),
                         options,
+                        None,
                     )
                     .unwrap();
                 if !trace["variable_bound"].as_bool().unwrap_or(false) {
@@ -258,6 +259,7 @@ fn original_released_traces_match_changes_and_complete_state_before_and_after_ev
                         &state.encode().unwrap(),
                         &converters.sort,
                         &converters.payload,
+                        false,
                     )
                     .unwrap();
                     assert_eq!(before, view(&converters, &state));
@@ -273,11 +275,11 @@ fn independent_empty_counts_lists_clocks_and_bound_round_trip_without_normalizin
     let mut state = RetractingState::default();
     assert!(!state.has_state());
     state.counts = Some(RetainedCounts {
-        entries: BTreeMap::from([
+        entries: CountEntries::Bytes(BTreeMap::from([
             (sort(&converters, 30), 0),
             (sort(&converters, 40), -3),
             (sort(&converters, 50), i64::MAX),
-        ]),
+        ])),
         written_at: 1500,
     });
     assert!(state.has_state());
@@ -303,6 +305,7 @@ fn independent_empty_counts_lists_clocks_and_bound_round_trip_without_normalizin
         &state.encode().unwrap(),
         &converters.sort,
         &converters.payload,
+        false,
     )
     .unwrap();
     assert_eq!(view(&converters, &state), view(&converters, &restored));
@@ -358,6 +361,7 @@ fn list_expiry_does_not_expire_other_lists_or_refresh_an_unwritten_list() {
                 None,
                 StateTtl::new(1000, now),
                 options,
+                None,
             )
             .unwrap();
     }
@@ -368,6 +372,7 @@ fn list_expiry_does_not_expire_other_lists_or_refresh_an_unwritten_list() {
         &state.encode().unwrap(),
         &converters.sort,
         &converters.payload,
+        false,
     )
     .unwrap();
     state
@@ -378,6 +383,7 @@ fn list_expiry_does_not_expire_other_lists_or_refresh_an_unwritten_list() {
             None,
             StateTtl::new(1000, 2200),
             options,
+            None,
         )
         .unwrap();
     assert!(!state.lists.contains_key(&sort(&converters, 10)));
@@ -411,6 +417,7 @@ fn first_observed_bound_has_its_own_age_and_reports_changed_proposals_until_expi
             Some(2),
             StateTtl::new(1000, 1000),
             options,
+            None,
         )
         .unwrap();
     assert!(!first.invalid_bound);
@@ -422,6 +429,7 @@ fn first_observed_bound_has_its_own_age_and_reports_changed_proposals_until_expi
             Some(99),
             StateTtl::new(1000, 1500),
             options,
+            None,
         )
         .unwrap();
     assert!(second.invalid_bound);
@@ -432,6 +440,7 @@ fn first_observed_bound_has_its_own_age_and_reports_changed_proposals_until_expi
         &state.encode().unwrap(),
         &converters.sort,
         &converters.payload,
+        false,
     )
     .unwrap();
     let third = state
@@ -442,6 +451,7 @@ fn first_observed_bound_has_its_own_age_and_reports_changed_proposals_until_expi
             Some(-1),
             StateTtl::new(1000, 2000),
             options,
+            None,
         )
         .unwrap();
     assert!(!third.invalid_bound);
@@ -456,24 +466,30 @@ fn malformed_framing_cannot_allocate_from_unchecked_lengths_or_silently_drop_tra
     let converters = converters();
     let mut state = RetractingState::default();
     state.counts = Some(RetainedCounts {
-        entries: BTreeMap::new(),
+        entries: CountEntries::default(),
         written_at: 1234,
     });
     let bytes = state.encode().unwrap();
     for end in 0..bytes.len() {
-        assert!(
-            RetractingState::decode(&bytes[..end], &converters.sort, &converters.payload).is_err()
-        );
+        assert!(RetractingState::decode(
+            &bytes[..end],
+            &converters.sort,
+            &converters.payload,
+            false
+        )
+        .is_err());
     }
     let mut trailing = bytes.clone();
     trailing.push(0);
-    assert!(RetractingState::decode(&trailing, &converters.sort, &converters.payload).is_err());
+    assert!(
+        RetractingState::decode(&trailing, &converters.sort, &converters.payload, false).is_err()
+    );
     let mut bad = bytes.clone();
     bad[8] = 2;
-    assert!(RetractingState::decode(&bad, &converters.sort, &converters.payload).is_err());
+    assert!(RetractingState::decode(&bad, &converters.sort, &converters.payload, false).is_err());
     let mut bad = bytes.clone();
     bad[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(RetractingState::decode(&bad, &converters.sort, &converters.payload).is_err());
+    assert!(RetractingState::decode(&bad, &converters.sort, &converters.payload, false).is_err());
 }
 fn input(step: &Value) -> RecordBatch {
     let fields = step["input"]["fields"].as_array().unwrap();

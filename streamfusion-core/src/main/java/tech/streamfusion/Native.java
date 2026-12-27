@@ -3555,6 +3555,12 @@ public final class Native {
   public static native void enableTopNFirstBound(
       long handle, boolean persistent, boolean generateUpdateBefore);
 
+  public static native void enableFloatingTopN(
+      long handle,
+      boolean persistent,
+      tech.streamfusion.operator.RankPartitionCache cache,
+      int[] sortDescriptor);
+
   public static native void enableTopNTtlCache(
       long handle, boolean persistent, tech.streamfusion.operator.RankPartitionCache cache);
 

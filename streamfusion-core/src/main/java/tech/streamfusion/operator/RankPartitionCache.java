@@ -67,6 +67,19 @@ public final class RankPartitionCache {
     return Arrays.copyOf(actions, count);
   }
 
+  long[] sortKeyOrder(byte[] keyBytes, int[] ends, int arity) {
+    var segment = MemorySegmentFactory.wrap(keyBytes);
+    var groups = new java.util.HashMap<BinaryRowData, Long>();
+    int start = 0;
+    for (int index = 0; index < ends.length; index++) {
+      var key = new BinaryRowData(arity);
+      key.pointTo(segment, start, ends[index] - start);
+      groups.computeIfAbsent(key, ignored -> (long) groups.size());
+      start = ends[index];
+    }
+    return groups.values().stream().mapToLong(Long::longValue).toArray();
+  }
+
   long[] liveTokens() {
     var tokens = java.util.stream.LongStream.builder();
     partitions.liveTokens().forEach(tokens::add);

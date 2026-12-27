@@ -1,5 +1,5 @@
 use super::*;
-use crate::topn::retract_state::{RetainedCounts, RetainedList, RetainedRow};
+use crate::topn::retract_state::{CountEntries, RetainedCounts, RetainedList, RetainedRow};
 
 pub(super) const COUNTS: i8 = -1;
 pub(super) const COUNT: i8 = -2;
@@ -15,16 +15,71 @@ struct Columns<'a> {
     sorts: arrow::row::Rows,
 }
 
+struct MappedRank<'a, S> {
+    append: bool,
+    first_bound: bool,
+    ttl_ms: i64,
+    partition_columns: &'a [usize],
+    key_timestamp_precisions: &'a [i32],
+    sort_columns: &'a [SortColumn],
+    schema: &'a mut Option<SchemaRef>,
+    converters: &'a mut Option<TopNConverters>,
+    groups: &'a mut S,
+    memory: &'a mut OperatorMemory,
+}
+
 impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
-    fn retract_schema(&mut self, schema: SchemaRef) -> Result<(), DataFusionError> {
+    fn mapped_rank(&mut self) -> Result<MappedRank<'_, S>, DataFusionError> {
         if !self.stock_state
             || self.net_diff
             || (self.rank_end_column.is_some() && !self.first_bound)
         {
             return Err(invalid(
-                "retract transfer requires independent per-record state",
+                "rank transfer requires independent per-record state",
             ));
         }
+        Ok(MappedRank {
+            append: false,
+            first_bound: self.first_bound,
+            ttl_ms: self.ttl_ms,
+            partition_columns: &self.partition_columns,
+            key_timestamp_precisions: &self.key_timestamp_precisions,
+            sort_columns: &self.sort_columns,
+            schema: &mut self.schema,
+            converters: &mut self.converters,
+            groups: &mut self.groups,
+            memory: &mut self.memory,
+        })
+    }
+}
+
+impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
+    fn mapped_rank(&mut self) -> Result<MappedRank<'_, S>, DataFusionError> {
+        if self.net_diff
+            || self.non_time_row_number
+            || (self.rank_end_column.is_some() && !self.first_bound)
+        {
+            return Err(invalid(
+                "rank transfer requires independent per-record state",
+            ));
+        }
+        Ok(MappedRank {
+            append: true,
+            first_bound: self.first_bound,
+            ttl_ms: self.ttl_ms,
+            partition_columns: &self.partition_columns,
+            key_timestamp_precisions: &self.key_timestamp_precisions,
+            sort_columns: &self.sort_columns,
+            schema: &mut self.schema,
+            converters: &mut self.converters,
+            groups: &mut self.groups,
+            memory: &mut self.memory,
+        })
+    }
+}
+
+impl<S: KeyedStateStore<TopNPartition>> MappedRank<'_, S> {
+    fn retract_schema(&mut self, schema: SchemaRef) -> Result<(), DataFusionError> {
         if self
             .sort_columns
             .iter()
@@ -36,7 +91,7 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
         {
             return Err(invalid("invalid retract key projection"));
         }
-        if let Some(existing) = &self.schema {
+        if let Some(existing) = self.schema.as_ref() {
             if existing
                 .fields()
                 .iter()
@@ -49,15 +104,15 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
                 return Err(invalid("retract input schema changed"));
             }
         } else {
-            self.converters = Some(TopNConverters::try_build(
+            *self.converters = Some(TopNConverters::try_build(
                 &RecordBatch::new_empty(schema.clone()),
                 schema.fields().len(),
-                &self.partition_columns,
-                &self.sort_columns,
+                self.partition_columns,
+                self.sort_columns,
             )?);
-            self.schema = Some(schema);
+            *self.schema = Some(schema);
         }
-        self.enable_stock_state()
+        Ok(())
     }
 
     fn decode_retract<'a>(
@@ -99,29 +154,31 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
             .convert_columns(&batch.columns()[..arity])?;
         let sort_arrays = batch.columns()[arity + 4..]
             .iter()
-            .map(sort_array)
+            .map(binary_sort_array)
             .collect::<Vec<_>>();
         if sort_arrays
             .iter()
-            .zip(&self.sort_columns)
+            .zip(self.sort_columns)
             .any(|(array, sort)| array.data_type() != batch.column(sort.index).data_type())
         {
             return Err(invalid("retract sort schema differs from input"));
         }
         let sorts = encode_group_keys(&converters.sort, &sort_arrays, batch.num_rows());
-        let row_sorts = encode_group_keys(
-            &converters.sort,
-            &self
-                .sort_columns
-                .iter()
-                .map(|sort| sort_array(batch.column(sort.index)))
-                .collect::<Vec<_>>(),
-            batch.num_rows(),
-        );
+        let row_sorts = (!self.append).then(|| {
+            encode_group_keys(
+                &converters.sort,
+                &self
+                    .sort_columns
+                    .iter()
+                    .map(|sort| binary_sort_array(batch.column(sort.index)))
+                    .collect::<Vec<_>>(),
+                batch.num_rows(),
+            )
+        });
         let mut partitions = BinaryRowBatchEncoder::new(
             batch,
-            &self.partition_columns,
-            &self.key_timestamp_precisions,
+            self.partition_columns,
+            self.key_timestamp_precisions,
         );
         let fixed =
             (self.partition_columns.len() + 8).div_ceil(64) * 8 + self.partition_columns.len() * 8;
@@ -134,6 +191,7 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
                 || keys.value(row).len() % 8 != 0
                 || keys.value(row)[0] != 0
                 || !matches!(tags.value(row), BOUND..=3)
+                || (self.append && matches!(tags.value(row), COUNTS | COUNT))
                 || (self.ttl_ms == 0 && times.value(row) != 0)
             {
                 return Err(invalid("invalid retract metadata or partition encoding"));
@@ -141,7 +199,9 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
             let tag = tags.value(row);
             if tag >= 0 {
                 if partitions.encode(row) != keys.value(row)
-                    || row_sorts.row(row) != sorts.row(row)
+                    || row_sorts
+                        .as_ref()
+                        .is_some_and(|projected| projected.row(row) != sorts.row(row))
                     || numbers.value(row) != 0
                     || self
                         .schema
@@ -205,10 +265,11 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
                         .get(key)
                         .copied()
                         .or_else(|| state.and_then(|s| s.counts.as_ref()).map(|s| s.written_at));
-                    if !counts.insert(pair)
-                        || state
-                            .and_then(|s| s.counts.as_ref())
-                            .is_some_and(|s| s.entries.contains_key(&sort.owned()))
+                    if !converters.floating_sort
+                        && (!counts.insert(pair)
+                            || state
+                                .and_then(|s| s.counts.as_ref())
+                                .is_some_and(|s| s.entries.contains_key(&sort.owned())))
                         || (inserting && age.is_none())
                         || age.is_some_and(|age| age != stamp)
                     {
@@ -258,11 +319,12 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
     ) -> Result<(), DataFusionError> {
         let canonical = canonical_partition_input(
             batch,
-            &self.partition_columns,
-            &self.key_timestamp_precisions,
+            self.partition_columns,
+            self.key_timestamp_precisions,
         )?;
         let batch = canonical.as_ref().unwrap_or(batch);
         let result = self.decode_retract(batch, !validating);
+        let floating = self.converters.as_ref().is_some_and(|c| c.floating_sort);
         let mut delta = 0isize;
         let result = result.map(|columns| {
             if validating {
@@ -291,17 +353,15 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
                 match columns.tags.value(row) {
                     COUNTS => {
                         state.counts = Some(RetainedCounts {
-                            entries: BTreeMap::new(),
+                            entries: CountEntries::for_import(floating),
                             written_at: stamp,
                         })
                     }
                     COUNT => {
-                        state
-                            .counts
-                            .as_mut()
-                            .unwrap()
-                            .entries
-                            .insert(columns.sorts.row(row).owned(), columns.numbers.value(row));
+                        state.counts.as_mut().unwrap().entries.insert_serialized(
+                            columns.sorts.row(row).owned(),
+                            columns.numbers.value(row),
+                        );
                     }
                     LIST => {
                         state.lists.insert(
@@ -333,9 +393,9 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
                 }
             }
         });
-        let accounted = self.account(delta);
+        let accounted = account_topn_state(self.memory, self.groups, delta, || 0);
         let cleanup = self.groups.end_bundle();
-        let released = self.account(0);
+        let released = account_topn_state(self.memory, self.groups, 0, || 0);
         result.and(accounted).and(cleanup).and(released)
     }
 }
@@ -353,15 +413,16 @@ pub extern "system" fn Java_tech_streamfusion_Native_exportRetractingTopNCanonic
         let schema = import_schema(schema);
         let result = (|| {
             if persistent == 0 {
-                let TopNHandle::Retract(ranker) = (unsafe { &mut *(handle as *mut TopNHandle) })
-                else {
-                    return Err(invalid("requires retract handle"));
+                let mut ranker = match unsafe { &mut *(handle as *mut TopNHandle) } {
+                    TopNHandle::Retract(ranker) => ranker.mapped_rank()?,
+                    TopNHandle::Append(ranker) => ranker.mapped_rank()?,
+                    _ => return Err(invalid("requires append or retract rank handle")),
                 };
                 ranker.retract_schema(schema)?;
                 encoded::Emitter::new(
                     ranker.schema.as_ref().unwrap(),
                     ranker.converters.as_ref().unwrap(),
-                    &ranker.sort_columns,
+                    ranker.sort_columns,
                     encoded::Layout::Retract,
                     ranker.memory.temporary_reservation(),
                     |batch| crate::bridge::emit_record_batch(&mut env, &receiver, batch),
@@ -370,17 +431,17 @@ pub extern "system" fn Java_tech_streamfusion_Native_exportRetractingTopNCanonic
             } else {
                 #[cfg(feature = "rocksdb-state")]
                 {
-                    let RocksTopNHandle::Retract(ranker) =
-                        (unsafe { &mut *(handle as *mut RocksTopNHandle) })
-                    else {
-                        return Err(invalid("requires retract RocksDB handle"));
+                    let mut ranker = match unsafe { &mut *(handle as *mut RocksTopNHandle) } {
+                        RocksTopNHandle::Retract(ranker) => ranker.mapped_rank()?,
+                        RocksTopNHandle::Append(ranker) => ranker.mapped_rank()?,
+                        _ => return Err(invalid("requires append or retract rank handle")),
                     };
                     ranker.retract_schema(schema)?;
                     let raw_memory = ranker.memory.temporary_reservation();
                     let mut emitter = encoded::Emitter::new(
                         ranker.schema.as_ref().unwrap(),
                         ranker.converters.as_ref().unwrap(),
-                        &ranker.sort_columns,
+                        ranker.sort_columns,
                         encoded::Layout::Retract,
                         ranker.memory.temporary_reservation(),
                         |batch| crate::bridge::emit_record_batch(&mut env, &receiver, batch),
@@ -410,27 +471,29 @@ fn transfer<'local>(
     validating: bool,
 ) {
     crate::bridge::jni_guard(env, move |mut env| {
-        let result = {
+        let result = (|| {
             let batch = import_record_batch(array, schema);
             if persistent == 0 {
-                match unsafe { &mut *(handle as *mut TopNHandle) } {
-                    TopNHandle::Retract(ranker) => ranker.transfer_retract(&batch, validating),
-                    _ => Err(invalid("requires retract handle")),
-                }
+                let mut ranker = match unsafe { &mut *(handle as *mut TopNHandle) } {
+                    TopNHandle::Retract(ranker) => ranker.mapped_rank()?,
+                    TopNHandle::Append(ranker) => ranker.mapped_rank()?,
+                    _ => return Err(invalid("requires append or retract rank handle")),
+                };
+                ranker.transfer_retract(&batch, validating)
             } else {
                 #[cfg(feature = "rocksdb-state")]
                 {
-                    match unsafe { &mut *(handle as *mut RocksTopNHandle) } {
-                        RocksTopNHandle::Retract(ranker) => {
-                            ranker.transfer_retract(&batch, validating)
-                        }
-                        _ => Err(invalid("requires retract RocksDB handle")),
-                    }
+                    let mut ranker = match unsafe { &mut *(handle as *mut RocksTopNHandle) } {
+                        RocksTopNHandle::Retract(ranker) => ranker.mapped_rank()?,
+                        RocksTopNHandle::Append(ranker) => ranker.mapped_rank()?,
+                        _ => return Err(invalid("requires append or retract rank handle")),
+                    };
+                    ranker.transfer_retract(&batch, validating)
                 }
                 #[cfg(not(feature = "rocksdb-state"))]
                 Err(invalid("native RocksDB is unavailable"))
             }
-        };
+        })();
         if let Err(error) = result {
             throw_error(&mut env, error);
         }

@@ -9,6 +9,9 @@ mod append_top1;
 mod canonical;
 #[cfg(test)]
 mod first_bound_tests;
+mod flink_tree;
+mod floating_append;
+mod floating_update;
 #[cfg(test)]
 mod non_time_row_number_tests;
 mod retract_offset;
@@ -50,6 +53,13 @@ fn sort_array(array: &ArrayRef) -> ArrayRef {
                 .unary::<_, Float64Type>(|v| if v == 0.0 { 0.0 } else { v }),
         ),
         _ => streamfusion_bridge::ordering::canonical_ordering_column(array),
+    }
+}
+
+fn binary_sort_array(array: &ArrayRef) -> ArrayRef {
+    match array.data_type() {
+        DataType::Float32 | DataType::Float64 => Arc::clone(array),
+        _ => sort_array(array),
     }
 }
 
@@ -144,21 +154,23 @@ impl FloatingTop1Order<'_> {
                     if field.null_count() != 0 {
                         continue;
                     }
-                    let nan = match field.data_type() {
-                        DataType::Float32 => field
-                            .as_primitive::<Float32Type>()
-                            .values()
-                            .iter()
-                            .any(|value| value.is_nan()),
-                        DataType::Float64 => field
-                            .as_primitive::<Float64Type>()
-                            .values()
-                            .iter()
-                            .any(|value| value.is_nan()),
+                    let tied = match field.data_type() {
+                        DataType::Float32 => {
+                            let field = field.as_primitive::<Float32Type>();
+                            let (left, right) = (field.value(0), field.value(1));
+                            left.to_bits() != right.to_bits()
+                                && (left == right || left.is_nan() || right.is_nan())
+                        }
+                        DataType::Float64 => {
+                            let field = field.as_primitive::<Float64Type>();
+                            let (left, right) = (field.value(0), field.value(1));
+                            left.to_bits() != right.to_bits()
+                                && (left == right || left.is_nan() || right.is_nan())
+                        }
                         _ => false,
                     };
-                    if nan {
-                        // Flink treats this field as a tie and compares the next ORDER BY field.
+                    if tied {
+                        // NaN and signed-zero ties skip this field in the generated comparator.
                         *field = new_null_array(field.data_type(), 2);
                         masked = true;
                     }
@@ -554,6 +566,7 @@ pub(crate) struct TopNRanker<S: KeyedStateStore<TopNPartition> = MemoryTopNStore
     // preserves exactly — rather than the per-record byte sequence (see divergences/20).
     net_diff: bool,
     top1_fast: bool,
+    floating_append: Option<floating_append::AppendCache>,
     // Idle-state retention millis (0 = off — Flink's default). Expiry is silent: downstream only
     // ever saw +I's from the append-only ranker, and Flink emits nothing when rank state expires.
     ttl_ms: i64,
@@ -726,8 +739,13 @@ impl crate::state::RocksStateCodec for TopNStateCodec {
         if bytes.starts_with(retract_state::STATE_VERSION) {
             return TopNPartition {
                 retract: Some(Box::new(
-                    retract_state::RetractingState::decode(bytes, &self.sort, &self.payload)
-                        .expect("valid persisted retracting state"),
+                    retract_state::RetractingState::decode(
+                        bytes,
+                        &self.sort,
+                        &self.payload,
+                        self.floating_sort,
+                    )
+                    .expect("valid persisted retracting state"),
                 )),
                 ..Default::default()
             };
@@ -917,6 +935,7 @@ impl TopNRanker {
             output_rank_number,
             net_diff,
             top1_fast: true,
+            floating_append: None,
             ttl_ms: 0,
             last_sweep_ms: 0,
             schema: None,
@@ -948,12 +967,14 @@ impl TopNRanker {
 impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
     fn account(&mut self, delta: isize) -> Result<(), DataFusionError> {
         account_topn_state(&mut self.memory, &mut self.groups, delta, || {
-            self.staged_old_tops
-                .iter()
-                .map(|(key, old)| {
-                    topn_staged_resident_bytes(key, old.as_ref().unwrap_or(&Vec::new()))
-                })
-                .sum()
+            self.floating_append.as_ref().map_or(0, |cache| cache.bytes)
+                + self
+                    .staged_old_tops
+                    .iter()
+                    .map(|(key, old)| {
+                        topn_staged_resident_bytes(key, old.as_ref().unwrap_or(&Vec::new()))
+                    })
+                    .sum::<usize>()
         })
     }
 
@@ -1018,6 +1039,7 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
             output_rank_number: self.output_rank_number,
             net_diff: self.net_diff,
             top1_fast: self.top1_fast,
+            floating_append: self.floating_append,
             ttl_ms: self.ttl_ms,
             last_sweep_ms: self.last_sweep_ms,
             schema: self.schema,
@@ -1126,6 +1148,9 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
             &self.key_timestamp_precisions,
         )?;
         let batch = canonical.as_ref().unwrap_or(batch);
+        if self.floating_append.is_some() {
+            return self.push_floating_append(batch, now_ms);
+        }
         if self.top1_fast && self.limit == 1 && self.rank_end_column.is_none() {
             return self.push_top1(batch, now_ms);
         }
@@ -2248,6 +2273,7 @@ fn load_topn_batch_raw(
                 states.value(row),
                 &conv.sort,
                 &conv.payload,
+                conv.floating_sort,
             )
             .expect("valid retracting checkpoint partition");
             if write_timestamps.is_none() {
@@ -3716,7 +3742,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         serialized_order: bool,
         heap_order: Option<jni::objects::GlobalRef>,
     ) {
-        assert!(self.ttl_ms > 0 && (self.first_bound || self.rank_end_column.is_none()));
+        assert!(self.first_bound || self.rank_end_column.is_none());
         self.ttl_cache = Some(update_cache::UpdateCache::new(
             policy,
             serialized_order,
@@ -3727,7 +3753,8 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
 
     fn flush_stock_ttl_cache(&mut self, now_ms: i64) -> Result<(), DataFusionError> {
         if let Some(cache) = self.ttl_cache.as_mut() {
-            let delta = cache.checkpoint(&mut self.groups, now_ms, self.memory.tracking())?;
+            let stamp = if self.ttl_ms > 0 { now_ms } else { 0 };
+            let delta = cache.checkpoint(&mut self.groups, stamp, self.memory.tracking())?;
             account_topn_state(&mut self.memory, &mut self.groups, delta, || cache.bytes)?;
         }
         Ok(())
@@ -3799,11 +3826,31 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             &self.row_key_columns,
             &self.row_key_timestamp_precisions,
         );
+        let floating_descriptor = self
+            .ttl_cache
+            .as_ref()
+            .and_then(|cache| cache.floating_descriptor.as_ref());
+        let exact_float = floating_descriptor.is_some();
+        let sort_schema = exact_float.then(|| {
+            Arc::new(Schema::new(
+                self.sort_columns
+                    .iter()
+                    .map(|sort| batch.schema_ref().field(sort.index).clone())
+                    .collect::<Vec<_>>(),
+            ))
+        });
         let sort_arrays: Vec<ArrayRef> = self
             .sort_columns
             .iter()
-            .map(|s| sort_array(batch.column(s.index)))
+            .map(|sort| {
+                if exact_float {
+                    binary_sort_array(batch.column(sort.index))
+                } else {
+                    sort_array(batch.column(sort.index))
+                }
+            })
             .collect();
+        let compound = FloatingTop1Order::Compound(&conv.sort);
         let data_arrays: Vec<ArrayRef> = (0..arity).map(|i| batch.column(i).clone()).collect();
         let keys = encode_group_keys(&conv.sort, &sort_arrays, batch.num_rows());
         let payloads = conv
@@ -3833,7 +3880,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         let mut touched_heap_keys = HashSet::default();
         let mut actions = match self.ttl_cache.as_ref() {
             Some(cache) if !top1 => {
-                let actions = cache.plan(&mut parts, batch.num_rows())?;
+                let actions = cache.policy.plan(&mut parts, batch.num_rows())?;
                 cache.prepare_evictions(&actions, groups)?;
                 actions.into_iter()
             }
@@ -3966,6 +4013,84 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             if ttl.enabled() && !pruned.contains(part) {
                 delta -= prune_expired_updatable_rows(durable, ttl, track);
                 pruned.insert(ByteKey::from(part));
+            }
+            if let Some(schema) = &sort_schema {
+                let cache = self.ttl_cache.as_mut().expect("floating rank cache");
+                let token = cache_token.expect("floating rank cache token");
+                let cached = cache.working_floating(
+                    token,
+                    part,
+                    durable,
+                    ttl,
+                    &conv.sort,
+                    schema.clone(),
+                    &compound,
+                    &mut cache_delta,
+                    track,
+                )?;
+                let before = if track { cached.bytes() } else { 0 };
+                let key = ByteKey::from(row_keys.encode(row));
+                let new_key = heap_tracking && !cached.working.iter().any(|row| row.row_key == key);
+                let input = UpdatableRow {
+                    sort: key_row.owned(),
+                    payload: Arc::new(payloads.row(row).owned()),
+                    row_key: key.clone(),
+                    stored_kind: input_kinds.map_or(0, |kinds| kinds.value(row)),
+                    ts_ms: stamp,
+                    inner_rank: 0,
+                    dirty: true,
+                };
+                let options = retract_state::RankOptions {
+                    start: self.offset + 1,
+                    end: rank_end,
+                    output_rank: self.output_rank_number,
+                    before: self.generate_update_before,
+                    serializes_values: false,
+                };
+                let (events, removed) = cached
+                    .floating
+                    .as_mut()
+                    .expect("floating rank buffer")
+                    .process(
+                        &mut cached.working,
+                        input,
+                        options,
+                        if rank_ends.is_some() { 100 } else { self.limit },
+                        &compound,
+                    )?;
+                if new_key
+                    && (cached.working.iter().any(|row| row.row_key == key)
+                        || removed.contains(&key))
+                {
+                    cached
+                        .key_edits
+                        .push(update_cache::KeyEdit { key, insert: true });
+                }
+                for key in removed {
+                    update_cache::remove_durable(
+                        &mut Some(&mut *durable),
+                        &key,
+                        &mut removal_delta,
+                        track,
+                    );
+                    if heap_tracking {
+                        cached
+                            .key_edits
+                            .push(update_cache::KeyEdit { key, insert: false });
+                    }
+                }
+                if cached.key_edits.len() >= update_cache::MAX_PENDING_KEY_EDITS {
+                    touched_heap_keys.insert(token);
+                }
+                if track {
+                    cache_delta += cached.bytes() as isize - before as isize;
+                }
+                for event in events {
+                    out_rows.push(event.payload);
+                    out_kinds.push(event.kind);
+                    out_ranks.push(event.rank);
+                }
+                continue;
             }
             let (buffer, mut durable, row_delta, mut shadowed, mut key_edits) =
                 if let (Some(cache), Some(token)) = (self.ttl_cache.as_mut(), cache_token) {
@@ -6092,6 +6217,66 @@ pub extern "system" fn Java_tech_streamfusion_Native_enableTopNTtlCache<'local>(
             return;
         }
         panic!("Flink partition TTL cache requires an update-fast Top-N");
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_enableFloatingTopN<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    persistent: jboolean,
+    cache: jni::objects::JObject<'local>,
+    descriptor: jni::objects::JIntArray<'local>,
+) {
+    crate::bridge::jni_guard(env, move |env| {
+        let policy = env
+            .new_global_ref(&cache)
+            .expect("retain Flink partition cache");
+        let mut fields =
+            vec![0; env.get_array_length(&descriptor).expect("sort descriptor") as usize];
+        env.get_int_array_region(&descriptor, 0, &mut fields)
+            .expect("read sort descriptor");
+        let order = env
+            .call_method(
+                &cache,
+                "rowKeyOrder",
+                "()Ltech/streamfusion/operator/RankRowKeyOrder;",
+                &[],
+            )
+            .expect("read Flink heap row-key state")
+            .l()
+            .expect("heap row-key state");
+        let heap_order = (!order.is_null()).then(|| {
+            env.new_global_ref(order)
+                .expect("retain Flink heap row-key state")
+        });
+        if persistent != 0 {
+            #[cfg(feature = "rocksdb-state")]
+            match unsafe { &mut *(handle as *mut RocksTopNHandle) } {
+                RocksTopNHandle::Append(ranker) => {
+                    ranker.enable_floating_append(policy, fields, None)
+                }
+                RocksTopNHandle::UpdateFast(ranker) => {
+                    ranker.enable_stock_ttl_cache(policy, true, None);
+                    ranker.ttl_cache.as_mut().unwrap().floating_descriptor = Some(fields);
+                }
+                _ => panic!("floating rank cache requires append or update-fast state"),
+            }
+            #[cfg(not(feature = "rocksdb-state"))]
+            panic!("native RocksDB support is unavailable");
+        } else {
+            match unsafe { &mut *(handle as *mut TopNHandle) } {
+                TopNHandle::Append(ranker) => {
+                    ranker.enable_floating_append(policy, fields, heap_order)
+                }
+                TopNHandle::UpdateFast(ranker) => {
+                    ranker.enable_stock_ttl_cache(policy, false, heap_order);
+                    ranker.ttl_cache.as_mut().unwrap().floating_descriptor = Some(fields);
+                }
+                _ => panic!("floating rank cache requires append or update-fast state"),
+            }
+        }
     })
 }
 

@@ -550,18 +550,18 @@ compound order. Signed zeros tie and NULLs follow the declared placement. Both f
 and restore use that comparator. With TTL, the native winner uses the same cache expiration and
 snapshot write policy as Flink, including for insert-only input.
 
-Wider append, updating and retracting ranks accelerate when each floating order field is a cast
-from an integer. Both planners verify that the cast cannot produce NaN, infinity or negative zero.
-Restore validates the retained sort values before importing state. Floating payloads and scalar
-partition keys can also use the existing state contracts.
+Wider append, update-fast and retracting ranks also use Flink's floating-point comparison during
+native execution and the Flink 1.18 aligned RocksDB handoff. A comparison involving NaN can
+change which group a search finds, so the native buffer follows Flink's TreeMap insertion,
+traversal and deletion order. Append and retract preserve the binary sort keys of the released
+row lists independently of this order. Two signed-zero keys can own separate durable lists
+even when they compare as equal. Update-fast retains the released unique keys and inner ranks,
+including positions shared by comparator-equivalent sort keys. Cache eviction and checkpointing
+preserve the released expiration and write behavior. The graph and operator IDs stay stable
+when enabling the handoff.
 
-Wider ranks over unrestricted floating values keep their Flink-managed state during handoff. A
-non-transitive comparison involving NaN can change which group a search of Flink's TreeMap finds.
-The independent RocksDB row lists can also retain both signed-zero keys, with overlapping lists
-even when the comparator ties the keys. EXPLAIN identifies this route. Older private native
-checkpoints for those ranks require a separate migration to the released state format. The
-floating append Fast Top-1 TTL path shares the update-fast winner codec, so older private append
-checkpoints also require a migration when enabling that path.
+The floating append Fast Top-1 TTL path shares the update-fast winner codec. Older private
+native checkpoints from before that state format require a separate migration.
 
 Updating-rank rescaling jobs with a preceding GROUP BY compare the complete signed final table
 and its independent rank oracle. Parallel grouped owners can interleave their updates differently
@@ -649,7 +649,7 @@ during canonical export. Fifty-two planner cases include variable-bound and reje
 controls. The native suite passes 1,241 tests with two existing ignores; shared Flink 1.18 code
 passes 125 processing/checkpoint controls without claiming stock canonical interchange there.
 
-**Pending for the append contract:** OFFSET, independent floating sort-map keys, constructed partition/sort keys, qualification of the new scalar/multiple-sort/nested-payload scope,
+**Pending for the append contract:** constructed partition/sort keys, qualification of the new scalar/multiple-sort/nested-payload scope,
 async/unaligned state, broader shared/upstream-native graphs, full-job TTL expiry and the complete
 backend/version/connector/delivery matrix. Existing unbound native paths keep their own recovery
 representation; older unbound native checkpoint upgrades are not qualified here. All remain in

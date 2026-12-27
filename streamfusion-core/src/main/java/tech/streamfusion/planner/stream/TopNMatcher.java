@@ -44,9 +44,6 @@ import tech.streamfusion.planner.ArrowRowTypeSupport;
  * window {@code [offset+1, rankEnd]}) for a changelog input or an {@code OFFSET} (rank start > 1).
  */
 final class TopNMatcher {
-  static final String FLOATING_SORT_FALLBACK =
-      "Top-N: floating-point sort comparator can tie distinct Flink state keys for NaN and signed zero";
-
   private TopNMatcher() {}
 
   static boolean matches(StreamPhysicalRank rank, PlanContext context) {
@@ -62,6 +59,7 @@ final class TopNMatcher {
     if (rank.rankType() != RankType.ROW_NUMBER) {
       return "Top-N: only ROW_NUMBER ranks (RANK/DENSE_RANK fall back)";
     }
+    var inputType = FlinkTypeFactory$.MODULE$.toLogicalRowType(rank.getInput().getRowType());
     Object variableCandidate;
     if ((variableCandidate = rank.rankRange()) instanceof VariableRankRange) {
       VariableRankRange variable = ((VariableRankRange) variableCandidate);
@@ -82,6 +80,7 @@ final class TopNMatcher {
         if (rank.rankStrategy() instanceof RankProcessStrategy.UpdateFastStrategy
             && ShortcutUtils.unwrapTableConfig(rank).getIdleStateRetention().toMillis() > 0
             && !orderIdentifiesUpdatableRows(rank)
+            && !floatingSort(inputType, sortIndices(rank))
             && !(verifiedMapState && canTrackTiedRows(rank))) {
           return "Top-N: changing update-fast bounds with TTL require a unique sort key or verified rank state";
         }
@@ -104,15 +103,7 @@ final class TopNMatcher {
     }
     // The whole row crosses the boundary unchanged, so every column (incl. partition/order keys)
     // must be a type the conversion handles.
-    var inputType = FlinkTypeFactory$.MODULE$.toLogicalRowType(rank.getInput().getRowType());
     if (!RowDataArrowConverter.supports(inputType)) return "Top-N: unsupported input carriage";
-    if (requiresStockFloatingRank(
-        rank.getInput(),
-        inputType,
-        sortIndices(rank),
-        isFastTop1(rank.rankStrategy(), offset(rank), limit(rank)))) {
-      return FLOATING_SORT_FALLBACK;
-    }
     if (tech.streamfusion.arrow.MapListRepresentation.containsMap(inputType)
         && !ChangelogPlanUtils.isInsertOnly((StreamPhysicalRel) rank.getInput())) {
       return "Top-N: updating MAP/MULTISET payload equality requires retained-row representation";
@@ -139,7 +130,7 @@ final class TopNMatcher {
             || strategy instanceof RankProcessStrategy.UpdateFastStrategy);
   }
 
-  static boolean requiresStockFloatingRank(
+  static boolean requiresExactFloatingRank(
       RelNode input, RowType type, int[] sort, boolean fastTop1) {
     return !fastTop1
         && Arrays.stream(sort)
@@ -425,10 +416,12 @@ final class TopNMatcher {
               && ShortcutUtils.unwrapTableConfig(rank).getIdleStateRetention().toMillis() > 0);
     }
     int[] partitionColumns = TopNMatcher.partitionColumns(rank);
-    // A changelog input or an OFFSET routes to the retracting ranker (full buffer + rank window);
-    // the append-only bounded ranker handles only the insert-only, no-offset case.
-    boolean retracting =
-        offset > 0 || !ChangelogPlanUtils.isInsertOnly((StreamPhysicalRel) rank.getInput());
+    var inputType = FlinkTypeFactory$.MODULE$.toLogicalRowType(rank.getInput().getRowType());
+    boolean floatingAppend = rank.rankStrategy() instanceof RankProcessStrategy.AppendFastStrategy
+        && requiresExactFloatingRank(rank.getInput(), inputType, sortIndices(rank),
+            isFastTop1(rank.rankStrategy(), offset, limit(rank)));
+    boolean retracting = (offset > 0 && !floatingAppend)
+        || !ChangelogPlanUtils.isInsertOnly((StreamPhysicalRel) rank.getInput());
     // Columnar (Arrow in/out); keep the partitioned shuffle columnar where the input sits on a
     // columnar producer, else the transition pass transposes at the boundary.
     return new StreamPhysicalNativeColumnarTopN(
@@ -447,6 +440,7 @@ final class TopNMatcher {
         retracting,
         null,
         ChangelogPlanUtils.generateUpdateBefore(rank),
-        changingBound);
+        changingBound)
+        .withFloatingAppend(floatingAppend);
   }
 }

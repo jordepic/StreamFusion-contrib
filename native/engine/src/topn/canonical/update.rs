@@ -11,6 +11,14 @@ struct UpdateColumns<'a> {
 }
 
 impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
+    fn floating_wide(&self) -> bool {
+        (self.limit != 1 || self.rank_end_column.is_some())
+            && self
+                .converters
+                .as_ref()
+                .is_some_and(|convert| convert.floating_sort)
+    }
+
     fn canonical_schema(&mut self, schema: SchemaRef) -> Result<(), DataFusionError> {
         if !self.first_bound && self.rank_end_column.is_some() {
             return Err(invalid(
@@ -146,7 +154,13 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
         let arrays = self
             .sort_columns
             .iter()
-            .map(|sort| sort_array(batch.column(sort.index)))
+            .map(|sort| {
+                if self.floating_wide() {
+                    binary_sort_array(batch.column(sort.index))
+                } else {
+                    sort_array(batch.column(sort.index))
+                }
+            })
             .collect::<Vec<_>>();
         let sorts = encode_group_keys(&converters.sort, &arrays, batch.num_rows());
         self.groups.prepare_canonical_import(keys)?;
@@ -182,7 +196,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 .or_insert_with(|| {
                     if inserting {
                         previous.map_or(0, |partition| {
-                            if self.ttl_ms == 0 {
+                            if self.ttl_ms == 0 && !self.floating_wide() {
                                 partition
                                     .iter()
                                     .filter(|entry| entry.sort.row() == sort)
@@ -200,9 +214,8 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                     }
                 });
             let rank = ranks.value(row) as usize;
-            if self.ttl_ms == 0 && rank != *previous_rank + 1
-                || self.ttl_ms != 0 && rank < *previous_rank
-            {
+            let explicit = self.ttl_ms != 0 || self.floating_wide();
+            if (!explicit && rank != *previous_rank + 1) || (explicit && rank < *previous_rank) {
                 return Err(invalid("update tied rows are out of inner-rank order"));
             }
             *previous_rank = rank;
@@ -254,6 +267,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             sorts,
         } = validated?;
         let mut delta = 0;
+        let explicit = self.ttl_ms > 0 || self.floating_wide();
         for row in 0..batch.num_rows() {
             let key = keys.value(row);
             let partition = if self.groups.contains(key) {
@@ -282,11 +296,7 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                 row_key: ByteKey::from(row_keys.value(row)),
                 stored_kind: kinds.value(row),
                 ts_ms: times.value(row),
-                inner_rank: if self.ttl_ms == 0 {
-                    0
-                } else {
-                    ranks.value(row)
-                },
+                inner_rank: if explicit { ranks.value(row) } else { 0 },
                 dirty: false,
             };
             delta += updatable_entry_bytes(&entry) as isize;

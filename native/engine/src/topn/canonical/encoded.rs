@@ -168,7 +168,7 @@ fn visit_buffer<'a>(
         None
     };
     let rank_end = bound(&mut scan)?;
-    let ranks = if layout == Layout::UpdateTtl && scan.rest.starts_with(b"UPRANK01") {
+    let ranks = if layout.updating() && scan.rest.starts_with(b"UPRANK01") {
         scan.take(8)?;
         Some(scan.take(4 * count)?)
     } else {
@@ -560,7 +560,7 @@ impl<F: FnMut(RecordBatch) -> Result<(), DataFusionError>> Emitter<'_, F> {
                     sort: None,
                     payload: Some(row.payload.row().data()),
                     row_key: Some(&row.row_key.0),
-                    number: i64::from(if ttl && row.inner_rank > 0 {
+                    number: i64::from(if row.inner_rank > 0 {
                         row.inner_rank
                     } else {
                         inner
@@ -596,7 +596,7 @@ impl<F: FnMut(RecordBatch) -> Result<(), DataFusionError>> Emitter<'_, F> {
                     stamp(counts.written_at),
                     retract::COUNTS,
                 ))?;
-                for (sort, count) in &counts.entries {
+                for (sort, count) in counts.entries.iter() {
                     let mut row =
                         Record::header(&key.0, *count, stamp(counts.written_at), retract::COUNT);
                     row.sort = Some(sort.row().data());

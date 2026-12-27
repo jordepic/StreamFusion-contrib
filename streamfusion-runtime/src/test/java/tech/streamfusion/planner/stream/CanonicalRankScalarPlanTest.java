@@ -133,12 +133,6 @@ class CanonicalRankScalarPlanTest {
                             instanceof NativeColumnarTopNOperator)
             .collect(java.util.stream.Collectors.toList());
     boolean floating = shape.equals("scalar-float") || shape.equals("scalar-double");
-    if (floating && !integerCast && (bound != 1 || mode.equals("retract"))) {
-      assertTrue(owners.isEmpty(), graph.getStreamingPlanAsJSON());
-      assertFalse(portable.contains("tech.streamfusion"));
-      if (compiled) assertEquals(portable, plan.asJsonString());
-      return;
-    }
     assertEquals(1, owners.size(), graph.getStreamingPlanAsJSON());
     var owner = owners.get(0);
     var operator = ((SimpleOperatorFactory<?>) owner.getOperatorFactory()).getOperator();
@@ -146,7 +140,8 @@ class CanonicalRankScalarPlanTest {
     assertInstanceOf(
         (Class<?>)
             (mode.equals("append")
-                ? StockAppendTopNStateContract.class
+                ? (floating && !integerCast && bound != 1
+                    ? StockRetractingTopNStateContract.class : StockAppendTopNStateContract.class)
                 : mode.equals("update")
                     ? StockUpdatingTopNStateContract.class
                     : StockRetractingTopNStateContract.class),

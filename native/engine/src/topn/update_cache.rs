@@ -2,7 +2,7 @@ use super::*;
 use jni::objects::{GlobalRef, JLongArray, JValue};
 
 mod heap_order;
-use heap_order::HeapOrder;
+pub(super) use heap_order::HeapOrder;
 pub(super) use heap_order::KeyEdit;
 
 pub(super) const MAX_PENDING_KEY_EDITS: usize = 128;
@@ -10,36 +10,24 @@ pub(super) const MAX_PENDING_KEY_EDITS: usize = 128;
 pub(super) struct CachedPartition {
     pub(super) key: ByteKey,
     pub(super) working: UpdatableTopNPartition,
+    pub(super) floating: Option<floating_update::FloatingUpdateBuffer>,
     pub(super) shadowed: Vec<UpdatableRow>,
     pub(super) key_edits: Vec<KeyEdit>,
 }
 
 pub(super) struct UpdateCache {
-    policy: GlobalRef,
+    pub(super) policy: PartitionCachePolicy,
     serialized_order: bool,
     fast_top1: bool,
+    pub(super) floating_descriptor: Option<Vec<i32>>,
     heap_order: Option<HeapOrder>,
     pub(super) partitions: HashMap<i64, CachedPartition>,
     pub(super) bytes: usize,
 }
 
-impl UpdateCache {
-    pub(super) fn new(
-        policy: GlobalRef,
-        serialized_order: bool,
-        heap_order: Option<GlobalRef>,
-        fast_top1: bool,
-    ) -> Self {
-        Self {
-            policy,
-            serialized_order,
-            fast_top1,
-            heap_order: heap_order.map(HeapOrder),
-            partitions: HashMap::default(),
-            bytes: 0,
-        }
-    }
+pub(super) struct PartitionCachePolicy(pub(super) GlobalRef);
 
+impl PartitionCachePolicy {
     pub(super) fn plan(
         &self,
         parts: &mut BinaryRowBatchEncoder<'_>,
@@ -58,7 +46,7 @@ impl UpdateCache {
             let joffsets = env.new_int_array(offsets.len() as i32)?;
             env.set_int_array_region(&joffsets, 0, &offsets)?;
             env.call_method(
-                self.policy.as_obj(),
+                self.0.as_obj(),
                 "plan",
                 "([B[I)[J",
                 &[JValue::Object(&jbytes), JValue::Object(&joffsets)],
@@ -67,52 +55,42 @@ impl UpdateCache {
         })
     }
 
-    fn live_tokens(&self) -> Result<Vec<i64>, DataFusionError> {
+    fn sort_key_order<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a [u8]>,
+        arity: usize,
+    ) -> Result<Vec<i64>, DataFusionError> {
+        let mut bytes = Vec::new();
+        let mut offsets = Vec::with_capacity(keys.size_hint().0);
+        for key in keys {
+            bytes.extend_from_slice(key);
+            offsets.push(i32::try_from(bytes.len()).map_err(|_| {
+                DataFusionError::Execution("Top-N sort keys exceed JNI array limits".into())
+            })?);
+        }
         self.policy_result(|env| {
-            env.call_method(self.policy.as_obj(), "liveTokens", "()[J", &[])?
-                .l()
+            let bytes = env.byte_array_from_slice(&bytes)?;
+            let ends = env.new_int_array(offsets.len() as i32)?;
+            env.set_int_array_region(&ends, 0, &offsets)?;
+            env.call_method(
+                self.0.as_obj(),
+                "sortKeyOrder",
+                "([B[II)[J",
+                &[
+                    JValue::Object(&bytes),
+                    JValue::Object(&ends),
+                    JValue::Int(arity as i32),
+                ],
+            )?
+            .l()
         })
     }
 
-    pub(super) fn winner_action(
-        &mut self,
-        key: &[u8],
-        winner: Option<UpdatableRow>,
-        groups: &mut impl KeyedStateStore<UpdatableTopNPartition>,
-        stamp: i64,
-        delta: &mut isize,
-        cache_delta: &mut isize,
-        track: bool,
-    ) -> Result<Option<i64>, DataFusionError> {
-        let actions = self.policy_result(|env| {
-            let key = env.byte_array_from_slice(key)?;
-            env.call_method(
-                self.policy.as_obj(),
-                "winner",
-                "([BZ)[J",
-                &[JValue::Object(&key), JValue::Bool(winner.is_some() as u8)],
-            )?
-            .l()
-        })?;
-        self.prepare_evictions(&actions, groups)?;
-        for &evicted in &actions[2..] {
-            self.remove(evicted, groups, stamp, delta, cache_delta, track)?;
-        }
-        let token = actions[0];
-        if let Some(winner) = winner {
-            let mut partition = CachedPartition {
-                key: ByteKey::from(key),
-                working: UpdatableTopNPartition::default(),
-                shadowed: Vec::new(),
-                key_edits: Vec::new(),
-            };
-            partition.working.push(winner);
-            if track {
-                *cache_delta += partition.bytes() as isize;
-            }
-            self.partitions.insert(token, partition);
-        }
-        Ok((token != 0).then_some(token))
+    fn live_tokens(&self) -> Result<Vec<i64>, DataFusionError> {
+        self.policy_result(|env| {
+            env.call_method(self.0.as_obj(), "liveTokens", "()[J", &[])?
+                .l()
+        })
     }
 
     fn policy_result(
@@ -133,6 +111,67 @@ impl UpdateCache {
             Ok(actions)
         })
         .map_err(error)
+    }
+}
+
+impl UpdateCache {
+    pub(super) fn new(
+        policy: GlobalRef,
+        serialized_order: bool,
+        heap_order: Option<GlobalRef>,
+        fast_top1: bool,
+    ) -> Self {
+        Self {
+            policy: PartitionCachePolicy(policy),
+            serialized_order,
+            fast_top1,
+            floating_descriptor: None,
+            heap_order: heap_order.map(HeapOrder),
+            partitions: HashMap::default(),
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn winner_action(
+        &mut self,
+        key: &[u8],
+        winner: Option<UpdatableRow>,
+        groups: &mut impl KeyedStateStore<UpdatableTopNPartition>,
+        stamp: i64,
+        delta: &mut isize,
+        cache_delta: &mut isize,
+        track: bool,
+    ) -> Result<Option<i64>, DataFusionError> {
+        let actions = self.policy.policy_result(|env| {
+            let key = env.byte_array_from_slice(key)?;
+            env.call_method(
+                self.policy.0.as_obj(),
+                "winner",
+                "([BZ)[J",
+                &[JValue::Object(&key), JValue::Bool(winner.is_some() as u8)],
+            )?
+            .l()
+        })?;
+        self.prepare_evictions(&actions, groups)?;
+        for &evicted in &actions[2..] {
+            self.remove(evicted, groups, stamp, delta, cache_delta, track)?;
+        }
+        let token = actions[0];
+        if let Some(winner) = winner {
+            let mut partition = CachedPartition {
+                key: ByteKey::from(key),
+                working: UpdatableTopNPartition::default(),
+                floating: None,
+                shadowed: Vec::new(),
+                key_edits: Vec::new(),
+            };
+            partition.working.push(winner);
+            if track {
+                *cache_delta += partition.bytes() as isize;
+            }
+            self.partitions.insert(token, partition);
+        }
+        Ok((token != 0).then_some(token))
     }
 
     pub(super) fn prepare_evictions(
@@ -242,13 +281,95 @@ impl UpdateCache {
         }
     }
 
+    pub(super) fn working_floating(
+        &mut self,
+        token: i64,
+        part: &[u8],
+        durable: &UpdatableTopNPartition,
+        ttl: StateTtl,
+        sort: &RowConverter,
+        schema: SchemaRef,
+        order: &FloatingTop1Order<'_>,
+        cache_delta: &mut isize,
+        track: bool,
+    ) -> Result<&mut CachedPartition, DataFusionError> {
+        let entry = match self.partitions.entry(token) {
+            std::collections::hash_map::Entry::Occupied(entry) => return Ok(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) => entry,
+        };
+        let key = ByteKey::from(part);
+        let mut live: Vec<_> = durable
+            .iter()
+            .filter(|row| !ttl.expired(row.ts_ms))
+            .collect();
+        if let Some(heap) = &self.heap_order {
+            let indices = heap.restore(token, &key, &live, ttl.now())?;
+            live = indices.into_iter().map(|index| live[index]).collect();
+        } else {
+            live.sort_unstable_by(|left, right| {
+                let (a, b) = (&left.row_key.0, &right.row_key.0);
+                a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+            });
+        }
+        let mut groups = Vec::<(OwnedRow, BTreeMap<i32, ByteKey>)>::new();
+        let mut indices = HashMap::default();
+        let mut visits = Vec::with_capacity(live.len());
+        let mut implicit_ranks = HashMap::default();
+        for row in &live {
+            let index = *indices.entry(row.sort.clone()).or_insert_with(|| {
+                groups.push((row.sort.clone(), BTreeMap::new()));
+                groups.len() - 1
+            });
+            let rank = if row.inner_rank == 0 {
+                // Old native buffers represented ties by their array position.
+                let rank = implicit_ranks.entry(index).or_insert(0);
+                *rank += 1;
+                *rank
+            } else {
+                row.inner_rank
+            };
+            groups[index].1.insert(rank, row.row_key.clone());
+            visits.push(index);
+        }
+        let binary = floating_append::binary_sort_keys(
+            sort,
+            groups.iter().map(|(sort, _)| sort),
+            schema.clone(),
+            self.floating_descriptor.as_ref().unwrap(),
+        )?;
+        // Even a repeat visit can resize a Java HashMap before looking up the key.
+        let indices = self.policy.sort_key_order(
+            visits.into_iter().map(|index| binary[index].as_slice()),
+            schema.fields().len(),
+        )?;
+        let mut groups: Vec<_> = groups.into_iter().map(Some).collect();
+        let floating = floating_update::FloatingUpdateBuffer::restore(
+            indices
+                .into_iter()
+                .map(|index| groups[index as usize].take().unwrap()),
+            order,
+        );
+        let mut cached = CachedPartition {
+            key,
+            working: UpdatableTopNPartition::default(),
+            floating: Some(floating),
+            shadowed: Vec::new(),
+            key_edits: Vec::new(),
+        };
+        cached.working.extend(live.into_iter().cloned());
+        if track {
+            *cache_delta += cached.bytes() as isize;
+        }
+        Ok(entry.insert(cached))
+    }
+
     pub(super) fn checkpoint(
         &mut self,
         groups: &mut impl KeyedStateStore<UpdatableTopNPartition>,
         stamp: i64,
         track: bool,
     ) -> Result<isize, DataFusionError> {
-        let live_tokens = self.live_tokens()?;
+        let live_tokens = self.policy.live_tokens()?;
         let live: HashSet<_> = live_tokens.iter().copied().collect();
         let expired: Vec<_> = self
             .partitions
@@ -329,6 +450,7 @@ impl CachedPartition {
         let mut cached = Self {
             key: ByteKey::from(part),
             working: UpdatableTopNPartition::default(),
+            floating: None,
             shadowed: Vec::new(),
             key_edits: Vec::new(),
         };
@@ -415,8 +537,9 @@ impl CachedPartition {
         self.key_edits.iter().map(KeyEdit::bytes).sum()
     }
 
-    fn bytes(&self) -> usize {
-        self.key.len()
+    pub(super) fn bytes(&self) -> usize {
+        self.floating.as_ref().map_or(0, |buffer| buffer.bytes())
+            + self.key.len()
             + GROUP_ENTRY_OVERHEAD
             + self.edit_bytes()
             + self

@@ -43,11 +43,12 @@ import tech.streamfusion.arrow.MapListRepresentation;
 import tech.streamfusion.compat.FlinkStateBackendCompat;
 import tech.streamfusion.operator.NativeAllocator;
 
-/** Independent released retracting row lists, counts and bounds, without rewriting their ages. */
+/** Transfers released rank row lists, optional retracting counts and variable bounds with their ages. */
 public final class StockRetractingTopNStateContract implements StockStateContract {
   private static final long serialVersionUID = 1L;
   private static final byte COUNTS = -1, COUNT = -2, LIST = -3, BOUND = -4;
-  private static final String DATA = "data-state", SORTED = "sorted-map";
+  private static final String SORTED = "sorted-map";
+  private final boolean append;
   private final TypeSerializer<RowData> keys;
   private final RowDataKeySelector partitionSelector;
   private final RowDataKeySelector sortSelector;
@@ -55,6 +56,7 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
   private final Comparator<RowData> comparator;
   private final boolean variable, ttl;
   private final boolean integralFloatingSort;
+  private final boolean floatingSort;
   private final int[] partitionColumns;
 
   public StockRetractingTopNStateContract(
@@ -112,6 +114,36 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
       boolean ttl,
       int[] partitionColumns,
       boolean integralFloatingSort) {
+    this(keys, partitionSelector, sortSelector, keyType, rowType, comparator, variable, ttl,
+        partitionColumns, integralFloatingSort, false);
+  }
+
+  public static StockStateContract append(
+      TypeSerializer<RowData> keys,
+      RowDataKeySelector partitionSelector,
+      RowDataKeySelector sortSelector,
+      RowType keyType,
+      RowType rowType,
+      boolean variable,
+      boolean ttl,
+      int[] partitionColumns) {
+    return new StockRetractingTopNStateContract(keys, partitionSelector, sortSelector, keyType,
+        rowType, null, variable, ttl, partitionColumns, false, true);
+  }
+
+  private StockRetractingTopNStateContract(
+      TypeSerializer<RowData> keys,
+      RowDataKeySelector partitionSelector,
+      RowDataKeySelector sortSelector,
+      RowType keyType,
+      RowType rowType,
+      ComparableRecordComparator comparator,
+      boolean variable,
+      boolean ttl,
+      int[] partitionColumns,
+      boolean integralFloatingSort,
+      boolean append) {
+    this.append = append;
     this.partitionColumns = partitionColumns.clone();
     this.keys = keys;
     this.partitionSelector = partitionSelector;
@@ -123,6 +155,9 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
     this.ttl = ttl;
     this.integralFloatingSort = integralFloatingSort;
     sortType = (RowType) sortSelector.getProducedType().toLogicalType();
+    floatingSort = sortType.getChildren().stream().anyMatch(type ->
+        type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.FLOAT)
+            || type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.DOUBLE));
     var fields = new ArrayList<RowType.RowField>();
     for (var field : rowType.getFields())
       fields.add(new RowType.RowField(field.getName(), field.getType().copy(true)));
@@ -144,9 +179,13 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
     fields.add(new RowType.RowField(name, type));
   }
 
+  private String dataStateName() {
+    return append ? "data-state-with-append" : "data-state";
+  }
+
   @Override
   public void configureNativeState(long handle, boolean persistent) {
-    Native.enableStockRetractingTopNState(handle, persistent);
+    if (!append) Native.enableStockRetractingTopNState(handle, persistent);
   }
 
   @Override
@@ -157,8 +196,8 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
   @Override
   public Map<String, StateDescriptor.Type> stateDescriptors() {
     var states = new java.util.HashMap<String, StateDescriptor.Type>();
-    states.put(DATA, StateDescriptor.Type.MAP);
-    states.put(SORTED, StateDescriptor.Type.VALUE);
+    states.put(dataStateName(), StateDescriptor.Type.MAP);
+    if (!append) states.put(SORTED, StateDescriptor.Type.VALUE);
     if (variable) states.put("rankEnd", StateDescriptor.Type.VALUE);
     return Map.copyOf(states);
   }
@@ -172,7 +211,7 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
         VoidNamespace.INSTANCE,
         VoidNamespaceSerializer.INSTANCE,
         new MapStateDescriptor<>(
-            DATA, new RowDataSerializer(sortType), (TypeSerializer<Object>) values));
+            dataStateName(), new RowDataSerializer(sortType), (TypeSerializer<Object>) values));
   }
 
   private StockValueState<SortedMap<RowData, Long>> counts(
@@ -210,7 +249,7 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
     var keys = new StockKeyProjection(keyType);
     var sorts = new StockKeyProjection(sortType);
     if (!keys.project(partition).equals(keys.project(partitionSelector.getKey(row)))
-        || !sorts.project(sort).equals(sorts.project(sortSelector.getKey(row))))
+        || (!append && !sorts.project(sort).equals(sorts.project(sortSelector.getKey(row)))))
       throw new IllegalStateException("Retracting row differs from its partition or sort key");
   }
 
@@ -231,7 +270,7 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
     configureNativeState(handle, persistent);
     clear(backend);
     var data = data(backend);
-    var counts = counts(backend);
+    var counts = append ? null : counts(backend);
     var bound = variable ? bound(backend) : null;
     var rows = new RowDataSerializer(rowType);
     var sorts = new StockKeyProjection(sortType);
@@ -269,7 +308,7 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
                 if (!ttl && age != 0)
                   throw new IllegalStateException("Unexpected retracting TTL age");
                 if (tag == COUNTS) {
-                  if (!counters.start(key, 0L, age))
+                  if (append || !counters.start(key, 0L, age))
                     throw new IllegalStateException("Duplicate retracting count map");
                 } else if (tag == BOUND) {
                   if (bound == null || bound.value() != null)
@@ -311,7 +350,7 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
             backend.setCurrentKey(owner);
             data.put(sort, ttl ? new TtlValue<>(retained, age) : retained);
           });
-      counters.visitWithMetadata(
+      if (counts != null) counters.visitWithMetadata(
           backend,
           (owner, unused, entries, age) -> {
             backend.setCurrentKey(owner);
@@ -389,33 +428,36 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
           var iterator = stream.iterator();
           while (iterator.hasNext()) validateKey(iterator.next(), keyType);
         }
-      TypeSerializer<?> countType =
-          new SortedMapSerializer<>(comparator, sortRows, LongSerializer.INSTANCE);
-      if (ttl) countType = new TtlSerializer<>(LongSerializer.INSTANCE, countType);
-      StockMapListSnapshot.visitRaw(
-          backend,
-          SORTED,
-          keys,
-          VoidNamespaceSerializer.INSTANCE,
-          null,
-          countType,
-          (key, namespace, unused, value) -> {
-            validateKey(key, keyType);
-            if (!inventory.add(1, GenericRowData.of(key, new byte[0]), 0))
-              throw new IllegalStateException("Duplicate retracting count map");
-            byte[] owner = bytes(binary.toBinaryRow(key));
-            var counters = StockRankValues.counters(value, ttl, sortRows);
-            pending.append(transfer(owner, null, null, COUNTS, 0, counters.written));
-            for (var entry : counters) {
-              validateKey(entry.f0, sortType);
-              if (integralFloatingSort)
-                StockKeyProjection.validateIntegralFloatingSort(entry.f0, sortType);
-              var sort = sorts.project(entry.f0);
-              if (entry.f1 == null || !inventory.add(2, GenericRowData.of(key, bytes(sort)), 0))
-                throw new IllegalStateException("Invalid retracting counter");
-              pending.append(transfer(owner, sort, null, COUNT, entry.f1, counters.written));
-            }
-          });
+      if (!append) {
+        TypeSerializer<?> countType =
+            new SortedMapSerializer<>(comparator, sortRows, LongSerializer.INSTANCE);
+        if (ttl) countType = new TtlSerializer<>(LongSerializer.INSTANCE, countType);
+        StockMapListSnapshot.visitRaw(
+            backend,
+            SORTED,
+            keys,
+            VoidNamespaceSerializer.INSTANCE,
+            null,
+            countType,
+            (key, namespace, unused, value) -> {
+              validateKey(key, keyType);
+              if (!inventory.add(1, GenericRowData.of(key, new byte[0]), 0))
+                throw new IllegalStateException("Duplicate retracting count map");
+              byte[] owner = bytes(binary.toBinaryRow(key));
+              var counters = StockRankValues.counters(value, ttl, sortRows);
+              pending.append(transfer(owner, null, null, COUNTS, 0, counters.written));
+              for (var entry : counters) {
+                validateKey(entry.f0, sortType);
+                if (integralFloatingSort)
+                  StockKeyProjection.validateIntegralFloatingSort(entry.f0, sortType);
+                var sort = sorts.project(entry.f0);
+                if (entry.f1 == null || ((!floatingSort || integralFloatingSort)
+                    && !inventory.add(2, GenericRowData.of(key, bytes(sort)), 0)))
+                  throw new IllegalStateException("Invalid retracting counter");
+                pending.append(transfer(owner, sort, null, COUNT, entry.f1, counters.written));
+              }
+            });
+      }
       if (variable) {
         var bound = bound(backend);
         try (var stream = backend.getKeys("rankEnd", VoidNamespace.INSTANCE)) {
@@ -444,7 +486,7 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
       if (ttl) listType = new TtlSerializer<>(LongSerializer.INSTANCE, listType);
       StockMapListSnapshot.visitRaw(
           backend,
-          DATA,
+          dataStateName(),
           keys,
           VoidNamespaceSerializer.INSTANCE,
           sortRows,

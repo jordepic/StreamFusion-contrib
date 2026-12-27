@@ -23,29 +23,6 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
         }
         let arity = data_arity(batch);
         let schema = data_schema(batch);
-        use arrow::array::AsArray;
-        use arrow::datatypes::{Float32Type, Float64Type};
-        for sort in &self.sort_columns {
-            let column = batch.column(sort.index);
-            let invalid_float = match column.data_type() {
-                DataType::Float32 => column
-                    .as_primitive::<Float32Type>()
-                    .iter()
-                    .flatten()
-                    .any(|v| !v.is_finite() || v.to_bits() == (-0.0_f32).to_bits()),
-                DataType::Float64 => column
-                    .as_primitive::<Float64Type>()
-                    .iter()
-                    .flatten()
-                    .any(|v| !v.is_finite() || v.to_bits() == (-0.0_f64).to_bits()),
-                _ => false,
-            };
-            if invalid_float {
-                return Err(invalid(
-                    "floating sort key cannot come from an integer cast",
-                ));
-            }
-        }
         self.schema = Some(schema);
         if self.converters.is_none() {
             self.converters = Some(TopNConverters::try_build(
@@ -56,10 +33,13 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
             )?);
         }
         let converters = self.converters.as_ref().unwrap();
+        let order = converters
+            .floating_sort
+            .then(|| FloatingTop1Order::Compound(&converters.sort));
         let sort_arrays = self
             .sort_columns
             .iter()
-            .map(|sort| sort_array(batch.column(sort.index)))
+            .map(|sort| binary_sort_array(batch.column(sort.index)))
             .collect::<Vec<_>>();
         let sorts = encode_group_keys(&converters.sort, &sort_arrays, batch.num_rows());
         let payloads = converters
@@ -136,6 +116,7 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
                     proposed,
                     ttl,
                     options,
+                    order.as_ref(),
                 )?;
                 self.invalid_top_size += u64::from(step.invalid_bound);
                 for event in step.events {

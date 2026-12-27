@@ -45,7 +45,7 @@ class FlinkFloatingNonTimeRankSqlHarnessTest {
       assertTrue(plan.contains("NativeColumnarTopN"), plan);
       assertEquals(collect(stock, ranking + "1", type), collect(nativeTable, ranking + "1", type));
       RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarTopN");
-      assertFalse(nativeTable.explainSql(ranking + "3").contains("NativeColumnarTopN"));
+      assertTrue(nativeTable.explainSql(ranking + "3").contains("NativeColumnarTopN"));
     }
   }
 
@@ -61,7 +61,8 @@ class FlinkFloatingNonTimeRankSqlHarnessTest {
       assertTrue(plan.contains("NativeColumnarTopN"), plan);
       assertEquals(collect(stock, sql + "1", type), collect(nativeTable, sql + "1", type));
       RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarTopN");
-      assertFalse(nativeTable.explainSql(sql + "3").contains("NativeColumnarTopN"));
+      assertTrue(nativeTable.explainSql(sql + "3").contains("NativeColumnarTopN"));
+      assertEquals(collect(stock, sql + "3", type), collect(nativeTable, sql + "3", type));
     }
   }
 
@@ -80,10 +81,9 @@ class FlinkFloatingNonTimeRankSqlHarnessTest {
       var nativeTable = environment(metrics, type, 7, true);
       NativePlanner.install(nativeTable);
       String plan = nativeTable.explainSql(sql);
-      assertEquals(integerCast, plan.contains("NativeColumnarTopN"), plan);
+      assertTrue(plan.contains("NativeColumnarTopN"), plan);
       assertEquals(collect(stock, sql, type), collect(nativeTable, sql, type));
-      if (integerCast)
-        RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarTopN");
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarTopN");
     }
   }
 

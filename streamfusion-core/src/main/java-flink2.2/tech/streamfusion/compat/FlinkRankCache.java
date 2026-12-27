@@ -14,10 +14,9 @@ public final class FlinkRankCache {
 
   public static RankPartitionCache.Partitions create(
       int maximum, long ttlMillis, BiConsumer<Long, Boolean> onRemoval) {
-    var cache = CacheBuilder.newBuilder()
-        .maximumSize(maximum)
-        .expireAfterWrite(ttlMillis, TimeUnit.MILLISECONDS)
-        .removalListener((RemovalNotification<BinaryRowData, Long> event) ->
+    var builder = CacheBuilder.newBuilder().maximumSize(maximum);
+    if (ttlMillis > 0) builder.expireAfterWrite(ttlMillis, TimeUnit.MILLISECONDS);
+    var cache = builder.removalListener((RemovalNotification<BinaryRowData, Long> event) ->
             onRemoval.accept(event.getValue(), event.getCause() == RemovalCause.SIZE))
         .build();
     return new RankPartitionCache.Partitions() {

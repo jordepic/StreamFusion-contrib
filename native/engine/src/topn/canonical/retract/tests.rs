@@ -97,9 +97,17 @@ fn independent_presence_counts_kinds_and_clocks_survive_transfer() {
         (1, Some(10), Some(7), 0, 200),
         (BOUND, None, None, -7, 50),
     ]);
-    state.transfer_retract(&input, true).unwrap();
+    state
+        .mapped_rank()
+        .unwrap()
+        .transfer_retract(&input, true)
+        .unwrap();
     assert_eq!(state.groups.iter().count(), 0);
-    state.transfer_retract(&input, false).unwrap();
+    state
+        .mapped_rank()
+        .unwrap()
+        .transfer_retract(&input, false)
+        .unwrap();
     let partition = state.groups.iter().next().unwrap().1;
     let retained = partition.retract.as_ref().unwrap();
     assert!(partition.has_state());
@@ -155,11 +163,27 @@ fn later_frames_validate_without_mutation_and_import_against_prior_headers() {
     let first = frame(&[(COUNTS, None, None, 0, 0), (LIST, Some(10), None, 0, 0)]);
     let second = frame(&[(COUNT, Some(10), None, 9, 0), (2, Some(10), Some(7), 0, 0)]);
     let mut state = ranker(false, 0);
-    state.transfer_retract(&first, true).unwrap();
-    state.transfer_retract(&second, true).unwrap();
+    state
+        .mapped_rank()
+        .unwrap()
+        .transfer_retract(&first, true)
+        .unwrap();
+    state
+        .mapped_rank()
+        .unwrap()
+        .transfer_retract(&second, true)
+        .unwrap();
     assert_eq!(state.groups.iter().count(), 0);
-    state.transfer_retract(&first, false).unwrap();
-    state.transfer_retract(&second, false).unwrap();
+    state
+        .mapped_rank()
+        .unwrap()
+        .transfer_retract(&first, false)
+        .unwrap();
+    state
+        .mapped_rank()
+        .unwrap()
+        .transfer_retract(&second, false)
+        .unwrap();
     let stored = state
         .groups
         .iter()
@@ -175,7 +199,8 @@ fn later_frames_validate_without_mutation_and_import_against_prior_headers() {
             .as_ref()
             .unwrap()
             .entries
-            .values()
+            .iter()
+            .map(|(_, count)| count)
             .next()
             .unwrap(),
         9
@@ -197,13 +222,23 @@ fn late_bad_metadata_and_duplicate_headers_are_atomic() {
     ];
     for case in cases {
         let mut state = ranker(false, 0);
-        assert!(state.transfer_retract(&frame(&case), false).is_err());
+        assert!(state
+            .mapped_rank()
+            .unwrap()
+            .transfer_retract(&frame(&case), false)
+            .is_err());
         assert_eq!(state.groups.iter().count(), 0, "{case:?}");
     }
     let mut state = ranker(false, 0);
     let header = frame(&[(COUNTS, None, None, 0, 0)]);
-    state.transfer_retract(&header, false).unwrap();
+    state
+        .mapped_rank()
+        .unwrap()
+        .transfer_retract(&header, false)
+        .unwrap();
     assert!(state
+        .mapped_rank()
+        .unwrap()
         .transfer_retract(
             &frame(&[(LIST, Some(10), None, 0, 0), (COUNTS, None, None, 0, 0)]),
             false
@@ -226,6 +261,8 @@ fn late_bad_metadata_and_duplicate_headers_are_atomic() {
 fn count_only_keys_and_zero_age_projection_do_not_mutate_native_clocks() {
     let mut state = ranker(false, 1000);
     state
+        .mapped_rank()
+        .unwrap()
         .transfer_retract(&frame(&[(COUNTS, None, None, 0, 5000)]), false)
         .unwrap();
     let partition = state.groups.iter().next().unwrap().1;
@@ -284,7 +321,11 @@ fn payload_partition_and_sort_disagreements_fail_before_inserting_headers() {
         columns[column] = Arc::new(Int64Array::from(vec![None, Some(99)]));
         let bad = RecordBatch::try_new(good.schema(), columns).unwrap();
         let mut state = ranker(false, 0);
-        assert!(state.transfer_retract(&bad, false).is_err());
+        assert!(state
+            .mapped_rank()
+            .unwrap()
+            .transfer_retract(&bad, false)
+            .is_err());
         assert_eq!(state.groups.iter().count(), 0);
     }
 }

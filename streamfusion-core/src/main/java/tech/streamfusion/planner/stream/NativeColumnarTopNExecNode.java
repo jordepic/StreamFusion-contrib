@@ -57,12 +57,18 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
   }
 
   private boolean stockRetractingState;
+  private boolean floatingAppend;
   private boolean tiedRowKeyOrder;
 
   private int[] bytePayload = new int[0];
 
   NativeColumnarTopNExecNode withBytePayload(int[] columns) {
     bytePayload = columns.clone();
+    return this;
+  }
+
+  NativeColumnarTopNExecNode withFloatingAppend(boolean enabled) {
+    floatingAppend = enabled;
     return this;
   }
 
@@ -177,12 +183,17 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
     RowType inputRowType = (RowType) getInputEdges().get(0).getOutputType();
     // The job-wide idle-state retention also applies to ranks.
     long stateTtlMillis = config.getStateRetentionTime();
+    boolean floatingSort = TopNMatcher.floatingSort(inputRowType, sortIndices);
+    boolean useStockRetractingState = stockRetractingState || (retracting && floatingSort);
     boolean fastTop1 =
         !nonTimeRowNumber && !retracting && rankEndColumn < 0 && offset == 0 && limit == 1;
+    boolean floatingUpdate = floatingSort && rowKeyColumns != null && !fastTop1;
+    boolean useFirstBound =
+        firstBound || ((useStockRetractingState || floatingAppend || floatingUpdate) && rankEndColumn >= 0);
     boolean floatingStockCache =
         stateTtlMillis > 0
             && (fastTop1 || rowKeyColumns != null)
-            && TopNMatcher.floatingSort(inputRowType, sortIndices);
+            && floatingSort;
     boolean usePartitionKeyAsRowKey = floatingStockCache && rowKeyColumns == null;
     int[] operatorRowKeys = usePartitionKeyAsRowKey ? partitionColumns : rowKeyColumns;
     int[] operatorRowKeyPrecisions =
@@ -197,7 +208,10 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
         stateMaxParallelism == null
             && !nonTimeRowNumber
             && !firstBound
+            && !useStockRetractingState
             && !floatingStockCache
+            && !floatingUpdate
+            && !floatingAppend
             && config.get(ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_ENABLED)
             && !(retracting && offset > 0 && !outputRankNumber && rowKeyColumns == null);
     long miniBatchSize = config.get(ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_SIZE);
@@ -206,7 +220,7 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
             ? stateMaxParallelism
             : FlinkKeyGroupUtils.maxParallelism(planner.getExecEnv(), input.getParallelism());
     NativeColumnarTopNOperator operator =
-        stockRetractingState
+        useStockRetractingState
             ? new NativeColumnarStockRetractingTopNOperator(
                 partitionColumns,
                 keyTimestampPrecisions,
@@ -226,7 +240,7 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
                 stateTtlMillis,
                 maxParallelism,
                 rankEndColumn,
-                firstBound,
+                useFirstBound,
                 nonTimeRowNumber)
             : new NativeColumnarTopNOperator(
                     partitionColumns,
@@ -247,12 +261,13 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
                     stateTtlMillis,
                     maxParallelism,
                     rankEndColumn,
-                    firstBound,
+                    useFirstBound,
                     nonTimeRowNumber)
                 .withBytePayload(bytePayload);
     operator.setRankCacheSize(config.get(ExecutionConfigOptions.TABLE_EXEC_RANK_TOPN_CACHE_SIZE));
-    operator.setTiedRowKeyOrder(tiedRowKeyOrder || (floatingStockCache && !fastTop1));
+    operator.setTiedRowKeyOrder(tiedRowKeyOrder || floatingUpdate);
     operator.setStockRankTtlCache(floatingStockCache);
+    operator.setFloatingWide(floatingAppend || floatingUpdate);
     OneInputTransformation<ArrowBatch, ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
             input,

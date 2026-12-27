@@ -101,6 +101,22 @@ class FlinkUpdateFastVariableTopNSqlHarnessTest {
   }
 
   @Test
+  void changingBoundsWithFloatingSortAndTtlMatchReleasedFlink() throws Exception {
+    Supplier<TableEnvironment> source = () -> {
+      var table = environment(false);
+      table.getConfig().setIdleStateRetention(java.time.Duration.ofHours(1));
+      return table;
+    };
+    String sql = query("MOD(n, 3) + 1", true, false)
+        .replace("n DESC, id ASC", "n DESC, CAST(id AS DOUBLE) ASC");
+    String hostPlan = source.get().explainSql(sql);
+    assertTrue(hostPlan.contains("UpdateFastStrategy"), hostPlan);
+    String plan = NativePlanner.explain(source.get(), sql);
+    assertTrue(plan.contains("NativeColumnarTopN"), plan);
+    NativeParity.assertOrderedKindedParity(source, sql);
+  }
+
+  @Test
   void changingBoundsWithTtlAndUnverifiedRowKeysStayOnFlink() throws Exception {
     String sql = query("MOD(n, 3) + 1", true, true)
         .replace("SUM(id)", "SUM(CAST(id AS BIGINT))")

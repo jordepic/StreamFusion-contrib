@@ -41,10 +41,16 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
   private final int[] rowKeyColumns;
   private final boolean generateUpdateBefore;
   private boolean tiedRowKeyOrder;
+  private boolean floatingAppend;
   private int[] bytePayload = new int[0];
 
   StreamPhysicalNativeColumnarTopN withTiedRowKeyOrder(boolean enabled) {
     tiedRowKeyOrder = enabled;
+    return this;
+  }
+
+  StreamPhysicalNativeColumnarTopN withFloatingAppend(boolean enabled) {
+    floatingAppend = enabled;
     return this;
   }
 
@@ -161,7 +167,7 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
 
   boolean supportsByteStrings() {
     // The exchange serializes the sort keys before the append-only buffer compares them.
-    return !retracting
+    return !retracting && !floatingAppend
         && rowKeyColumns == null
         && !firstBound
         && getInput() instanceof StreamPhysicalNativeColumnarExchange;
@@ -194,7 +200,8 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
                 generateUpdateBefore,
                 firstBound,
                 nonTimeRowNumber)
-            .withTiedRowKeyOrder(tiedRowKeyOrder);
+            .withTiedRowKeyOrder(tiedRowKeyOrder)
+            .withFloatingAppend(floatingAppend);
     copy.bytePayload = bytePayload;
     return copy;
   }
@@ -234,6 +241,7 @@ public class StreamPhysicalNativeColumnarTopN extends StreamPhysicalNativeSingle
             firstBound,
             nonTimeRowNumber)
         .withStockRetractingState(stockRetractingState)
+        .withFloatingAppend(floatingAppend)
         .withTiedRowKeyOrder(tiedRowKeyOrder)
         .withBytePayload(bytePayload);
   }

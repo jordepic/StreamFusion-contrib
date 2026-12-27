@@ -188,9 +188,10 @@ the released Flink data views in the columnar JVM aggregate.
 Update-fast Top-N imports the original expiration timestamps for the Top-1 winner, each
 retained tuple and any variable bound. It preserves Flink's stored tie positions through
 partial expiration. Fast Top-1 restores the released winner for single or compound floating-point
-orders, with or without TTL. Wider append, updating and retracting ranks import floating sort keys
-when they come from integer casts. Wider ranks over unrestricted floating-point values keep their
-original Flink RocksDB owner, with the reason shown in EXPLAIN.
+orders, with or without TTL. Wider append, update-fast and retracting ranks import released
+floating-point state and use Flink's comparison and tie-group ordering in the native operator.
+Append and retract preserve the individual sort keys of RocksDB row lists. Update-fast
+preserves the stored positions within each sort group.
 The path rejects in-flight channel state and unaligned checkpointing. StreamFusion writes its own
 regular checkpoints after the handoff.
 

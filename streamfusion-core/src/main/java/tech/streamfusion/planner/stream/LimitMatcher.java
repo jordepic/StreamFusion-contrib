@@ -110,14 +110,9 @@ final class LimitMatcher {
         ctx.decline("limit: the selected Flink rank strategy is unavailable");
         return null;
       }
-      if (TopNMatcher.requiresStockFloatingRank(
-          sort.getInput(),
-          inputType,
-          sortIndices(sort),
-          TopNMatcher.isFastTop1(strategy, offset, limit(sort)))) {
-        ctx.decline(TopNMatcher.FLOATING_SORT_FALLBACK);
-        return null;
-      }
+      boolean floatingAppend = strategy instanceof RankProcessStrategy.AppendFastStrategy
+          && TopNMatcher.requiresExactFloatingRank(sort.getInput(), inputType, sortIndices(sort),
+              TopNMatcher.isFastTop1(strategy, offset, limit(sort)));
       int[] rowKeyColumns = null;
       if (strategy instanceof RankProcessStrategy.UpdateFastStrategy) {
         RankProcessStrategy.UpdateFastStrategy updateFast =
@@ -152,9 +147,10 @@ final class LimitMatcher {
           LimitMatcher.limit(sort),
           -1,
           false, // a global LIMIT never projects a rank column
-          offset > 0 || strategy instanceof RankProcessStrategy.RetractStrategy,
+          (offset > 0 && !floatingAppend) || strategy instanceof RankProcessStrategy.RetractStrategy,
           rowKeyColumns,
-          ChangelogPlanUtils.generateUpdateBefore((StreamPhysicalRel) sort));
+          ChangelogPlanUtils.generateUpdateBefore((StreamPhysicalRel) sort))
+          .withFloatingAppend(floatingAppend);
     }
     ctx.decline(LimitMatcher.unsupportedReason(sort));
     return null;

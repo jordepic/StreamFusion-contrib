@@ -14,7 +14,7 @@ impl KeyEdit {
     }
 }
 
-pub(super) struct HeapOrder(pub(super) GlobalRef);
+pub(in crate::topn) struct HeapOrder(pub(in crate::topn) GlobalRef);
 
 impl HeapOrder {
     pub(super) fn restore(
@@ -24,13 +24,24 @@ impl HeapOrder {
         rows: &[&UpdatableRow],
         now: i64,
     ) -> Result<Vec<usize>, DataFusionError> {
+        let rows: Vec<_> = rows.iter().map(|row| (&row.row_key, row.ts_ms)).collect();
+        self.restore_keys(token, partition, &rows, now)
+    }
+
+    pub(in crate::topn) fn restore_keys(
+        &self,
+        token: i64,
+        partition: &ByteKey,
+        rows: &[(&ByteKey, i64)],
+        now: i64,
+    ) -> Result<Vec<usize>, DataFusionError> {
         self.with_keys(
             token,
             partition,
-            rows.iter().map(|row| (&row.row_key, true)),
+            rows.iter().map(|(key, _)| (*key, true)),
             |env, args| {
                 let ages = env.new_long_array(rows.len() as i32)?;
-                let stamps: Vec<_> = rows.iter().map(|row| row.ts_ms).collect();
+                let stamps: Vec<_> = rows.iter().map(|(_, stamp)| *stamp).collect();
                 env.set_long_array_region(&ages, 0, &stamps)?;
                 let mut args = args.to_vec();
                 args.extend([JValue::Long(now), JValue::Object(&ages)]);
@@ -45,7 +56,30 @@ impl HeapOrder {
         )
     }
 
-    pub(super) fn save<'a>(
+    pub(in crate::topn) fn edit_map(
+        &self,
+        partition: &ByteKey,
+        edits: impl Iterator<Item = (ByteKey, bool)>,
+        stamp: i64,
+    ) -> Result<(), DataFusionError> {
+        let edits: Vec<_> = edits.collect();
+        self.with_keys(
+            0,
+            partition,
+            edits.iter().map(|(key, insert)| (key, *insert)),
+            |env, args| {
+                env.call_method(
+                    self.0.as_obj(),
+                    "editMap",
+                    "([B[B[IJ)V",
+                    &[args[1], args[2], args[3], JValue::Long(stamp)],
+                )?;
+                Ok(())
+            },
+        )
+    }
+
+    pub(in crate::topn) fn save<'a>(
         &self,
         token: i64,
         partition: &ByteKey,
