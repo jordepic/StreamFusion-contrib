@@ -21,17 +21,24 @@ public final class StringCacheColumns {
   public static ListVector[] readers(org.apache.arrow.vector.VectorSchemaRoot root, int fields) {
     ListVector[] caches = null;
     for (FieldVector vector : root.getFieldVectors()) {
-      var metadata = vector.getField().getMetadata();
-      if (metadata != null && "v1".equals(metadata.get(METADATA_KEY))) {
-        String name = vector.getName();
-        int field = Integer.parseInt(name.substring("$string_java_".length(), name.length() - 1));
-        if (field < 0 || field >= fields)
+      int field = index(vector.getField());
+      if (field >= 0) {
+        if (field >= fields)
           throw new IllegalArgumentException("Invalid Java string-cache field index");
         if (caches == null) caches = new ListVector[fields];
         caches[field] = (ListVector) vector;
       }
     }
     return caches;
+  }
+
+  public static int index(Field field) {
+    var metadata = field.getMetadata();
+    if (metadata == null || !"v1".equals(metadata.get(METADATA_KEY))) return -1;
+    String name = field.getName();
+    int index = Integer.parseInt(name.substring("$string_java_".length(), name.length() - 1));
+    if (index < 0) throw new IllegalArgumentException("Invalid Java string-cache field index");
+    return index;
   }
 
   public static String name(int field) {

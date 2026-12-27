@@ -143,7 +143,15 @@ public class NativeOverAggExecNode extends ExecNodeBase<ArrowBatch>
     if (kind == 3)
       return !type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.BINARY)
           && tech.streamfusion.operator.RowDataArrowConverter.supports(RowType.of(type));
-    if (kind == 1 || kind == 2)
+    if (kind == 5 || kind == 6) {
+      if (type.is(org.apache.flink.table.types.logical.LogicalTypeFamily.DATETIME)
+          && !tech.streamfusion.compat.RuntimeCompat.supportsTemporalOverFirstLast()) return false;
+      if (type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.CHAR)
+          && !tech.streamfusion.compat.RuntimeCompat.supportsCharOverValueSelection(
+              kind == 5 ? "FIRST_VALUE" : "LAST_VALUE", false)) return false;
+      return tech.streamfusion.state.StockOverFoldStateContract.supportsExtremumType(type);
+    }
+    if (kind < 0 || kind == 1 || kind == 2)
       return tech.streamfusion.state.StockOverFoldStateContract.supportsExtremumType(type);
     return stockArithmeticValueType(type);
   }

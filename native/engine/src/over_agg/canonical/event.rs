@@ -15,7 +15,7 @@ impl OverWindowAggregator {
                 self.canonical_frame()?;
             }
             _ => {
-                self.canonical_fold()?;
+                self.canonical_fold_layout()?;
             }
         }
         if self.proctime {
@@ -28,7 +28,7 @@ impl OverWindowAggregator {
         match &self.inner {
             OverInner::Aggregates(inner) => (&inner.value_types, &inner.kinds),
             OverInner::Bounded(inner) => (&inner.value_types, &inner.kinds),
-            _ => unreachable!("validated event OVER"),
+            OverInner::WindowFunctions(_) => (&[], &[]),
         }
     }
 

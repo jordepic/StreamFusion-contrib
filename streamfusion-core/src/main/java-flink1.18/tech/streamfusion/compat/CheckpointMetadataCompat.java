@@ -25,12 +25,12 @@ public final class CheckpointMetadataCompat {
         || stock instanceof tech.streamfusion.state.RocksDBNativeStateBackend;
   }
 
-  public static void fuseHandoffGraph(
+  public static java.util.List<String> fuseHandoffGraph(
       org.apache.flink.streaming.api.graph.StreamGraph stock,
       org.apache.flink.streaming.api.graph.StreamGraph nativeGraph,
       java.util.Map<Integer, Integer> bindings,
       ClassLoader loader) {
-    HandoffGraph.fuse(stock, nativeGraph, bindings, loader);
+    return HandoffGraph.fuse(stock, nativeGraph, bindings, loader);
   }
 
   public static java.util.List<org.apache.flink.api.dag.Transformation<?>> preparedHandoff(

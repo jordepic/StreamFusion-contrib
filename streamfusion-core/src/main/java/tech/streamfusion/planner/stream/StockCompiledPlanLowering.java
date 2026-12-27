@@ -2076,6 +2076,43 @@ final class StockCompiledPlanLowering {
     return exit;
   }
 
+  private static Integer stockLagKind(
+      AggregateCall call, StockOverPlan plan, RowType input, RowType arguments) {
+    var columns = call.getArgList();
+    if (columns.isEmpty()
+        || columns.size() > 3
+        || columns.stream().anyMatch(index -> index < 0 || index >= arguments.getFieldCount()))
+      return null;
+    if (columns.size() == 1) return OverAggregateMatcher.lagKind(1, -1, -1);
+    int offsetColumn = columns.get(1);
+    if (!arguments
+        .getTypeAt(offsetColumn)
+        .is(org.apache.flink.table.types.logical.LogicalTypeRoot.INTEGER)) return null;
+    var constants = plan.constants();
+    var offset =
+        offsetColumn < input.getFieldCount()
+            ? null
+            : constants.get(offsetColumn - input.getFieldCount());
+    if (offset != null && offset.isNull()) return null;
+    int defaultColumn = -1;
+    if (columns.size() == 3) {
+      int column = columns.get(2);
+      var literal =
+          column < input.getFieldCount() ? null : constants.get(column - input.getFieldCount());
+      if (literal == null || !literal.isNull()) {
+        var valueType = arguments.getTypeAt(columns.get(0));
+        var defaultType = arguments.getTypeAt(column);
+        var character = org.apache.flink.table.types.logical.LogicalTypeFamily.CHARACTER_STRING;
+        if (!(valueType.is(character) && defaultType.is(character))
+            && !valueType.copy(true).equals(defaultType.copy(true))) return null;
+        if (!call.getType().isNullable() && valueType.isNullable()) return null;
+        defaultColumn = column;
+      }
+    }
+    return OverAggregateMatcher.lagKind(
+        offset == null ? null : offset.getValueAs(Integer.class), offsetColumn, defaultColumn);
+  }
+
   private ExecNode<?> lowerOver(ExecNode<?> stock) throws IOException {
     var transformation = stockTransformations.get(stock.getId());
     if (!(transformation instanceof OneInputTransformation)) return stock;
@@ -2133,6 +2170,10 @@ final class StockCompiledPlanLowering {
     }
     var calls = declaration.calls();
     if (calls.isEmpty()) return stock;
+    // Released Flink 1.18 cannot create unfiltered RANK/DENSE_RANK OVER accumulators.
+    boolean ranking =
+        calls.stream().allMatch(call -> call.getAggregation().getKind() == SqlKind.ROW_NUMBER);
+    if (ranking && (bounded || !keepStockConnectors)) return stock;
     boolean countStar =
         calls.stream()
             .anyMatch(
@@ -2151,20 +2192,30 @@ final class StockCompiledPlanLowering {
     int[] kinds = new int[calls.size()],
         columns = new int[calls.size()],
         types = new int[calls.size()];
+    boolean[] frameDerived = new boolean[calls.size()];
     for (int i = 0; i < calls.size(); i++) {
       var call = calls.get(i);
       if (call.isDistinct()
-              && (bounded
-                  || !processing
-                  || retention > 0
+              && ((bounded
+                      ? !keepStockConnectors
+                      : !keepStockConnectors && (!processing || retention > 0))
                   || call.getAggregation().getKind() != SqlKind.COUNT
                       && call.getAggregation().getKind() != SqlKind.SUM
                       && call.getAggregation().getKind() != SqlKind.SUM0
-                      && call.getAggregation().getKind() != SqlKind.AVG)
+                      && call.getAggregation().getKind() != SqlKind.AVG
+                      && (!keepStockConnectors
+                          || call.getAggregation().getKind() != SqlKind.MIN
+                              && call.getAggregation().getKind() != SqlKind.MAX))
           || call.isApproximate()
           || call.filterArg >= 0
           || !call.getCollation().getFieldCollations().isEmpty()
-          || call.getArgList().size() > 1) return stock;
+          || (call.getAggregation().getKind() != SqlKind.LAG && call.getArgList().size() > 1))
+        return stock;
+      if (ranking) {
+        if (call.isDistinct()) return stock;
+        kinds[i] = OverAggregateMatcher.windowFunctionKind(call.getAggregation().getKind());
+        continue;
+      }
       switch (call.getAggregation().getKind()) {
         case SUM:
           kinds[i] = 0;
@@ -2180,8 +2231,19 @@ final class StockCompiledPlanLowering {
           break;
         case MIN:
         case MAX:
-          if (bounded) return stock;
+          if (bounded && !keepStockConnectors) return stock;
           kinds[i] = call.getAggregation().getKind() == SqlKind.MIN ? 1 : 2;
+          break;
+        case FIRST_VALUE:
+        case LAST_VALUE:
+          if (!keepStockConnectors || call.isDistinct()) return stock;
+          kinds[i] = call.getAggregation().getKind() == SqlKind.FIRST_VALUE ? 5 : 6;
+          break;
+        case LAG:
+          if (!keepStockConnectors || bounded || call.isDistinct()) return stock;
+          Integer lag = stockLagKind(call, declaration, inputType, argumentType);
+          if (lag == null) return stock;
+          kinds[i] = lag;
           break;
         default:
           return stock;
@@ -2194,7 +2256,18 @@ final class StockCompiledPlanLowering {
       if (columns[i] < 0 || columns[i] >= argumentType.getFieldCount()) return stock;
       var type = argumentType.getTypeAt(columns[i]);
       if (call.isDistinct()) kinds[i] += 100;
-      if (!NativeOverAggExecNode.stockFoldValueType(kinds[i], type)) return stock;
+      frameDerived[i] =
+          bounded && kinds[i] == 103 && !NativeOverAggExecNode.stockArithmeticValueType(type);
+      if (frameDerived[i]) {
+        if (!tech.streamfusion.state.StockOverFoldStateContract.supportsExtremumType(type))
+          return stock;
+      } else if (!NativeOverAggExecNode.stockFoldValueType(kinds[i], type)) return stock;
+      if (bounded
+          && tech.streamfusion.state.StockBoundedOverStateContract.isDerivedSelection(
+              kinds[i] % 100)
+          && type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.CHAR)
+          && !tech.streamfusion.compat.RuntimeCompat.supportsCharOverValueSelection(
+              call.getAggregation().getKind().name(), true)) return stock;
       types[i] =
           WindowAggregateMatcher.windowValueTypeCode(
               planner.getTypeFactory().createFieldTypeFromLogicalType(type));
@@ -2210,9 +2283,22 @@ final class StockCompiledPlanLowering {
             bounded,
             true,
             true);
-    if (infos.getActualAggregateInfos().length != calls.size()
-        || Arrays.stream(infos.aggInfos()).anyMatch(info -> info.viewSpecs().length != 0))
-      return stock;
+    var actual = infos.getActualAggregateInfos();
+    if (actual.length != calls.size()) return stock;
+    var selectionViews =
+        new java.util.LinkedHashMap<
+            String, org.apache.flink.api.common.state.StateDescriptor.Type>();
+    for (int i = 0; i < actual.length; i++) {
+      for (var view : actual[i].viewSpecs()) {
+        if (!bounded
+            || !tech.streamfusion.state.StockBoundedOverStateContract.isDerivedSelection(
+                kinds[i] % 100)
+            || !(view instanceof org.apache.flink.table.runtime.dataview.MapViewSpec)
+            || selectionViews.putIfAbsent(
+                    view.getStateId(), org.apache.flink.api.common.state.StateDescriptor.Type.MAP)
+                != null) return stock;
+      }
+    }
     var generated =
         Arrays.stream(infos.getAccTypes())
             .map(org.apache.flink.table.types.DataType::getLogicalType)
@@ -2238,11 +2324,9 @@ final class StockCompiledPlanLowering {
     try {
       var distinctViews = new ArrayList<tech.streamfusion.state.StockOverDistinctView>();
       for (var distinct : infos.distinctInfos()) {
-        if (bounded
-            || !processing
-            || retention > 0
-            || distinct.excludeAcc()
-            || distinct.consumeRetraction()
+        if (distinct.excludeAcc()
+            || distinct.consumeRetraction() != bounded
+            || !keepStockConnectors && (!processing || retention > 0)
             || distinct.dataViewSpec().isEmpty()) return stock;
         int[] slots = new int[distinct.aggIndexes().size()];
         for (int index = 0; index < slots.length; index++) {
@@ -2253,6 +2337,16 @@ final class StockCompiledPlanLowering {
                   kinds[slots[index]])) return stock;
         }
         var view = distinct.dataViewSpec().get();
+        if (bounded) {
+          if (selectionViews.putIfAbsent(
+                      view.getStateId(), org.apache.flink.api.common.state.StateDescriptor.Type.MAP)
+                  != null
+              || selectionViews.putIfAbsent(
+                      view.getStateId() + "_null_state",
+                      org.apache.flink.api.common.state.StateDescriptor.Type.VALUE)
+                  != null) return stock;
+          continue;
+        }
         distinctViews.add(
             new tech.streamfusion.state.StockOverDistinctView(
                 view.getStateId(),
@@ -2289,49 +2383,28 @@ final class StockCompiledPlanLowering {
                       constants.get().type(),
                       constants.get().encodedValues(),
                       retention > 1,
-                      eventTimeVersion)
-              : processing
-                  ? new tech.streamfusion.state.StockOverProcessingRowsStateContract(
-                      serializer,
-                      keyType,
-                      inputType,
-                      RowType.of(generated),
-                      keys,
-                      frame.timeColumn(),
-                      kinds,
-                      widths,
-                      hiddenCount,
-                      constants.get().type(),
-                      constants.get().encodedValues(),
-                      offset + 1,
-                      retention > 1)
-                  : frame.rows()
-                      ? new tech.streamfusion.state.StockOverEventRowsStateContract(
-                          serializer,
-                          keyType,
-                          inputType,
-                          RowType.of(generated),
-                          keys,
-                          frame.timeColumn(),
-                          kinds,
-                          widths,
-                          hiddenCount,
-                          constants.get().type(),
-                          constants.get().encodedValues(),
-                          offset + 1,
-                          retention > 1)
-                      : new tech.streamfusion.state.StockOverRangeStateContract(
-                          serializer,
-                          keyType,
-                          inputType,
-                          RowType.of(generated),
-                          keys,
-                          frame.timeColumn(),
-                          kinds,
-                          widths,
-                          hiddenCount,
-                          constants.get().type(),
-                          constants.get().encodedValues());
+                      eventTimeVersion,
+                      distinctViews)
+              : new tech.streamfusion.state.StockBoundedOverStateContract(
+                  serializer,
+                  keyType,
+                  inputType,
+                  RowType.of(generated),
+                  keys,
+                  frame.timeColumn(),
+                  kinds,
+                  widths,
+                  hiddenCount,
+                  constants.get().type(),
+                  constants.get().encodedValues(),
+                  frame.rows() ? offset + 1 : 0,
+                  processing,
+                  !processing && frame.rows(),
+                  !frame.rows() || retention > 1,
+                  frameDerived);
+      if (contract instanceof tech.streamfusion.state.StockBoundedOverStateContract)
+        ((tech.streamfusion.state.StockBoundedOverStateContract) contract)
+            .withSelectionViews(selectionViews);
     } catch (IllegalArgumentException unsupported) {
       return stock;
     }
@@ -2347,8 +2420,8 @@ final class StockCompiledPlanLowering {
                 (RowType) stock.getOutputType(),
                 "NativeOverAggregate",
                 frame,
-                columns,
-                types,
+                ranking ? new int[0] : columns,
+                ranking ? new int[0] : types,
                 kinds,
                 FlinkKeyGroupUtils.stockKeyDescriptor(inputType, keys))
             .withStateMaxParallelism(maximum);
@@ -4306,12 +4379,25 @@ final class StockCompiledPlanLowering {
   }
 
   private ExecNode<?> lowerSource(StreamExecTableSourceScan stock) throws IOException {
-    if (keepStockConnectors) return stock;
+    org.apache.flink.api.connector.source.Source<?, ?, ?> released = null;
+    if (keepStockConnectors) {
+      if (!(stockTransformations.get(stock.getId())
+          instanceof org.apache.flink.streaming.api.transformations.SourceTransformation)) {
+        recordFallback(stock.getDescription() + ": no compatible FLIP-27 native reader");
+        return stock;
+      }
+      released =
+          ((org.apache.flink.streaming.api.transformations.SourceTransformation<?, ?, ?>)
+                  stockTransformations.get(stock.getId()))
+              .getSource();
+    }
     var spec =
-        reader
-            .forType(DynamicTableSourceSpec.class)
-            .<DynamicTableSourceSpec>readValue(
-                definitions.get(stock.getId()).path("scanTableSource"));
+        keepStockConnectors
+            ? stock.getTableSourceSpec()
+            : reader
+                .forType(DynamicTableSourceSpec.class)
+                .<DynamicTableSourceSpec>readValue(
+                    definitions.get(stock.getId()).path("scanTableSource"));
     RowType outputType = (RowType) stock.getOutputType();
     var builder = new RexBuilder(planner.getTypeFactory());
     var cluster =
@@ -4337,7 +4423,10 @@ final class StockCompiledPlanLowering {
     FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
     for (var extension :
         NativePlannerExtensions.load(planner.getFlinkContext().getClassLoader()).extensions()) {
-      var source = extension.lowerCompiledSource(scan, config);
+      var source =
+          released == null
+              ? extension.lowerCompiledSource(scan, config)
+              : extension.lowerCheckpointSource(scan, config, released);
       if (source == null) continue;
       source.setInputEdges(List.of());
       bindings.put(source, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
@@ -4347,6 +4436,8 @@ final class StockCompiledPlanLowering {
       connect(source, exit);
       return exit;
     }
+    if (keepStockConnectors)
+      recordFallback(stock.getDescription() + ": the released reader or projection is unbound");
     return stock;
   }
 

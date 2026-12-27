@@ -27,6 +27,20 @@ control the input order separately.
 
 ## Planning and canonical qualification
 
+### Flink 1.18 aligned checkpoint handoff
+
+The [aligned RocksDB handoff](../backends/canonical-state.md#flink-118-aligned-checkpoint-handoff)
+imports native LAG history, including variable offsets, from the released accumulator. The
+handoff restores ROW_NUMBER, running FIRST_VALUE and LAST_VALUE, and unbounded DISTINCT
+membership. For processing-time DISTINCT with TTL, it preserves the accumulator's expiry
+timestamp independently of its membership. It rebuilds bounded value selections and DISTINCT
+membership from the retained frame. A subsequent StreamFusion checkpoint retains this native
+OVER state. The bounded derived-state bridge is for the one-way checkpoint handoff.
+
+Standalone RANK and DENSE_RANK windows cannot initialize their accumulators in released Flink
+1.18. A Flink 1.18 checkpoint for those windows therefore cannot be produced. Filtered ranking
+queries that Flink lowers to Top-N use the [Top-N handoff](top-n.md).
+
 Ordinary relational planning and portable stock-plan lowering normalize partition columns,
 ascending time order, time-attribute kind and ROWS/RANGE bounds into the same immutable window
 specification. The adapters retain their released bound conventions: relational literals carry a

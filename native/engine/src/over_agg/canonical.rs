@@ -50,21 +50,54 @@ impl OverWindowAggregator {
         Ok(inner)
     }
 
+    fn canonical_fold_layout(
+        &self,
+    ) -> Result<(&[DataType], Vec<DataType>, Option<&RowConverter>), DataFusionError> {
+        match &self.inner {
+            OverInner::WindowFunctions(inner) => Ok((
+                &inner.key_types,
+                inner
+                    .kinds
+                    .iter()
+                    .flat_map(|&kind| WindowFnState::new(kind).state_types())
+                    .collect(),
+                inner.key_converter.as_ref(),
+            )),
+            _ => {
+                let inner = self.canonical_fold()?;
+                Ok((
+                    &inner.key_types,
+                    inner.state_types(),
+                    inner.key_converter.as_ref(),
+                ))
+            }
+        }
+    }
+
+    fn resident_fold_keys(&self) -> Box<dyn Iterator<Item = &ByteKey> + '_> {
+        match &self.inner {
+            OverInner::Aggregates(inner) => Box::new(inner.keys.keys()),
+            OverInner::WindowFunctions(inner) => Box::new(inner.keys.keys()),
+            OverInner::Bounded(_) => unreachable!("canonical fold layout validated"),
+        }
+    }
+
+    fn has_resident_fold(&self, key: &[u8]) -> bool {
+        match &self.inner {
+            OverInner::Aggregates(inner) => inner.keys.contains_key(key),
+            OverInner::WindowFunctions(inner) => inner.keys.contains_key(key),
+            OverInner::Bounded(_) => unreachable!("canonical fold layout validated"),
+        }
+    }
+
     fn fold_batch(
         &self,
         keys: &[&[u8]],
         states: &[Vec<ScalarValue>],
         stamps: Vec<i64>,
     ) -> Result<RecordBatch, DataFusionError> {
-        let inner = self.canonical_fold()?;
-        fold_batch(
-            &inner.key_types,
-            &inner.state_types(),
-            inner.key_converter.as_ref(),
-            keys,
-            states,
-            stamps,
-        )
+        let (key_types, types, converter) = self.canonical_fold_layout()?;
+        fold_batch(key_types, &types, converter, keys, states, stamps)
     }
 
     fn visit_canonical_folds(
@@ -72,10 +105,10 @@ impl OverWindowAggregator {
         mut accept: impl FnMut(RecordBatch) -> Result<(), DataFusionError>,
     ) -> Result<(), DataFusionError> {
         self.ensure_canonical_ready()?;
-        let inner = self.canonical_fold()?;
+        self.canonical_fold_layout()?;
         #[cfg(feature = "rocksdb-state")]
         if let Some(store) = &self.store {
-            if !inner.keys.is_empty() {
+            if self.resident_fold_keys().next().is_some() {
                 return Err(invalid("persistent operator has undrained resident folds"));
             }
             return store.visit_folds(CHUNK_ROWS, |chunk| {
@@ -91,12 +124,12 @@ impl OverWindowAggregator {
         let mut keys = Vec::with_capacity(CHUNK_ROWS);
         let mut states = Vec::with_capacity(CHUNK_ROWS);
         let mut stamps = Vec::with_capacity(CHUNK_ROWS);
-        for (key, values) in &inner.keys {
+        for key in self.resident_fold_keys() {
             if self.independent_distinct_ttl() && !self.last_write_ms.contains_key(key) {
                 continue;
             }
             keys.push(key.0.as_ref());
-            states.push(values.iter().flat_map(OverAggState::state).collect());
+            states.push(self.inner.export_key(&key.0));
             stamps.push(self.fold_stamp(&key.0));
             if keys.len() == CHUNK_ROWS {
                 accept(self.fold_batch(&keys, &states, std::mem::take(&mut stamps))?)?;
@@ -132,8 +165,7 @@ impl OverWindowAggregator {
             &self.key_timestamp_precisions,
         )?;
         let batch = &batch;
-        let inner = self.canonical_fold()?;
-        let types = inner.state_types();
+        let (expected_keys, types, _) = self.canonical_fold_layout()?;
         let arity = self.key_columns.len();
         if batch.num_columns() != arity + types.len() + 1 {
             return Err(invalid("unexpected fold schema arity"));
@@ -157,30 +189,32 @@ impl OverWindowAggregator {
             return Err(invalid("NULL retention stamp"));
         }
         let mut offset = arity;
-        for (&kind, value_type) in inner.kinds.iter().zip(&inner.value_types) {
-            let state = OverAggState::new(kind, value_type);
-            if matches!(
-                &state.agg,
-                RunningAgg::Count(_)
-                    | RunningAgg::AvgInt { .. }
-                    | RunningAgg::AvgFloat { .. }
-                    | RunningAgg::ZeroSumF32(_)
-                    | RunningAgg::ZeroSumF64(_)
-                    | RunningAgg::ZeroSumInt { .. }
-            ) && batch.column(offset).null_count() != 0
-            {
-                return Err(invalid("NULL in a required raw accumulator"));
+        if let OverInner::Aggregates(inner) = &self.inner {
+            for (&kind, value_type) in inner.kinds.iter().zip(&inner.value_types) {
+                let state = OverAggState::new(kind, value_type);
+                if matches!(
+                    &state.agg,
+                    RunningAgg::Count(_)
+                        | RunningAgg::AvgInt { .. }
+                        | RunningAgg::AvgFloat { .. }
+                        | RunningAgg::ZeroSumF32(_)
+                        | RunningAgg::ZeroSumF64(_)
+                        | RunningAgg::ZeroSumInt { .. }
+                ) && batch.column(offset).null_count() != 0
+                {
+                    return Err(invalid("NULL in a required raw accumulator"));
+                }
+                if state.has_count_state() && batch.column(offset + 1).null_count() != 0 {
+                    return Err(invalid("NULL aggregate count"));
+                }
+                offset += state.state_types().len();
             }
-            if state.has_count_state() && batch.column(offset + 1).null_count() != 0 {
-                return Err(invalid("NULL aggregate count"));
-            }
-            offset += state.state_types().len();
         }
         let arrays = (0..arity)
             .map(|index| batch.column(index))
             .collect::<Vec<_>>();
         let key_types = key_types(&arrays);
-        if !inner.key_types.is_empty() && inner.key_types != key_types {
+        if !expected_keys.is_empty() && expected_keys != key_types {
             return Err(invalid("partition key type changed"));
         }
         let mut converter = Some(RowConverter::new(if key_types.is_empty() {
@@ -193,7 +227,7 @@ impl OverWindowAggregator {
         let mut states = Vec::with_capacity(batch.num_rows());
         for row in 0..batch.num_rows() {
             let key = encoded.row(row).data();
-            if !seen.insert(key.to_vec()) || inner.keys.contains_key(key) {
+            if !seen.insert(key.to_vec()) || self.has_resident_fold(key) {
                 return Err(invalid("duplicate retained partition"));
             }
             states.push(
@@ -279,18 +313,14 @@ impl OverWindowAggregator {
         key_types: &[DataType],
     ) {
         self.inner.seed_key_codec(key_types);
-        let OverInner::Aggregates(inner) = &mut self.inner else {
-            unreachable!()
-        };
         for (row, scalars) in states.iter().enumerate() {
-            let mut offset = 0;
-            for state in inner.states(keys.row(row).data()) {
-                let count = state.state_types().len();
-                state.restore_state(&scalars[offset..offset + count]);
-                offset += count;
-            }
+            self.inner.seed_key(keys.row(row).data(), scalars);
         }
-        inner.recompute_bytes();
+        match &mut self.inner {
+            OverInner::Aggregates(inner) => inner.recompute_bytes(),
+            OverInner::WindowFunctions(inner) => inner.recompute_bytes(),
+            OverInner::Bounded(_) => unreachable!("canonical fold layout validated"),
+        }
     }
 }
 
@@ -372,16 +402,15 @@ pub extern "system" fn Java_tech_streamfusion_Native_captureOverFoldCanonicalSna
         let owner = unsafe { &*(handle as *const OverWindowAggregator) };
         let result = (|| {
             owner.ensure_canonical_ready()?;
-            let inner = owner.canonical_fold()?;
-            if !inner.keys.is_empty() {
+            let (key_types, types, _) = owner.canonical_fold_layout()?;
+            if owner.resident_fold_keys().next().is_some() {
                 return Err(invalid("persistent operator has undrained resident folds"));
             }
             let store = owner
                 .store
                 .as_ref()
                 .ok_or_else(|| invalid("MVCC capture requires RocksDB state"))?;
-            let keys = inner.key_types.clone();
-            let types = inner.state_types();
+            let keys = key_types.to_vec();
             let converter = RowConverter::new(
                 keys.iter()
                     .map(|data_type| SortField::new(data_type.clone()))

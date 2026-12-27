@@ -84,12 +84,18 @@ final class MaxComputeArrowBuffers {
     private final Schema projection;
     private final Set<String> systemColumns;
     private final int[] positions;
+    private final boolean allowUnprojectedData;
     private flink.connector.odps.org.apache.arrow.vector.types.pojo.Schema wireSchema;
     private Schema outputSchema;
 
     ImportPlan(Schema projection, Set<String> systemColumns) {
+      this(projection, systemColumns, false);
+    }
+
+    ImportPlan(Schema projection, Set<String> systemColumns, boolean allowUnprojectedData) {
       this.projection = projection;
       this.systemColumns = Set.copyOf(systemColumns);
+      this.allowUnprojectedData = allowUnprojectedData;
       positions = new int[projection.getFields().size()];
     }
 
@@ -131,7 +137,7 @@ final class MaxComputeArrowBuffers {
         fields.add(readLayout(actual.getFields().get(positions[i]), expected));
       }
       for (Field field : actual.getFields()) {
-        if (!selected.contains(field.getName())) {
+        if (!allowUnprojectedData && !selected.contains(field.getName())) {
           throw new IOException(
               "MaxCompute returned a field outside the requested projection: " + field.getName());
         }

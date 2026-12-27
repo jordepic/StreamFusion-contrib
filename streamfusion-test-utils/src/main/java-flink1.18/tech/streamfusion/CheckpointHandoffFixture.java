@@ -43,6 +43,16 @@ public final class CheckpointHandoffFixture implements AutoCloseable {
   public JobClient submit(
       String query, Consumer<StreamTableEnvironment> catalog, String checkpoint, boolean nativeRun)
       throws Exception {
+    return submit(query, catalog, checkpoint, nativeRun, new String[0]);
+  }
+
+  public JobClient submit(
+      String query,
+      Consumer<StreamTableEnvironment> catalog,
+      String checkpoint,
+      boolean nativeRun,
+      String... accelerated)
+      throws Exception {
     var config = new Configuration(configuration);
     if (checkpoint != null) {
       config.setString("execution.savepoint.path", checkpoint);
@@ -68,8 +78,17 @@ public final class CheckpointHandoffFixture implements AutoCloseable {
       var decision = planner.getClass().getDeclaredField("checkpointHandoffDecision");
       decision.setAccessible(true);
       String explanation = String.valueOf(decision.get(planner));
-      if (!explanation.contains("Accelerated operators:"))
+      String installed =
+          explanation
+              .lines()
+              .filter(line -> line.startsWith("Accelerated operators:"))
+              .findFirst()
+              .orElse("");
+      if (installed.isEmpty()
+          || java.util.Arrays.stream(accelerated)
+              .anyMatch(operator -> !installed.contains("(" + operator + ")"))) {
         throw new AssertionError(explanation + "\n" + deployment(job).getJsonPlan());
+      }
     }
     return job;
   }

@@ -28,12 +28,14 @@ import tech.streamfusion.operator.BucketedArrowBatch;
  * checkpointing, commit preparation, compaction, and the per-checkpoint refresh of writer options
  * (Paimon's {@code sink.writer-refresh-detectors}) stay Paimon's.
  */
-public final class NativePaimonWriteOperator extends TableWriteOperator<BucketedArrowBatch> {
+public final class NativePaimonWriteOperator<IN> extends TableWriteOperator<IN> {
 
   private final int partitionArity;
   private final boolean stateless;
   private final boolean postpone;
   private final RowType rowType;
+
+  private transient org.apache.paimon.table.sink.RowKeyExtractor checkpointKeys;
 
   private NativePaimonWriteOperator(
       StreamOperatorParameters<Committable> parameters,
@@ -83,30 +85,73 @@ public final class NativePaimonWriteOperator extends TableWriteOperator<Bucketed
   }
 
   @Override
-  public void processElement(StreamRecord<BucketedArrowBatch> element) throws Exception {
-    BucketedArrowBatch batch = element.getValue();
-    BinaryRow partition = PaimonPartitions.fromBytes(batch.partition(), partitionArity);
-    if (write instanceof NativeKeyValueSinkWrite) {
-      ((NativeKeyValueSinkWrite) write)
-          .writeBundle(
-              partition, postpone ? BucketMode.POSTPONE_BUCKET : batch.bucket(), batch.root());
+  public void processElement(StreamRecord<IN> element) throws Exception {
+    Object input = element.getValue();
+    if (input instanceof BucketedArrowBatch) {
+      var batch = (BucketedArrowBatch) input;
+      writeBatch(
+          PaimonPartitions.fromBytes(batch.partition(), partitionArity),
+          batch.bucket(),
+          batch.root());
       return;
     }
-    writeAppendBundle(write, partition, batch, rowType);
+    if (checkpointKeys == null) checkpointKeys = table.createRowKeyExtractor();
+    org.apache.paimon.data.InternalRow row;
+    Integer assigned = null;
+    if (input instanceof org.apache.flink.api.java.tuple.Tuple2) {
+      var routed = (org.apache.flink.api.java.tuple.Tuple2<?, ?>) input;
+      row = (org.apache.paimon.data.InternalRow) routed.f0;
+      assigned = (Integer) routed.f1;
+    } else {
+      row = (org.apache.paimon.data.InternalRow) input;
+    }
+    checkpointKeys.setRecord(row);
+    try {
+      var partition = checkpointKeys.partition();
+      int bucket = assigned == null ? checkpointKeys.bucket() : assigned;
+      var root =
+          tech.streamfusion.operator.RowDataArrowConverter.write(
+              List.of(new org.apache.paimon.flink.FlinkRowData(row)),
+              rowType,
+              tech.streamfusion.operator.NativeAllocator.SHARED,
+              true);
+      writeBatch(partition, bucket, root);
+    } finally {
+      checkpointKeys.setRecord(null);
+    }
+  }
+
+  private void writeBatch(BinaryRow partition, int bucket, VectorSchemaRoot root) throws Exception {
+    if (write instanceof NativeKeyValueSinkWrite) {
+      ((NativeKeyValueSinkWrite) write)
+          .writeBundle(partition, postpone ? BucketMode.POSTPONE_BUCKET : bucket, root);
+      return;
+    }
+    writeAppendBundle(write, partition, bucket, root, rowType);
   }
 
   static void writeAppendBundle(
       StoreSinkWrite write, BinaryRow partition, BucketedArrowBatch batch, RowType rowType)
       throws Exception {
-    VectorSchemaRoot payload = appendPayload(batch.root());
+    writeAppendBundle(write, partition, batch.bucket(), batch.root(), rowType);
+  }
+
+  static void writeAppendBundle(
+      StoreSinkWrite write,
+      BinaryRow partition,
+      int bucket,
+      VectorSchemaRoot batch,
+      RowType rowType)
+      throws Exception {
+    VectorSchemaRoot payload = appendPayload(batch);
     if (write instanceof NativeAppendSinkWrite) {
-      ((NativeAppendSinkWrite) write).writeBundle(partition, batch.bucket(), payload);
+      ((NativeAppendSinkWrite) write).writeBundle(partition, bucket, payload);
       return;
     }
     try (VectorSchemaRoot root = payload) {
       ((StoreSinkWriteImpl) write)
           .getWrite()
-          .writeBundle(partition, batch.bucket(), new ArrowBatchBundle(root, rowType));
+          .writeBundle(partition, bucket, new ArrowBatchBundle(root, rowType));
     }
   }
 
@@ -148,6 +193,46 @@ public final class NativePaimonWriteOperator extends TableWriteOperator<Bucketed
    * Operator factory installed by the native Paimon sinks in place of Paimon's row-fed one. A
    * bucket-unaware writer never conflicts with another, so like Paimon's own it keeps no state.
    */
+  static org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> checkpointFactory(
+      FileStoreTable table,
+      StoreSinkWrite.Provider provider,
+      String commitUser,
+      boolean stateless,
+      boolean coordinated) {
+    if (coordinated) {
+      return new TableWriteOperator.CoordinatedFactory<Object>(table, provider, commitUser) {
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T extends TableWriteOperator<Object>> T createStreamOperatorImpl(
+            StreamOperatorParameters<Committable> parameters) {
+          return (T)
+              new NativePaimonWriteOperator<Object>(
+                  parameters, table, provider, commitUser, stateless);
+        }
+
+        @Override
+        public Class<? extends StreamOperator> getStreamOperatorClass(ClassLoader loader) {
+          return NativePaimonWriteOperator.class;
+        }
+      };
+    }
+    return new TableWriteOperator.Factory<Object>(table, provider, commitUser) {
+      @Override
+      @SuppressWarnings("unchecked")
+      public <T extends StreamOperator<Committable>> T createStreamOperator(
+          StreamOperatorParameters<Committable> parameters) {
+        return (T)
+            new NativePaimonWriteOperator<Object>(
+                parameters, table, provider, commitUser, stateless);
+      }
+
+      @Override
+      public Class<? extends StreamOperator> getStreamOperatorClass(ClassLoader loader) {
+        return NativePaimonWriteOperator.class;
+      }
+    };
+  }
+
   public static final class Factory extends TableWriteOperator.Factory<BucketedArrowBatch> {
     private final boolean stateless;
 
@@ -165,7 +250,7 @@ public final class NativePaimonWriteOperator extends TableWriteOperator<Bucketed
     public <T extends StreamOperator<Committable>> T createStreamOperator(
         StreamOperatorParameters<Committable> parameters) {
       return (T)
-          new NativePaimonWriteOperator(
+          new NativePaimonWriteOperator<BucketedArrowBatch>(
               parameters, table, storeSinkWriteProvider, initialCommitUser, stateless);
     }
 
@@ -190,7 +275,7 @@ public final class NativePaimonWriteOperator extends TableWriteOperator<Bucketed
     public <T extends TableWriteOperator<BucketedArrowBatch>> T createStreamOperatorImpl(
         StreamOperatorParameters<Committable> parameters) {
       return (T)
-          new NativePaimonWriteOperator(
+          new NativePaimonWriteOperator<BucketedArrowBatch>(
               parameters, table, storeSinkWriteProvider, initialCommitUser, false);
     }
 

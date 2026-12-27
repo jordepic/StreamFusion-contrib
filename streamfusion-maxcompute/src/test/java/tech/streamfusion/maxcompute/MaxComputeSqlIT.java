@@ -223,7 +223,9 @@ class MaxComputeSqlIT {
         sql(odps, "CREATE TABLE " + target + schema);
         sql(odps, "INSERT INTO " + target + " PARTITION(ds='a') VALUES (17,1),(99,10)");
         sql(odps, "INSERT INTO " + target + " PARTITION(ds='b') VALUES (99,20)");
-        sql(odps, "INSERT INTO " + target + " PARTITION(ds='" + thirdPartition + "') VALUES (99,30)");
+        sql(
+            odps,
+            "INSERT INTO " + target + " PARTITION(ds='" + thirdPartition + "') VALUES (99,30)");
         try (var fixture = new MaxComputeBoundedChangeReadFixture(endpoint, source, changes)) {
           var tables = createSqlTables(false, nativeRun);
           tables.getConfig().set("table.exec.resource.default-parallelism", "2");
@@ -305,10 +307,14 @@ class MaxComputeSqlIT {
               "CREATE TABLE src(id BIGINT NOT NULL,ds " + type + ") WITH ("
                   + options(endpoint, source) + ",'scan.mode'='bounded')");
           tables.executeSql(
-              "CREATE TABLE dst(id BIGINT NOT NULL,ds " + type
+              "CREATE TABLE dst(id BIGINT NOT NULL,ds "
+                  + type
                   + (upsert ? ",PRIMARY KEY(id) NOT ENFORCED" : "")
-                  + ") PARTITIONED BY(ds) WITH (" + options(fixture.endpoint(), endpoint, target)
-                  + ",'sink.coordinator.enable'='true','sink.partition.default-value'='" + fallback + "',"
+                  + ") PARTITIONED BY(ds) WITH ("
+                  + options(fixture.endpoint(), endpoint, target)
+                  + ",'sink.coordinator.enable'='true','sink.partition.default-value'='"
+                  + fallback
+                  + "',"
                   + (upsert
                       ? "'sink.operation'='upsert','sink.parallelism'='1'"
                       : "'insert.arrow-writer.enable'='true','sink.group-partition.enable'='true'")
@@ -539,7 +545,9 @@ class MaxComputeSqlIT {
               "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
                   + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
                   + options(storage.endpoint(), source)
-                  + "," + startup + ",'scan.incremental.mode'='cdc','continuousDiscoveryInterval'='30 s')");
+                  + ","
+                  + startup
+                  + ",'scan.incremental.mode'='cdc','continuousDiscoveryInterval'='30 s')");
           String query = "SELECT id,quantity+1 FROM src WHERE ds='west'";
           String plan = tables.explainSql(query);
           assertEquals(nativeRun, plan.contains("NativeMaxComputeSource"), plan);
@@ -708,7 +716,8 @@ class MaxComputeSqlIT {
         assertEquals(2, sessions.size());
         for (int index = 0; index < sessions.size(); index++) {
           var request = sessions.get(index).request;
-          assertEquals("[\"id\",\"quantity\"]", request.getAsJsonArray("RequiredDataColumns").toString());
+          assertEquals(
+              "[\"id\",\"quantity\"]", request.getAsJsonArray("RequiredDataColumns").toString());
           var partitions = request.getAsJsonArray("RequiredPartitions");
           assertEquals(1, partitions.size());
           assertEquals("west", new PartitionSpec(partitions.get(0).getAsString()).get("ds"));
@@ -725,18 +734,22 @@ class MaxComputeSqlIT {
 
   @ParameterizedTest
   @CsvSource({
-    "true,false,false,false",
-    "false,true,false,false",
-    "true,true,true,false",
-    "false,false,true,false",
-    "true,true,false,true",
-    "false,true,true,true"
+    "true,false,false,false,false,false",
+    "false,true,false,false,false,false",
+    "true,true,true,false,false,false",
+    "false,false,true,false,false,false",
+    "true,true,false,true,false,false",
+    "false,true,true,true,false,false",
+    "true,true,true,false,true,false",
+    "false,true,false,false,false,true"
   })
   void stockSourceAndUpsertSinkContinueAcrossAlignedCheckpointHandoff(
       boolean incremental,
       boolean partitioned,
       boolean cdc,
       boolean storageApi,
+      boolean cached,
+      boolean rowCount,
       @TempDir Path checkpoints)
       throws Exception {
     String endpoint = endpoint();
@@ -792,39 +805,70 @@ class MaxComputeSqlIT {
                       + "'"
                       // This fixture sends one result per phase and waits for its wire write.
                       + (storageApi ? ",'insert.arrow-writer.batch-size'='1'" : "")
+                      + (cached ? upsertSpillOptions(checkpoints.resolve("spill"), 3) : "")
                       + ")");
             };
         String query =
             "INSERT INTO dst"
                 + (partitioned ? " PARTITION(ds='out')" : "")
-                + " SELECT MOD(id,CAST(16 AS BIGINT)), "
-                + (storageApi ? "CAST(SUM(quantity) AS STRING)" : "SUM(quantity)")
-                + " FROM src WHERE ds='west'"
-                + " GROUP BY MOD(id,CAST(16 AS BIGINT))";
+                + (rowCount
+                    ? " SELECT CAST(1 AS BIGINT), COUNT(*) FROM src WHERE ds='west'"
+                    : " SELECT MOD(id,CAST(16 AS BIGINT)), "
+                        + (storageApi ? "CAST(SUM(quantity) AS STRING)" : "SUM(quantity)")
+                        + " FROM src WHERE ds='west' GROUP BY MOD(id,CAST(16 AS BIGINT))");
         // Give the unmodified stock job an idle first scan. The next scan discovers the prefix.
         storage.publishFirstVersionAfterInitialProbe();
         var stock = fixture.submit(query, catalog, null, false);
-        awaitHandoffRows(odps, endpoint, target, partition, writer, stock, storage, 11, "1:10");
+        awaitHandoffRows(
+            odps,
+            endpoint,
+            target,
+            partition,
+            writer,
+            stock,
+            storage,
+            11,
+            rowCount ? "1:1" : "1:10");
         var vertices = fixture.vertices(stock);
         var stockCheckpoint = fixture.checkpoint(stock);
         fixture.cancelAndWait(stock);
         long stockReads = handoffReads(storage, 11);
+        var accelerated =
+            storageApi
+                ? new String[] {"MaxComputeArrowSource", "MaxComputeArrowSink"}
+                : new String[] {"MaxComputeArrowSource", "NativeMaxComputeTunnelUpsert"};
 
         storage.publishNextVersion();
-        var nativeJob = fixture.submit(query, catalog, stockCheckpoint, true);
+        var nativeJob = fixture.submit(query, catalog, stockCheckpoint, true, accelerated);
         assertEquals(vertices, fixture.vertices(nativeJob));
         awaitHandoffRows(
-            odps, endpoint, target, partition, writer, nativeJob, storage, 12, cdc ? "1:20" : "1:30");
+            odps,
+            endpoint,
+            target,
+            partition,
+            writer,
+            nativeJob,
+            storage,
+            12,
+            rowCount ? "1:2" : cdc ? "1:20" : "1:30");
         var nativeCheckpoint = fixture.checkpoint(nativeJob);
         fixture.cancelAndWait(nativeJob);
         assertEquals(stockReads, handoffReads(storage, 11), storage.dataRequests.toString());
         long nativeReads = handoffReads(storage, 12);
 
         storage.publishThirdVersion();
-        var resumed = fixture.submit(query, catalog, nativeCheckpoint, true);
+        var resumed = fixture.submit(query, catalog, nativeCheckpoint, true, accelerated);
         assertEquals(vertices, fixture.vertices(resumed));
         awaitHandoffRows(
-            odps, endpoint, target, partition, writer, resumed, storage, 13, cdc ? "1:30" : "1:60");
+            odps,
+            endpoint,
+            target,
+            partition,
+            writer,
+            resumed,
+            storage,
+            13,
+            rowCount ? "1:3" : cdc ? "1:30" : "1:60");
         fixture.cancelAndWait(resumed);
         assertEquals(stockReads, handoffReads(storage, 11), storage.dataRequests.toString());
         assertEquals(nativeReads, handoffReads(storage, 12), storage.dataRequests.toString());
@@ -835,9 +879,10 @@ class MaxComputeSqlIT {
     }
   }
 
-  @Test
-  void stockStorageAppendSinkContinuesAcrossAlignedCheckpointHandoff(@TempDir Path checkpoints)
-      throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void stockStorageAppendSinkContinuesAcrossAlignedCheckpointHandoff(
+      boolean tunnel, @TempDir Path checkpoints) throws Exception {
     String endpoint = endpoint();
     var odps = client(endpoint);
     String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -855,16 +900,20 @@ class MaxComputeSqlIT {
             tables.executeSql(
                 "CREATE TABLE dst(id BIGINT,ds STRING) PARTITIONED BY(ds) WITH ("
                     + options(endpoint, target)
-                    + ",'sink.coordinator.enable'='false')");
+                    + ",'sink.coordinator.enable'='"
+                    + tunnel
+                    + "')");
           };
-      String query = "INSERT INTO dst PARTITION(ds='out') SELECT id + 1 FROM src";
+      String query =
+          "INSERT INTO dst PARTITION(ds='out') SELECT " + (tunnel ? "id" : "id + 1") + " FROM src";
       var stock = fixture.submit(query, catalog, null, false);
       var vertices = fixture.vertices(stock);
       var stockCheckpoint = appendCheckpoint(fixture, odps, endpoint, target, stock, 2);
       stock.cancel().get(30, TimeUnit.SECONDS);
       int stockCount = readback(odps, endpoint, target, "out").size();
 
-      var nativeJob = fixture.submit(query, catalog, stockCheckpoint, true);
+      String writer = tunnel ? "NativeMaxComputeTunnelWriter" : "MaxComputeArrowSink";
+      var nativeJob = fixture.submit(query, catalog, stockCheckpoint, true, writer);
       assertEquals(vertices, fixture.vertices(nativeJob));
       var nativeCheckpoint =
           appendCheckpoint(fixture, odps, endpoint, target, nativeJob, stockCount + 2);
@@ -879,11 +928,12 @@ class MaxComputeSqlIT {
                 tables.getConfig().set("execution.checkpointing.interval", "250 ms");
               },
               nativeCheckpoint,
-              true);
+              true,
+              writer);
       assertEquals(vertices, fixture.vertices(resumed));
       resumed.getJobExecutionResult().get(55, TimeUnit.SECONDS);
       var expected =
-          java.util.stream.LongStream.rangeClosed(1, 40)
+          java.util.stream.LongStream.range(tunnel ? 0 : 1, tunnel ? 40 : 41)
               .boxed()
               .collect(java.util.stream.Collectors.toList());
       assertTrue(nativeCount > stockCount);
@@ -973,8 +1023,10 @@ class MaxComputeSqlIT {
       runtime.setParallelism(1);
       var tables = StreamTableEnvironment.create(runtime);
       if (nativeRun) NativePlanner.install(tables);
-      tables.executeSql("CREATE TABLE src(id BIGINT,quantity BIGINT) WITH (" + options(endpoint, source)
-          + ",'scan.mode'='from-snapshot','scan.snapshot-version'='10','scan.incremental.mode'='append')");
+      tables.executeSql(
+          "CREATE TABLE src(id BIGINT,quantity BIGINT) WITH ("
+              + options(endpoint, source)
+              + ",'scan.mode'='from-snapshot','scan.snapshot-version'='10','scan.incremental.mode'='append')");
       String query = "SELECT id,quantity+1 FROM src";
       String plan = tables.explainSql(query);
       assertEquals(nativeRun, plan.contains("NativeMaxComputeSource"), plan);
@@ -1186,7 +1238,8 @@ class MaxComputeSqlIT {
           assertEquals(4, storage.sessions.size());
           assertEquals(4, storage.dataRequests.size());
           for (var session : storage.sessions) {
-            assertEquals("[\"id\",\"quantity\"]", session.getAsJsonArray("RequiredDataColumns").toString());
+            assertEquals(
+                "[\"id\",\"quantity\"]", session.getAsJsonArray("RequiredDataColumns").toString());
             var partitions = session.getAsJsonArray("RequiredPartitions");
             assertEquals(1, partitions.size());
             assertEquals("west", new PartitionSpec(partitions.get(0).getAsString()).get("ds"));
@@ -1195,7 +1248,8 @@ class MaxComputeSqlIT {
             if (timestamps) {
               assertEquals(startTimestamp, request.get("StartTimeStamp").getAsString());
               assertEquals(endTimestamp, request.get("EndTimeStamp").getAsString());
-              assertFalse(request.has("StartVersion") || request.has("EndVersion"), request::toString);
+              assertFalse(
+                  request.has("StartVersion") || request.has("EndVersion"), request::toString);
             } else {
               assertEquals(10, request.get("StartVersion").getAsInt());
               assertEquals(11, request.get("EndVersion").getAsInt());
@@ -1253,7 +1307,8 @@ class MaxComputeSqlIT {
               assertThrows(Exception.class, () -> tables.executeSql(raw).await(30, TimeUnit.SECONDS));
           assertTrue(ExceptionUtils.findThrowable(failure, UnsupportedOperationException.class)
               .isPresent(), failure.toString());
-          assertEquals(List.of(), readback(odps, endpoint, base + "_" + nativeRun + "_raw_changes"));
+          assertEquals(
+              List.of(), readback(odps, endpoint, base + "_" + nativeRun + "_raw_changes"));
 
           String projected = "INSERT INTO projected_changes SELECT id,quantity+1 FROM src";
           assertOdpsOperators(tables, projected, nativeRun);
@@ -1350,10 +1405,12 @@ class MaxComputeSqlIT {
         assertTrue(windows.size() >= 3);
         for (int index = 0; index < windows.size(); index++) {
           var window = windows.get(index);
-          assertEquals("[\"id\",\"quantity\"]", window.getAsJsonArray("RequiredDataColumns").toString());
+          assertEquals(
+              "[\"id\",\"quantity\"]", window.getAsJsonArray("RequiredDataColumns").toString());
           var partition = window.getAsJsonArray("RequiredPartitions");
           assertEquals(1, partition.size());
-          assertEquals(index == 0 ? "a" : "b", new PartitionSpec(partition.get(0).getAsString()).get("ds"));
+          assertEquals(
+              index == 0 ? "a" : "b", new PartitionSpec(partition.get(0).getAsString()).get("ds"));
           var options = window.getAsJsonObject("IncrementalReadOptions");
           assertEquals(index < 2 ? 10 : 12, options.get("StartVersion").getAsInt());
           assertEquals(Math.min(11 + index, 13), options.get("EndVersion").getAsInt());
@@ -1411,7 +1468,8 @@ class MaxComputeSqlIT {
         assertEquals(2, storage.sessions.size());
         for (var session : storage.sessions) {
           assertEquals("[\"quantity\"]", session.getAsJsonArray("RequiredDataColumns").toString());
-          assertEquals("Bucket", session.getAsJsonObject("SplitOptions").get("SplitMode").getAsString());
+          assertEquals(
+              "Bucket", session.getAsJsonObject("SplitOptions").get("SplitMode").getAsString());
           var partitions = session.getAsJsonArray("RequiredPartitions");
           assertEquals(1, partitions.size());
           assertEquals("west", new PartitionSpec(partitions.get(0).getAsString()).get("ds"));
@@ -1829,7 +1887,8 @@ class MaxComputeSqlIT {
                   assertThrows(
                       IllegalArgumentException.class,
                       () -> tables.explainSql("INSERT INTO mismatched_dst VALUES ('1')"));
-              assertTrue(mismatch.getMessage().contains("Field types mismatch"), mismatch::toString);
+              assertTrue(
+                  mismatch.getMessage().contains("Field types mismatch"), mismatch::toString);
             });
       }
       assertEquals(List.of(), readback(odps, endpoint, target));
@@ -1859,7 +1918,9 @@ class MaxComputeSqlIT {
       String keyedDdl = "(id BIGINT NOT NULL,v STRING,ds STRING,PRIMARY KEY(id) NOT ENFORCED)"
           + " PARTITIONED BY(ds) WITH (" + options(endpoint, keyed) + ",'sink.operation'='upsert'";
       tables.executeSql(
-          "CREATE TABLE staged" + keyedDdl + ",'sink.coordinator.enable'='true','sink.parallelism'='1')");
+          "CREATE TABLE staged"
+              + keyedDdl
+              + ",'sink.coordinator.enable'='true','sink.parallelism'='1')");
       String staged = "INSERT INTO staged";
       String values = " PARTITION(ds='a') VALUES (1,'value')";
       String arrow = tables.explainSql(staged + values);
@@ -1929,10 +1990,12 @@ class MaxComputeSqlIT {
             String nullKey = "INSERT INTO dst SELECT id,v,ds FROM src WHERE ds IS NULL";
             var failure = assertThrows(Exception.class,
                 () -> tables.executeSql(nullKey).await(45, TimeUnit.SECONDS));
-            assertTrue(nativeRun
-                ? ExceptionUtils.findThrowableWithMessage(failure, "string default to integer partition ds")
-                    .isPresent()
-                : ExceptionUtils.findThrowable(failure, ClassCastException.class).isPresent(),
+            assertTrue(
+                nativeRun
+                    ? ExceptionUtils.findThrowableWithMessage(
+                            failure, "string default to integer partition ds")
+                        .isPresent()
+                    : ExceptionUtils.findThrowable(failure, ClassCastException.class).isPresent(),
                 failure.toString());
             assertTrue(storage.mutations.isEmpty(), "A NULL integer partition reached Storage");
           }
@@ -2087,16 +2150,19 @@ class MaxComputeSqlIT {
           if (streaming) NativePlanner.install(tables);
           tables.executeSql("CREATE TABLE src(id BIGINT NOT NULL,v STRING,ds STRING) WITH ("
               + options(endpoint, source) + ",'scan.mode'='bounded')");
-          tables.executeSql("CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,"
-              + "PRIMARY KEY(id,ds) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
-              + options(storage.endpoint(), target)
-              + ",'sink.coordinator.enable'='false','sink.operation'='upsert','sink.parallelism'='2')");
+          tables.executeSql(
+              "CREATE TABLE dst(id BIGINT NOT NULL,v STRING,ds STRING,"
+                  + "PRIMARY KEY(id,ds) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+                  + options(storage.endpoint(), target)
+                  + ",'sink.coordinator.enable'='false','sink.operation'='upsert','sink.parallelism'='2')");
           String write = "INSERT INTO dst SELECT id,v,ds FROM src";
           assertOdpsOperators(tables, write, true);
           tables.executeSql(write).await(45, TimeUnit.SECONDS);
           assertEquals(3, storage.mutations.size());
-          assertEquals(Set.of("a/1:U:west", "b/1:U:east", "b/2:U:null"),
-              storage.mutations.stream().map(row -> row.key() + ":" + row.operation + ":" + row.value)
+          assertEquals(
+              Set.of("a/1:U:west", "b/1:U:east", "b/2:U:null"),
+              storage.mutations.stream()
+                  .map(row -> row.key() + ":" + row.operation + ":" + row.value)
                   .collect(java.util.stream.Collectors.toSet()));
         }
       }
@@ -2118,7 +2184,8 @@ class MaxComputeSqlIT {
       sql(odps, "INSERT INTO " + source + " VALUES (1,'updated',9),(2,'new',8)");
       for (boolean cached : List.of(false, true)) {
         for (boolean nativeRun : List.of(false, true)) {
-          String target = base + (cached ? "_cached" : "_memory") + (nativeRun ? "_arrow" : "_stock");
+          String target =
+              base + (cached ? "_cached" : "_memory") + (nativeRun ? "_arrow" : "_stock");
           try {
             sql(
                 odps,
@@ -2153,7 +2220,8 @@ class MaxComputeSqlIT {
               assertEquals(cached, plan.contains("fileCached=[true]"), plan);
             }
             tables.executeSql(insert).await(40, TimeUnit.SECONDS);
-            assertEquals(List.of("1:updated", "2:new", "3:keep"), readKeyValues(odps, endpoint, target));
+            assertEquals(
+                List.of("1:updated", "2:new", "3:keep"), readKeyValues(odps, endpoint, target));
             if (cached && nativeRun) assertSpillClean(directory.resolve(target));
           } finally {
             sql(odps, "DROP TABLE IF EXISTS " + target);
@@ -2455,7 +2523,10 @@ class MaxComputeSqlIT {
           "CREATE TABLE " + target + "(id BIGINT NOT NULL,v STRING,PRIMARY KEY(id))"
               + (dynamic ? " PARTITIONED BY(ds STRING)" : "")
               + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
-      String match = "\"plane\":\"storage\",\"object\":\"write\",\"project\":\"test_project\",\"table\":\"" + target + "\"";
+      String match =
+          "\"plane\":\"storage\",\"object\":\"write\",\"project\":\"test_project\",\"table\":\""
+              + target
+              + "\"";
       control(
           endpoint,
           commitFault,
@@ -2467,7 +2538,9 @@ class MaxComputeSqlIT {
             endpoint,
             sessionFault,
             "PUT",
-            "{\"match\":{" + match + ",\"action\":\"create_session\"},"
+            "{\"match\":{"
+                + match
+                + ",\"action\":\"create_session\"},"
                 + "\"effect\":{\"type\":\"delay\",\"delay_ms\":550},\"times\":2,\"ttl_seconds\":60}");
       }
       var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
@@ -2509,7 +2582,8 @@ class MaxComputeSqlIT {
         Thread.sleep(50);
       }
       if (spill != null) assertTrue(spilled, "Expected Arrow spill before checkpoint publication");
-      assertTrue(faultHits(endpoint, commitFault) >= 2, "Streaming checkpoint commits did not start");
+      assertTrue(
+          faultHits(endpoint, commitFault) >= 2, "Streaming checkpoint commits did not start");
       var published = readKeyValues(odps, endpoint, target, dynamic ? "early" : null);
       assertTrue(!published.isEmpty() && published.size() < rows,
           "The first checkpoints must publish rows during input");
@@ -2585,7 +2659,8 @@ class MaxComputeSqlIT {
       assertNotNull(checkpoint, "Expected a completed checkpoint with in-flight batches");
       original.cancel().get(15, TimeUnit.SECONDS);
       original = null;
-      assertTrue(Files.isRegularFile(checkpoint), "The selected checkpoint must survive cancellation");
+      assertTrue(
+          Files.isRegularFile(checkpoint), "The selected checkpoint must survive cancellation");
       var resumed = submitUnalignedUpsert(endpoint, target, checkpoints, checkpoint, rows, spill);
       restored = resumed.getJobClient().orElseThrow();
       resumed.await(45, TimeUnit.SECONDS);
@@ -2597,7 +2672,8 @@ class MaxComputeSqlIT {
       for (String partition : List.of("early", "late")) {
         var expected = new ArrayList<String>();
         for (long id = 1; id <= rows; id++) {
-          if (partition.equals(checkpointPartition(id, rows))) expected.add(id + ":" + checkpointValue(id));
+          if (partition.equals(checkpointPartition(id, rows)))
+            expected.add(id + ":" + checkpointValue(id));
         }
         expected.sort(String::compareTo);
         assertEquals(expected, readKeyValues(odps, endpoint, target, partition));
@@ -2804,8 +2880,9 @@ class MaxComputeSqlIT {
               fault,
               "PUT",
               "{\"match\":{\"plane\":\"storage\",\"object\":\"write\",\"action\":\"create_stream\","
-                  + "\"project\":\"test_project\",\"table\":\"" + target + "\"},"
-                  + "\"effect\":{\"type\":\"delay\",\"delay_ms\":1},\"times\":16,\"ttl_seconds\":60}");
+                  + "\"project\":\"test_project\",\"table\":\""
+                  + target
+                  + "\"},\"effect\":{\"type\":\"delay\",\"delay_ms\":1},\"times\":16,\"ttl_seconds\":60}");
           control(
               endpoint,
               fault + "_commit",
@@ -2851,7 +2928,8 @@ class MaxComputeSqlIT {
                   + options(endpoint, target)
                   + ",'sink.coordinator.enable'='true','sink.operation'='upsert','sink.parallelism'='2'"
                   + (dynamic ? ",'sink.dynamic-partition.limit'='2'" : ",'sink.partition'='ds=a'")
-                  + (spill == null ? "" : upsertSpillOptions(spill, 1)) + ")");
+                  + (spill == null ? "" : upsertSpillOptions(spill, 1))
+                  + ")");
           String query = "INSERT INTO dst SELECT id,v,ds FROM src";
           String plan = tables.explainSql(query);
           if (streaming) {
@@ -3269,8 +3347,9 @@ class MaxComputeSqlIT {
           fault,
           "PUT",
           "{\"match\":{\"plane\":\"tunnel\",\"object\":\"upload\",\"action\":\"create\","
-              + "\"project\":\"test_project\",\"table\":\"" + target + "\"},"
-              + "\"effect\":{\"type\":\"delay\",\"delay_ms\":1000},\"times\":1,\"ttl_seconds\":120}");
+              + "\"project\":\"test_project\",\"table\":\""
+              + target
+              + "\"},\"effect\":{\"type\":\"delay\",\"delay_ms\":1000},\"times\":1,\"ttl_seconds\":120}");
       var runtime = StreamExecutionEnvironment.getExecutionEnvironment();
       runtime.setParallelism(1);
       var tables = StreamTableEnvironment.create(runtime);
@@ -3304,8 +3383,12 @@ class MaxComputeSqlIT {
     String source = base + "_input";
     try {
       sql(odps, "CREATE TABLE " + source + "(id BIGINT, ds STRING)");
-      sql(odps, "INSERT INTO " + source
-          + " VALUES (1,'a'),(5,'a'),(2,'b'),(3,NULL),(4,''),(6,'a'),(7,'missing'),(8,'b'),(9,'a')");
+      sql(
+          odps,
+          "INSERT INTO "
+              + source
+              + " VALUES"
+              + " (1,'a'),(5,'a'),(2,'b'),(3,NULL),(4,''),(6,'a'),(7,'missing'),(8,'b'),(9,'a')");
       for (String mode :
           List.of("coordinated", "standalone", "grouped", "cached", "grouped_cached")) {
         boolean standalone = mode.equals("standalone");

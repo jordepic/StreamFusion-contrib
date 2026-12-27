@@ -208,11 +208,8 @@ public final class NativeStreamPlanner extends StreamPlanner {
     boolean checkpointHandoff = checkpointHandoffEnabled();
     var lowering = new StockCompiledPlanLowering(this, stockStreamGraph, stockJobGraph);
     var runtimeGraph = lowering.lower(graph);
-    if (!StockCompiledPlanLowering.containsNativeNodes(runtimeGraph)) {
-      return checkpointHandoff
-          ? fallback(graph, lowering.checkpointFallbackReason())
-          : graph;
-    }
+    boolean nativeNodes = StockCompiledPlanLowering.containsNativeNodes(runtimeGraph);
+    if (!checkpointHandoff && !nativeNodes) return graph;
     var runtimeTransformations = super.translateToPlan(runtimeGraph);
     lowering.configureOperators();
     var runtimeStreamGraph =
@@ -221,14 +218,19 @@ public final class NativeStreamPlanner extends StreamPlanner {
                 runtimeTransformations, getTableConfig().getConfiguration(), null);
     if (checkpointHandoff) {
       java.util.Map<Integer, Integer> bindings;
+      java.util.List<String> nativeConnectors;
       try {
         bindings = lowering.handoffBindings(stockStreamGraph, runtimeStreamGraph, runtimeGraph);
-        CheckpointMetadataCompat.fuseHandoffGraph(
-            stockStreamGraph, runtimeStreamGraph, bindings, getFlinkContext().getClassLoader());
+        nativeConnectors =
+            CheckpointMetadataCompat.fuseHandoffGraph(
+                stockStreamGraph, runtimeStreamGraph, bindings, getFlinkContext().getClassLoader());
       } catch (IllegalArgumentException unsupported) {
         return fallback(graph, unsupported.getMessage());
       }
-      if (!verifyCheckpointHandoff(stockStreamGraph, stockJobGraph, runtimeStreamGraph, bindings))
+      if (!nativeNodes && nativeConnectors.isEmpty())
+        return fallback(graph, lowering.checkpointFallbackReason());
+      if (!verifyCheckpointHandoff(
+          stockStreamGraph, stockJobGraph, runtimeStreamGraph, bindings, nativeConnectors))
         return graph;
       String retained = lowering.checkpointOperatorFallbacks();
       if (!retained.isEmpty())
@@ -313,7 +315,8 @@ public final class NativeStreamPlanner extends StreamPlanner {
       org.apache.flink.streaming.api.graph.StreamGraph stockStream,
       org.apache.flink.runtime.jobgraph.JobGraph stock,
       org.apache.flink.streaming.api.graph.StreamGraph runtime,
-      java.util.Map<Integer, Integer> bindings) {
+      java.util.Map<Integer, Integer> bindings,
+      java.util.List<String> nativeConnectors) {
     var loader = getFlinkContext().getClassLoader();
     String difference =
         CheckpointMetadataCompat.alignedCheckpointGraphDifference(
@@ -322,7 +325,7 @@ public final class NativeStreamPlanner extends StreamPlanner {
       rejectCheckpointHandoff(difference);
       return false;
     }
-    var nativeOperators = new java.util.ArrayList<String>();
+    var nativeOperators = new java.util.ArrayList<>(nativeConnectors);
     for (int id : bindings.keySet()) {
       var node = runtime.getStreamNode(id);
       var type = node.getOperatorFactory().getStreamOperatorClass(loader);

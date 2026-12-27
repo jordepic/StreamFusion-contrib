@@ -273,11 +273,29 @@ fn malformed_raw_accumulators_and_duplicate_partitions_fail_before_installation(
 
 #[test]
 fn fold_interface_rejects_distinct_and_frame_state_instead_of_dropping_it() {
-    for (kind, frame) in [(100, 0), (0, 1), (0, 2), (10, 0)] {
+    for (kind, frame) in [(100, 0), (0, 1), (0, 2)] {
         let source =
             OverWindowAggregator::new(vec![0], vec![kind], 2, vec![1], vec![0], frame, 10, true);
         assert!(source.visit_canonical_folds(|_| Ok(())).is_err());
     }
+}
+
+#[test]
+fn row_number_fold_import_continues_each_partition() {
+    let make = || OverWindowAggregator::new(vec![], vec![10], 2, vec![], vec![0], 0, 0, true);
+    let mut source = make();
+    let mut restored = make();
+    source
+        .push_proctime(batch(&[Some(1), Some(2), Some(1)], &[None, None, None]), 0)
+        .unwrap();
+    source
+        .visit_canonical_folds(|state| restored.import_canonical_folds(&state))
+        .unwrap();
+    let tail = batch(&[Some(1), Some(2), Some(3)], &[None, None, None]);
+    assert_eq!(
+        source.push_proctime(tail.clone(), 1).unwrap(),
+        restored.push_proctime(tail, 1).unwrap()
+    );
 }
 
 #[test]

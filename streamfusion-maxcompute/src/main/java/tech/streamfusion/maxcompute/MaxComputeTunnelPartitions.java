@@ -52,6 +52,23 @@ public final class MaxComputeTunnelPartitions implements Serializable {
     this.defaultPartition = defaultPartition;
   }
 
+  public static boolean supports(RowType type, java.util.Collection<String> dynamicPartitions) {
+    return dynamicPartitions.stream()
+        .allMatch(
+            name -> {
+              int column = type.getFieldIndex(name);
+              return column >= 0
+                  && type.getTypeAt(column)
+                      .isAnyOf(
+                          org.apache.flink.table.types.logical.LogicalTypeRoot.TINYINT,
+                          org.apache.flink.table.types.logical.LogicalTypeRoot.SMALLINT,
+                          org.apache.flink.table.types.logical.LogicalTypeRoot.INTEGER,
+                          org.apache.flink.table.types.logical.LogicalTypeRoot.BIGINT,
+                          org.apache.flink.table.types.logical.LogicalTypeRoot.CHAR,
+                          org.apache.flink.table.types.logical.LogicalTypeRoot.VARCHAR);
+            });
+  }
+
   String partitionOfGroupedBatch(VectorSchemaRoot root) {
     return at(columns(root), 0);
   }

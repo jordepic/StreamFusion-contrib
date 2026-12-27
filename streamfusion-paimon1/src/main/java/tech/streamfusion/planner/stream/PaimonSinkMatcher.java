@@ -157,39 +157,8 @@ final class PaimonSinkMatcher {
         && clustering(table)) {
       return Planned.fallback("bounded clustering retains Paimon's stock sorting topology");
     }
-    if (bucketMode != BucketMode.HASH_FIXED
-        && bucketMode != BucketMode.BUCKET_UNAWARE
-        && bucketMode != BucketMode.HASH_DYNAMIC) {
-      return Planned.fallback("bucket mode " + bucketMode + " is not supported");
-    }
-    if (primaryKey) {
-      if (!PaimonWriterLifecycle.supported()) {
-        return Planned.fallback("the released writer-cleanup lifecycle hook is unavailable");
-      }
-      String reason = primaryKeyFallbackReason(table, coreOptions, options);
-      if (reason != null) {
-        return Planned.fallback(reason);
-      }
-    }
-    if (!PaimonCodecs.available(coreOptions.fileFormatString())) {
-      return Planned.fallback(
-          "file.format " + coreOptions.fileFormatString() + " is not supported");
-    }
-    if (!options.get(CoreOptions.FILE_FORMAT_PER_LEVEL).isEmpty()) {
-      return Planned.fallback("file.format.per.level is not supported");
-    }
-    if (options.get(CoreOptions.WRITE_BUFFER_FOR_APPEND)) {
-      return Planned.fallback("write-buffer-for-append is not supported");
-    }
-    if (!primaryKey
-        && !java.util.Set.of("lz4", "zstd", "lzo")
-            .contains(
-                coreOptions.spillCompressOptions().compress().toLowerCase(java.util.Locale.ROOT))) {
-      return Planned.fallback("spill-compression is not supported by the native Arrow buffer");
-    }
-    if (!new FileIndexOptions(coreOptions).isEmpty()) {
-      return Planned.fallback("file indexes are not supported");
-    }
+    String tableFallback = tableFallbackReason(table);
+    if (tableFallback != null) return Planned.fallback(tableFallback);
 
     RelDataType inputType = sink.getInput().getRowType();
     List<String> fieldNames = table.rowType().getFieldNames();
@@ -231,6 +200,59 @@ final class PaimonSinkMatcher {
         FlinkKeyGroupUtils.timestampPrecisions(inputType, bucketColumns),
         notNullFieldNames,
         null);
+  }
+
+  static String checkpointTableFallbackReason(FileStoreTable table) {
+    if (!table.primaryKeys().isEmpty()
+        && table
+            .store()
+            .getClass()
+            .getName()
+            .equals("org.apache.paimon.privilege.PrivilegedFileStore"))
+      return "privilege-protected primary-key writes retain the stock writer";
+    if (table.primaryKeys().isEmpty() && !PaimonAppendSequence.supported())
+      return "the released append bundle sequence contract is unavailable";
+    return tableFallbackReason(table);
+  }
+
+  private static String tableFallbackReason(FileStoreTable table) {
+    boolean primaryKey = !table.primaryKeys().isEmpty();
+    CoreOptions coreOptions = table.coreOptions();
+    Options options = coreOptions.toConfiguration();
+    BucketMode bucketMode = table.bucketMode();
+    if (bucketMode != BucketMode.HASH_FIXED
+        && bucketMode != BucketMode.BUCKET_UNAWARE
+        && bucketMode != BucketMode.HASH_DYNAMIC) {
+      return "bucket mode " + bucketMode + " is not supported";
+    }
+    if (primaryKey) {
+      if (!PaimonWriterLifecycle.supported()) {
+        return "the released writer-cleanup lifecycle hook is unavailable";
+      }
+      String reason = primaryKeyFallbackReason(table, coreOptions, options);
+      if (reason != null) {
+        return reason;
+      }
+    }
+    if (!PaimonCodecs.available(coreOptions.fileFormatString())) {
+      return "file.format " + coreOptions.fileFormatString() + " is not supported";
+    }
+    if (!options.get(CoreOptions.FILE_FORMAT_PER_LEVEL).isEmpty()) {
+      return "file.format.per.level is not supported";
+    }
+    if (options.get(CoreOptions.WRITE_BUFFER_FOR_APPEND)) {
+      return "write-buffer-for-append is not supported";
+    }
+    if (!primaryKey
+        && !java.util.Set.of("lz4", "zstd", "lzo")
+            .contains(
+                coreOptions.spillCompressOptions().compress().toLowerCase(java.util.Locale.ROOT))) {
+      return "spill-compression is not supported by the native Arrow buffer";
+    }
+    if (!new FileIndexOptions(coreOptions).isEmpty()) {
+      return "file indexes are not supported";
+    }
+    return null;
   }
 
   /**

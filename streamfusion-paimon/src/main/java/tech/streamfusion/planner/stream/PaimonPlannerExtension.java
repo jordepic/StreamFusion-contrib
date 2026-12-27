@@ -57,6 +57,46 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
   }
 
   @Override
+  public CheckpointWriter prepareCheckpointWriter(
+      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released) {
+    if (!NativeConfig.operatorEnabled("paimonSink")) return null;
+    var writer =
+        tech.streamfusion.paimon.PaimonCheckpointWriter.adapt(
+            released, table -> PaimonSinkMatcher.checkpointTableFallbackReason(table) == null);
+    return writer == released
+        ? null
+        : new CheckpointWriter(
+            writer, writer.getStreamOperatorClass(getClass().getClassLoader()).getSimpleName());
+  }
+
+  @Override
+  public NativePaimonSourceExecNode lowerCheckpointSource(
+      StreamPhysicalTableSourceScan scan,
+      ReadableConfig config,
+      org.apache.flink.api.connector.source.Source<?, ?, ?> released) {
+    if (!NativeConfig.operatorEnabled("paimonSource")
+        || !PaimonSourceMatcher.appliesTo(scan)
+        || PaimonSourceMatcher.fallback(scan) != null) return null;
+    var resolved = scan.getTable().unwrap(TableSourceTable.class);
+    var table = (FileStoreTable) ((DataTableSource) resolved.tableSource()).getTable();
+    var output = FlinkTypeFactory$.MODULE$.toLogicalRowType(scan.getRowType());
+    var watermark = ScanWatermarkSpec.of(scan);
+    var source =
+        tech.streamfusion.paimon.NativePaimonSource.fromCheckpoint(
+            table,
+            released,
+            output.getFieldNames(),
+            4096,
+            watermark == null ? -1 : watermark.rowtimeIndex,
+            watermark == null ? null : watermark.expression);
+    return source == null
+        ? null
+        : new NativePaimonSourceExecNode(
+                config, output, "NativePaimonSource", table, watermark, null)
+            .withCheckpointSource(source);
+  }
+
+  @Override
   public void addSubstitutions(List<StreamRule<?>> substitutions) {
     substitutions.add(
         StreamRule.of(

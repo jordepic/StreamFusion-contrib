@@ -20,7 +20,7 @@ public final class CheckpointMetadataCompat {
     return false;
   }
 
-  public static void fuseHandoffGraph(
+  public static java.util.List<String> fuseHandoffGraph(
       org.apache.flink.streaming.api.graph.StreamGraph stock,
       org.apache.flink.streaming.api.graph.StreamGraph nativeGraph,
       java.util.Map<Integer, Integer> bindings,

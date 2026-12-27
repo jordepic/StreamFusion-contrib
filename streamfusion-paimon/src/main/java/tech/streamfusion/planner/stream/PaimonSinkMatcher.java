@@ -143,53 +143,8 @@ final class PaimonSinkMatcher {
         && clustering(table)) {
       return Planned.fallback("bounded clustering retains Paimon's stock sorting topology");
     }
-    if (bucketMode != BucketMode.HASH_FIXED
-        && bucketMode != BucketMode.BUCKET_UNAWARE
-        && bucketMode != BucketMode.HASH_DYNAMIC
-        && bucketMode != BucketMode.POSTPONE_MODE) {
-      return Planned.fallback("bucket mode " + bucketMode + " is not supported");
-    }
-    if (primaryKey) {
-      if (!PaimonWriterLifecycle.supported()) {
-        return Planned.fallback("the released writer-cleanup lifecycle hook is unavailable");
-      }
-      if (bucketMode == BucketMode.POSTPONE_MODE
-          && !table.primaryKeys().containsAll(table.partitionKeys())) {
-        return Planned.fallback("cross-partition postpone updates are not supported");
-      }
-      String reason = primaryKeyFallbackReason(table, coreOptions, options);
-      if (reason != null) {
-        return Planned.fallback(reason);
-      }
-    }
-    if (!PaimonCodecs.available(coreOptions.fileFormatString())) {
-      return Planned.fallback(
-          "file.format " + coreOptions.fileFormatString() + " is not supported");
-    }
-    if (!options.get(CoreOptions.FILE_FORMAT_PER_LEVEL).isEmpty()) {
-      return Planned.fallback("file.format.per.level is not supported");
-    }
-    if (options.get(CoreOptions.WRITE_BUFFER_FOR_APPEND)) {
-      return Planned.fallback("write-buffer-for-append is not supported");
-    }
-    if (!primaryKey
-        && !java.util.Set.of("lz4", "zstd", "lzo")
-            .contains(
-                coreOptions.spillCompressOptions().compress().toLowerCase(java.util.Locale.ROOT))) {
-      return Planned.fallback("spill-compression is not supported by the native Arrow buffer");
-    }
-    if (!new FileIndexOptions(coreOptions).isEmpty()) {
-      return Planned.fallback("file indexes are not supported");
-    }
-    if (coreOptions.rowTrackingEnabled()) {
-      return Planned.fallback("row tracking is not supported");
-    }
-    if (coreOptions.dataEvolutionEnabled()) {
-      return Planned.fallback("data evolution is not supported");
-    }
-    if (!CoreOptions.blobField(table.options()).isEmpty()) {
-      return Planned.fallback("BLOB columns are not supported");
-    }
+    String tableFallback = tableFallbackReason(table);
+    if (tableFallback != null) return Planned.fallback(tableFallback);
     // Paimon parses these typed arguments before skipping clustering in STREAMING mode.
     if (!coreOptions.clusteringIncrementalEnabled()
         || coreOptions.clusteringIncrementalOptimizeWrite()) {
@@ -241,6 +196,71 @@ final class PaimonSinkMatcher {
         FlinkKeyGroupUtils.timestampPrecisions(inputType, bucketColumns),
         notNullFieldNames,
         null);
+  }
+
+  static String checkpointTableFallbackReason(FileStoreTable table) {
+    if (!table.primaryKeys().isEmpty()
+        && table
+            .store()
+            .getClass()
+            .getName()
+            .equals("org.apache.paimon.privilege.PrivilegedFileStore"))
+      return "privilege-protected primary-key writes retain the stock writer";
+    return tableFallbackReason(table);
+  }
+
+  private static String tableFallbackReason(FileStoreTable table) {
+    boolean primaryKey = !table.primaryKeys().isEmpty();
+    CoreOptions coreOptions = table.coreOptions();
+    Options options = coreOptions.toConfiguration();
+    BucketMode bucketMode = table.bucketMode();
+    if (bucketMode != BucketMode.HASH_FIXED
+        && bucketMode != BucketMode.BUCKET_UNAWARE
+        && bucketMode != BucketMode.HASH_DYNAMIC
+        && bucketMode != BucketMode.POSTPONE_MODE) {
+      return "bucket mode " + bucketMode + " is not supported";
+    }
+    if (primaryKey) {
+      if (!PaimonWriterLifecycle.supported()) {
+        return "the released writer-cleanup lifecycle hook is unavailable";
+      }
+      if (bucketMode == BucketMode.POSTPONE_MODE
+          && !table.primaryKeys().containsAll(table.partitionKeys())) {
+        return "cross-partition postpone updates are not supported";
+      }
+      String reason = primaryKeyFallbackReason(table, coreOptions, options);
+      if (reason != null) {
+        return reason;
+      }
+    }
+    if (!PaimonCodecs.available(coreOptions.fileFormatString())) {
+      return "file.format " + coreOptions.fileFormatString() + " is not supported";
+    }
+    if (!options.get(CoreOptions.FILE_FORMAT_PER_LEVEL).isEmpty()) {
+      return "file.format.per.level is not supported";
+    }
+    if (options.get(CoreOptions.WRITE_BUFFER_FOR_APPEND)) {
+      return "write-buffer-for-append is not supported";
+    }
+    if (!primaryKey
+        && !java.util.Set.of("lz4", "zstd", "lzo")
+            .contains(
+                coreOptions.spillCompressOptions().compress().toLowerCase(java.util.Locale.ROOT))) {
+      return "spill-compression is not supported by the native Arrow buffer";
+    }
+    if (!new FileIndexOptions(coreOptions).isEmpty()) {
+      return "file indexes are not supported";
+    }
+    if (coreOptions.rowTrackingEnabled()) {
+      return "row tracking is not supported";
+    }
+    if (coreOptions.dataEvolutionEnabled()) {
+      return "data evolution is not supported";
+    }
+    if (!CoreOptions.blobField(table.options()).isEmpty()) {
+      return "BLOB columns are not supported";
+    }
+    return null;
   }
 
   /**

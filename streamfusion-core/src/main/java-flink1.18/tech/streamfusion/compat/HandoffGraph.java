@@ -38,15 +38,22 @@ import tech.streamfusion.planner.ColumnarKeyGroupPartitioner;
 final class HandoffGraph {
   private HandoffGraph() {}
 
-  static void fuse(
+  static List<String> fuse(
       StreamGraph stock, StreamGraph runtime, Map<Integer, Integer> bindings, ClassLoader loader) {
     var operatorResources = AlignedCheckpointJobGraph.operatorResources(stock);
+    var extensions = tech.streamfusion.planner.NativePlannerExtensions.load(loader).extensions();
     var changes = new HashMap<Integer, NodeChange>();
     bindings.forEach(
         (nativeId, stockId) ->
             changes.put(
                 stockId,
                 new NodeChange(stock.getStreamNode(stockId), runtime.getStreamNode(nativeId))));
+    for (var change : changes.values()) {
+      for (var extension : extensions) {
+        change.writer = extension.prepareCheckpointWriter(change.stock.getOperatorFactory());
+        if (change.writer != null) break;
+      }
+    }
     for (var target : changes.values()) {
       for (var edge : target.nativeNode.getInEdges()) {
         var helpers = new ArrayDeque<StreamNode>();
@@ -78,7 +85,12 @@ final class HandoffGraph {
           require(
               target.stock.getInEdges().stream().filter(e -> inputIndex(e) == input).count() == 1,
               "cannot fuse a shared row input at " + target.stock.getOperatorName());
-          target.adapters[input] = (ArrowToRowDataOperator) last;
+          if (target.writer == null
+              || !target.writer.acceptsArrow
+              || !(original.getPartitioner() instanceof ForwardPartitioner
+                  || original.getPartitioner() instanceof GlobalPartitioner)) {
+            target.adapters[input] = (ArrowToRowDataOperator) last;
+          }
           wire = adapter.getTypeSerializersIn()[0];
           target.inputs[input] = wire;
         }
@@ -114,6 +126,10 @@ final class HandoffGraph {
     for (var change : changes.values()) change.install();
     String resourceChange = operatorResources.apply(stock);
     require(resourceChange == null, resourceChange);
+    return changes.values().stream()
+        .filter(change -> change.connector != null)
+        .map(change -> change.stock.getOperatorName() + " (" + change.connector + ")")
+        .collect(java.util.stream.Collectors.toList());
   }
 
   private static void preserveRowRouting(
@@ -184,7 +200,9 @@ final class HandoffGraph {
     final Map<StreamEdge, OutputTag<Object>> tags = new java.util.LinkedHashMap<>();
     TypeSerializer<?> wire;
     StreamOperatorFactory<?> factory;
+    tech.streamfusion.planner.NativePlannerExtension.CheckpointWriter writer;
     boolean nativeOperator;
+    String connector;
 
     NodeChange(StreamNode stock, StreamNode nativeNode) {
       this.stock = stock;
@@ -265,9 +283,25 @@ final class HandoffGraph {
         factory.setChainingStrategy(stockFactory.getChainingStrategy());
         return;
       }
+      if (stockFactory.getClass() == SourceOperatorFactory.class
+          && candidate.getClass() == SourceOperatorFactory.class
+          && nativeNode.getTypeSerializerOut() instanceof ArrowBatchSerializer) {
+        connector = HandoffSourceFactory.readerName((SourceOperatorFactory<?>) candidate);
+        factory =
+            HandoffSourceFactory.nativeReader(
+                (SourceOperatorFactory<?>) stockFactory,
+                (SourceOperatorFactory<?>) candidate,
+                stages);
+        return;
+      }
       if (stockFactory.getClass() == SourceOperatorFactory.class) {
         factory = HandoffSourceFactory.of((SourceOperatorFactory<?>) stockFactory, stages, loader);
         return;
+      }
+      if (writer != null) {
+        writer.factory.setChainingStrategy(stockFactory.getChainingStrategy());
+        factory = writer.factory;
+        connector = writer.name;
       }
       if (!convertsInput && stages.isEmpty()) return;
       if (stockFactory instanceof SimpleOperatorFactory
@@ -277,13 +311,13 @@ final class HandoffGraph {
         var source = (StreamSource<?, ?>) ((SimpleOperatorFactory<?>) stockFactory).getOperator();
         factory = SimpleOperatorFactory.of(new HandoffLegacySource(source, stages));
       } else {
-        var stockType = stockFactory.getStreamOperatorClass(loader);
+        var stockType = factory.getStreamOperatorClass(loader);
         require(
             OneInputStreamOperator.class.isAssignableFrom(stockType)
                 || TwoInputStreamOperator.class.isAssignableFrom(stockType),
             "cannot fuse a stock boundary at " + stock.getOperatorName());
         factory =
-            HandoffOperatorFactory.of(stockFactory, adapters, stock.getTypeSerializersIn(), stages);
+            HandoffOperatorFactory.of(factory, adapters, stock.getTypeSerializersIn(), stages);
       }
     }
 

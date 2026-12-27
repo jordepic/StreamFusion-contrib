@@ -35,7 +35,6 @@ import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSin
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
 import org.apache.flink.table.planner.plan.utils.UpsertKeyUtil;
 import org.apache.flink.table.planner.utils.ShortcutUtils;
-import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.compat.FlinkCompat;
 import tech.streamfusion.maxcompute.MaxComputeArrowSink;
@@ -187,7 +186,8 @@ final class MaxComputeSinkPlan {
       // The Tunnel INSERT writer does not use the partial-column upsert settings.
       if (options.get(OdpsOptions.UPSERT_PARTIAL_COLUMN_ENABLE)
           && (!coordinated || operation == WriteOperationType.UPSERT)) {
-        throw new IllegalArgumentException("MaxCompute partial-column writes require the stock writer");
+        throw new IllegalArgumentException(
+            "MaxCompute partial-column writes require the stock writer");
       }
 
       var connection = (OdpsConf) field(sink, "odpsConf");
@@ -224,10 +224,8 @@ final class MaxComputeSinkPlan {
           partitions.stream()
               .filter(name -> !staticPartition.containsKey(name))
               .collect(java.util.stream.Collectors.toSet());
-      boolean supportedPartitions = dynamicPartitions.stream().allMatch(
-          name -> type.getTypeAt(type.getFieldIndex(name)).isAnyOf(
-              LogicalTypeRoot.TINYINT, LogicalTypeRoot.SMALLINT, LogicalTypeRoot.INTEGER,
-              LogicalTypeRoot.BIGINT, LogicalTypeRoot.CHAR, LogicalTypeRoot.VARCHAR));
+      boolean supportedPartitions =
+          tech.streamfusion.maxcompute.MaxComputeTunnelPartitions.supports(type, dynamicPartitions);
       String writePartition = OdpsUtils.generatePartition(staticPartition);
       var identifier =
           TableIdentifier.of(
@@ -319,7 +317,8 @@ final class MaxComputeSinkPlan {
             || !arrow
             || !supportedPartitions) {
           throw new IllegalArgumentException(
-              "MaxCompute coordinated write requires Tunnel Arrow INSERT with integer or string partitions");
+              "MaxCompute coordinated write requires Tunnel Arrow INSERT with integer or string"
+                  + " partitions");
         }
         // The released writer checks this setting when it opens timers and commits blocks.
         options.set(OdpsOptions.INSERT_ARROW_WRITER_ENABLE, true);
@@ -529,7 +528,9 @@ final class MaxComputeSinkPlan {
       var upload =
           new OneInputTransformation<>(
               stream.getTransformation(),
-              tunnel.isFileCached() ? "NativeMaxComputeCachedTunnelWriter" : "NativeMaxComputeTunnelWriter",
+              tunnel.isFileCached()
+                  ? "NativeMaxComputeCachedTunnelWriter"
+                  : "NativeMaxComputeTunnelWriter",
               MaxComputeTunnelArrowWriter.factory(tunnel),
               TypeInformation.of(Object.class),
               writers,
@@ -546,7 +547,11 @@ final class MaxComputeSinkPlan {
     var result =
         usesSharedSessions()
             ? ((MaxComputeTransactionalUpsertSink) writer).attachShared(stream, writers)
-            : stream.sinkTo(writer).name("NativeMaxComputeSink").setParallelism(writers).getTransformation();
+            : stream
+                .sinkTo(writer)
+                .name("NativeMaxComputeSink")
+                .setParallelism(writers)
+                .getTransformation();
     result.setDescription(description);
     return result;
   }

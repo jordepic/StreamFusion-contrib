@@ -45,6 +45,33 @@ import org.apache.paimon.utils.StatsCollectorFactories;
 
 /** Released API differences used by the shared columnar reader and writer. */
 final class PaimonVersion {
+  static StoreSinkWrite checkpointKeyValueWrite(
+      FileStoreTable table,
+      StoreSinkWrite delegate,
+      org.apache.paimon.flink.sink.StoreSinkWriteState state,
+      String commitUser) {
+    return new NativeKeyValueSinkWrite(table, delegate);
+  }
+
+  static boolean isPostpone(FileStoreTable table) {
+    return false;
+  }
+
+  static boolean hasLogSink(
+      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> factory) {
+    return factory instanceof org.apache.paimon.flink.sink.RowDataStoreWriteOperator.Factory
+        && PaimonCheckpointWriter.field(factory, "logSinkFunction") != null;
+  }
+
+  static org.apache.flink.streaming.api.operators.StreamOperatorFactory<?>
+      checkpointCoordinatorWriter(
+          FileStoreTable table,
+          StoreSinkWrite.Provider provider,
+          String commitUser,
+          org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released) {
+    return released;
+  }
+
   static boolean compactionSumWraps() {
     return true;
   }

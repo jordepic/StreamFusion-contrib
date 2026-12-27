@@ -7,7 +7,7 @@ impl OverWindowAggregator {
         if self.polling_bound {
             return Ok(());
         }
-        if self.proctime || !matches!(self.inner, OverInner::Aggregates(_)) {
+        if self.proctime || matches!(self.inner, OverInner::Bounded(_)) {
             return Err(DataFusionError::Execution(
                 "polling timers require unbounded rowtime OVER".into(),
             ));

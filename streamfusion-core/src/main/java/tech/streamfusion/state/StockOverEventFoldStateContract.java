@@ -101,11 +101,42 @@ public final class StockOverEventFoldStateContract implements StockStateContract
       byte[] constantBytes,
       boolean cleanupEnabled,
       int version) {
+    this(
+        keys,
+        keyType,
+        inputType,
+        accumulatorType,
+        keyColumns,
+        timeColumn,
+        kinds,
+        widths,
+        constants,
+        constantBytes,
+        cleanupEnabled,
+        version,
+        List.of());
+  }
+
+  public StockOverEventFoldStateContract(
+      TypeSerializer<RowData> keys,
+      RowType keyType,
+      RowType inputType,
+      RowType accumulatorType,
+      int[] keyColumns,
+      int timeColumn,
+      int[] kinds,
+      int[] widths,
+      RowType constants,
+      byte[] constantBytes,
+      boolean cleanupEnabled,
+      int version,
+      List<StockOverDistinctView> views) {
     if (!tech.streamfusion.compat.FlinkPlanCompat.supportsUnboundedOverVersion(version))
       throw new IllegalArgumentException(
           "Unsupported event-time unbounded OVER version: " + version);
     pollingTimers = version == 1;
-    folds = new StockOverFoldStateContract(keys, keyType, accumulatorType, kinds, widths, false);
+    folds =
+        new StockOverFoldStateContract(keys, keyType, accumulatorType, kinds, widths, false, views);
     this.keyType = keyType;
     this.inputType = inputType;
     this.keyColumns = keyColumns.clone();
@@ -173,6 +204,7 @@ public final class StockOverEventFoldStateContract implements StockStateContract
 
   @Override
   public void configureNativeState(long handle, boolean persistent) {
+    folds.configureNativeState(handle, persistent);
     if (cleanupEnabled) Native.bindOverEventCleanupTimers(handle);
     if (pollingTimers) Native.bindOverEventPollingTimers(handle);
   }
@@ -538,6 +570,7 @@ public final class StockOverEventFoldStateContract implements StockStateContract
       var lists = new StockMapListSnapshot(partitions, new RowDataSerializer(inputType), 5);
       preflight(backend, partitions, lists);
       folds.requireEmpty(handle);
+      folds.validateMembership(backend);
       visit(
           Native::exportOverPendingCanonical,
           handle,
@@ -554,6 +587,7 @@ public final class StockOverEventFoldStateContract implements StockStateContract
           });
       for (boolean validating : new boolean[] {true, false}) {
         folds.transferState(backend, handle, validating);
+        if (!validating) folds.importMembership(backend, handle, false);
         transferPending(lists, handle, partitions, validating);
         transferCleanup(backend, handle, partitions, validating);
       }

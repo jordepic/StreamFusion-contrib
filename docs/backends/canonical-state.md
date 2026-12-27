@@ -170,10 +170,11 @@ checkpoint restore.
 Enable `streamfusion.flink118.aligned-checkpoint-import` on Flink 1.18.1 and supply the retained
 checkpoint through Flink's normal restore settings. The option defaults to off. StreamFusion
 derives the accelerated job from the original SQL stream graph and installs the native
-implementations on the existing nodes. Sources, writers and committers use their released Flink
-state and coordinators. Existing operators perform the row and Arrow conversions and split Arrow
-batches across the stock routes. Fused boundaries give Flink consumers owned rows, including when
-a writer buffers input until a checkpoint. Stock operators in mixed plans retain their key
+implementations on the existing nodes. Native Paimon and MaxCompute readers and eligible writers
+restore the released connector state and use the original coordinator protocols. Existing operators
+perform the row and Arrow conversions and split Arrow batches across the stock routes. Fused
+boundaries give Flink consumers owned rows, including when a writer buffers input until a
+checkpoint. Stock operators in mixed plans retain their key
 selectors, state serializers and task boundaries. EXPLAIN lists the installed native operators
 and reports why an operator or job runs on Flink.
 
@@ -182,6 +183,7 @@ checkpoints through Flink with the original key serializer and reuses the canoni
 contracts to load compatible native state. Operators that keep Flink-managed state restore it
 through Flink. JVM-backed OVER uses the original accumulators, frame state and timers, and an async
 lookup replays probes and watermarks from the released operator's queue before reading new input.
+Native LAG restores Flink's running history for fixed and variable offsets.
 Global LIMIT and ordered LIMIT use the released rank state, including append-only OFFSET. A
 processing-time OFFSET keeps the original First-N counter. COLLECT and COLLECT(DISTINCT) restore
 the released Flink data views in the columnar JVM aggregate.

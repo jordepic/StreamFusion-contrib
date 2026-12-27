@@ -23,7 +23,6 @@ import org.apache.flink.types.RowKind;
 import tech.streamfusion.Native;
 import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.operator.NativeAllocator;
-import tech.streamfusion.operator.RowDataArrowConverter;
 
 /** Copies released unbounded scalar accumulators without replay or TTL clock refresh. */
 public final class StockOverFoldStateContract implements StockStateContract {
@@ -33,6 +32,8 @@ public final class StockOverFoldStateContract implements StockStateContract {
   private final TypeSerializer<RowData> keys;
   private final RowType keyType, accumulatorType, bridge;
   private final int[] kinds, widths;
+  private final StockOverLagState[] lagStates;
+  private final int[] firstLastKinds;
   private final int[] nativeFields, decimalSumCounts, decimalSumAggregates;
   private final boolean ttl, preserveRowKeys;
   private final List<StockOverDistinctView> views;
@@ -74,8 +75,6 @@ public final class StockOverFoldStateContract implements StockStateContract {
     if (rowKeys && !preserveRowKeys)
       throw new IllegalArgumentException("Unqualified processing OVER ROW partition layout");
     boolean[] distinct = new boolean[kinds.length];
-    if (ttl && !views.isEmpty())
-      throw new IllegalArgumentException("OVER DISTINCT TTL lifetimes are not bound");
     for (var view : views) view.validateAggregates(kinds, distinct);
     for (int index = 0; index < kinds.length; index++)
       if (kinds[index] >= 100 && !distinct[index])
@@ -105,8 +104,33 @@ public final class StockOverFoldStateContract implements StockStateContract {
               instanceof org.apache.flink.table.dataview.NullSerializer))
         throw new IllegalArgumentException("Unqualified OVER DISTINCT placeholder");
     }
+    lagStates = new StockOverLagState[scalarCount];
+    firstLastKinds = new int[scalarCount];
     int slot = 0;
     for (int i = 0; i < kinds.length; i++) {
+      if (kinds[i] < 0 && widths[i] == 1) {
+        lagStates[slot] = new StockOverLagState(kinds[i], accumulatorType.getTypeAt(slot));
+        slot++;
+        continue;
+      }
+      if (kinds[i] == 5 || kinds[i] == 6) {
+        String prefix = kinds[i] == 5 ? "first" : "last";
+        if (widths[i] != 1 || !(accumulatorType.getTypeAt(slot) instanceof RowType))
+          throw new IllegalArgumentException("Unqualified OVER value-selection accumulator");
+        RowType ordered = (RowType) accumulatorType.getTypeAt(slot);
+        if (!ordered.getFieldNames().equals(List.of(prefix + "Value", prefix + "Order"))
+            || !supportsExtremumType(ordered.getTypeAt(0))
+            || !ordered.getTypeAt(1).is(LogicalTypeRoot.BIGINT))
+          throw new IllegalArgumentException("Unqualified OVER value-selection fields");
+        firstLastKinds[slot++] = kinds[i];
+        continue;
+      }
+      if (kinds[i] == 10) {
+        if (widths[i] != 1 || !accumulatorType.getTypeAt(slot).is(LogicalTypeRoot.BIGINT))
+          throw new IllegalArgumentException("Unqualified OVER ROW_NUMBER accumulator");
+        slot++;
+        continue;
+      }
       boolean extreme = kinds[i] == 1 || kinds[i] == 2;
       if (kinds[i] != 0 && kinds[i] != 3 && kinds[i] != 4 && kinds[i] != 22 && !extreme
           || widths[i] != (kinds[i] == 4 ? 2 : 1)
@@ -131,13 +155,16 @@ public final class StockOverFoldStateContract implements StockStateContract {
     for (int i = 0; i < kinds.length; i++) {
       for (int p = 0; p < widths[i]; p++) {
         nativeFields[slot + p] = keyType.getFieldCount() + nativeSlot;
-        fields.add(
-            new RowType.RowField(
-                "state" + nativeSlot++, accumulatorType.getTypeAt(slot + p).copy(true)));
+        if (lagStates[slot + p] != null) {
+          nativeSlot = lagStates[slot + p].addFields(fields, nativeSlot);
+          continue;
+        }
+        fields.add(new RowType.RowField("state" + nativeSlot++, bridgeValueType(slot + p)));
       }
       if (kinds[i] == 0 && accumulatorType.getTypeAt(slot).is(LogicalTypeRoot.DECIMAL)) {
         decimalSumCounts[slot] = keyType.getFieldCount() + nativeSlot;
-        if (distinct[i]) decimalSumAggregates[slot] = i;
+        // Processing-time DISTINCT membership can outlive its accumulator after TTL expiry.
+        if (distinct[i] && !ttl) decimalSumAggregates[slot] = i;
         fields.add(new RowType.RowField("state" + nativeSlot++, new BigIntType()));
       }
       slot += widths[i];
@@ -146,6 +173,11 @@ public final class StockOverFoldStateContract implements StockStateContract {
     bridge = new RowType(fields);
     keyGetters = getters(keyType, 0);
     valueGetters = Arrays.copyOf(getters(accumulatorType, 0), scalarCount);
+  }
+
+  private LogicalType bridgeValueType(int slot) {
+    LogicalType type = accumulatorType.getTypeAt(slot);
+    return (firstLastKinds[slot] == 0 ? type : type.getChildren().get(0)).copy(true);
   }
 
   private static boolean numeric(LogicalType type) {
@@ -187,10 +219,26 @@ public final class StockOverFoldStateContract implements StockStateContract {
   }
 
   private org.apache.arrow.vector.types.pojo.Schema bridgeSchema() {
-    return preserveRowKeys
-        ? ArrowConversion.toBinaryRowKeySchema(
-            bridge, java.util.stream.IntStream.range(0, keyType.getFieldCount()).toArray())
-        : ArrowConversion.toArrowSchema(bridge);
+    var schema =
+        preserveRowKeys
+            ? ArrowConversion.toBinaryRowKeySchema(
+                bridge, java.util.stream.IntStream.range(0, keyType.getFieldCount()).toArray())
+            : ArrowConversion.toArrowSchema(bridge);
+    var fields = new ArrayList<>(schema.getFields());
+    for (int index = keyType.getFieldCount(); index < fields.size(); index++) {
+      var field = fields.get(index);
+      if (field.getType() != org.apache.arrow.vector.types.pojo.ArrowType.List.INSTANCE) continue;
+      var child = field.getChildren().get(0);
+      fields.set(
+          index,
+          new org.apache.arrow.vector.types.pojo.Field(
+              field.getName(),
+              field.getFieldType(),
+              List.of(
+                  new org.apache.arrow.vector.types.pojo.Field(
+                      "item", child.getFieldType(), child.getChildren()))));
+    }
+    return new org.apache.arrow.vector.types.pojo.Schema(fields, schema.getCustomMetadata());
   }
 
   public static boolean supportsExtremumType(LogicalType type) {
@@ -339,14 +387,23 @@ public final class StockOverFoldStateContract implements StockStateContract {
     var keyRows = new StockKeyProjection(keyType);
     var getters = new RowData.FieldGetter[nativeFields.length];
     for (int i = 0; i < getters.length; i++)
-      getters[i] =
-          RowData.createFieldGetter(accumulatorType.getTypeAt(i).copy(true), nativeFields[i]);
+      if (lagStates[i] == null)
+        getters[i] = RowData.createFieldGetter(bridgeValueType(i), nativeFields[i]);
     return (row, receiver) -> {
       var key = copy(row, keyGetters);
       var accumulator = new GenericRowData(accumulatorType.getFieldCount());
       for (int i = 0; i < nativeFields.length; i++) {
         boolean emptySum = decimalSumCounts[i] >= 0 && row.getLong(decimalSumCounts[i]) == 0;
-        accumulator.setField(i, emptySum ? null : getters[i].getFieldOrNull(row));
+        Object value =
+            lagStates[i] == null
+                ? (emptySum ? null : getters[i].getFieldOrNull(row))
+                : lagStates[i].decode(row, nativeFields[i]);
+        if (firstLastKinds[i] != 0) {
+          // The one-argument FIRST only tests whether its order slot has been initialized.
+          long order = firstLastKinds[i] == 6 ? Long.MIN_VALUE : value == null ? Long.MAX_VALUE : 0;
+          value = GenericRowData.of(value, order);
+        }
+        accumulator.setField(i, value);
       }
       for (int field = nativeFields.length; field < accumulator.getArity(); field++)
         accumulator.setField(
@@ -365,16 +422,26 @@ public final class StockOverFoldStateContract implements StockStateContract {
     configureNativeState(handle, persistent);
     requireEmpty(handle);
     transferState(backend, handle, true);
+    validateMembership(backend);
+    transferState(backend, handle, false);
+    importMembership(backend, handle, !ttl);
+    clear(backend);
+  }
+
+  void validateMembership(CheckpointableKeyedStateBackend<RowData> backend) throws Exception {
     int[] scalarFields = new int[kinds.length];
     for (int index = 1; index < kinds.length; index++)
       scalarFields[index] = scalarFields[index - 1] + widths[index - 1];
     for (var view : views)
       view.validate(
-          backend, state(backend), scalarFields, kinds, accumulatorType, this::validateKey);
-    transferState(backend, handle, false);
-    for (var view : views) view.importState(backend, handle);
+          backend, state(backend), scalarFields, kinds, accumulatorType, this::validateKey, ttl);
+  }
+
+  void importMembership(
+      CheckpointableKeyedStateBackend<RowData> backend, long handle, boolean includeNull)
+      throws Exception {
+    for (var view : views) view.importState(backend, handle, includeNull);
     if (!views.isEmpty()) Native.finishOverCanonicalDistinct(handle);
-    clear(backend);
   }
 
   void requireEmpty(long handle) {
@@ -408,8 +475,17 @@ public final class StockOverFoldStateContract implements StockStateContract {
         var row = new GenericRowData(bridge.getFieldCount());
         for (int i = 0; i < keyGetters.length; i++)
           row.setField(i, keyGetters[i].getFieldOrNull(key));
-        for (int i = 0; i < valueGetters.length; i++)
-          row.setField(nativeFields[i], valueGetters[i].getFieldOrNull(value));
+        for (int i = 0; i < valueGetters.length; i++) {
+          if (lagStates[i] != null) {
+            lagStates[i].encode(value, i, row, nativeFields[i]);
+          } else {
+            Object cell = valueGetters[i].getFieldOrNull(value);
+            if (firstLastKinds[i] != 0)
+              cell =
+                  RowData.createFieldGetter(bridgeValueType(i), 0).getFieldOrNull((RowData) cell);
+            row.setField(nativeFields[i], cell);
+          }
+        }
         for (int i = 0; i < decimalSumCounts.length; i++)
           if (decimalSumCounts[i] >= 0) {
             // Stock SUM omits its count. DISTINCT membership can recover it without replaying sums.
@@ -436,10 +512,7 @@ public final class StockOverFoldStateContract implements StockStateContract {
   }
 
   private void transfer(long handle, List<RowData> rows, boolean validating) {
-    try (var root =
-            preserveRowKeys
-                ? StockKeyedRowSchema.write(rows, bridge, bridgeSchema())
-                : RowDataArrowConverter.write(rows, bridge, NativeAllocator.SHARED);
+    try (var root = StockKeyedRowSchema.write(rows, bridge, bridgeSchema());
         var array = ArrowArray.allocateNew(NativeAllocator.SHARED);
         var schema = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
       Data.exportVectorSchemaRoot(

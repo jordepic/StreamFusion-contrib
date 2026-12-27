@@ -9,6 +9,8 @@ import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.paimon.flink.source.ContinuousFileStoreSource;
 import org.apache.paimon.flink.source.FileStoreSourceSplit;
+import org.apache.paimon.flink.source.FlinkSource;
+import org.apache.paimon.flink.source.StaticFileStoreSource;
 import org.apache.paimon.flink.source.PendingSplitsCheckpoint;
 import org.apache.paimon.flink.utils.TableScanUtils;
 import org.apache.paimon.predicate.Predicate;
@@ -64,6 +66,41 @@ public final class NativePaimonSource
     return new NativePaimonSource(table, projection, batchRows, -1, null, null, delegate);
   }
 
+  public static NativePaimonSource fromCheckpoint(
+      FileStoreTable table,
+      Source<?, ?, ?> released,
+      java.util.List<String> columns,
+      int batchRows,
+      int rowtimeIndex,
+      WatermarkExpression watermarkExpression) {
+    try {
+      if (released
+          .getClass()
+          .getName()
+          .equals("org.apache.paimon.flink.source.PaimonDataStreamSource")) {
+        var sourceField = released.getClass().getDeclaredField("source");
+        sourceField.setAccessible(true);
+        released = (Source<?, ?, ?>) sourceField.get(released);
+      }
+      if (released.getClass() != ContinuousFileStoreSource.class
+          && released.getClass() != StaticFileStoreSource.class) return null;
+      var readField = FlinkSource.class.getDeclaredField("readBuilder");
+      var projectionField = FlinkSource.class.getDeclaredField("rowData");
+      var limitField = FlinkSource.class.getDeclaredField("limit");
+      readField.setAccessible(true);
+      projectionField.setAccessible(true);
+      limitField.setAccessible(true);
+      if (projectionField.get(released) != null || limitField.get(released) != null) return null;
+      var read = (ReadBuilder) readField.get(released);
+      if (!read.readType().getFieldNames().equals(columns)) return null;
+      return new NativePaimonSource(
+          table, read, batchRows, rowtimeIndex, watermarkExpression, (FlinkSource) released);
+    } catch (ReflectiveOperationException incompatible) {
+      throw new IllegalStateException(
+          "Cannot read the released Paimon source projection", incompatible);
+    }
+  }
+
   private NativePaimonSource(
       FileStoreTable table,
       int[] projection,
@@ -72,14 +109,36 @@ public final class NativePaimonSource
       WatermarkExpression watermarkExpression,
       Predicate partitionPredicate,
       Source<?, FileStoreSourceSplit, PendingSplitsCheckpoint> delegate) {
+    this(
+        table,
+        projectedRead(table, projection, partitionPredicate, delegate == null),
+        batchRows,
+        rowtimeIndex,
+        watermarkExpression,
+        delegate);
+  }
+
+  private static ReadBuilder projectedRead(
+      FileStoreTable table, int[] projection, Predicate partitionPredicate, boolean streaming) {
+    if (streaming) TableScanUtils.streamingReadingValidate(table);
+    var read = table.newReadBuilder().withProjection(projection).dropStats();
+    if (partitionPredicate != null) read.withFilter(partitionPredicate);
+    return read;
+  }
+
+  private NativePaimonSource(
+      FileStoreTable table,
+      ReadBuilder read,
+      int batchRows,
+      int rowtimeIndex,
+      WatermarkExpression watermarkExpression,
+      Source<?, FileStoreSourceSplit, PendingSplitsCheckpoint> delegate) {
     if (batchRows <= 0) {
       throw new IllegalArgumentException("Paimon source batch size must be positive");
     }
-    if (delegate == null) TableScanUtils.streamingReadingValidate(table);
     this.table = table;
-    this.read = table.newReadBuilder().withProjection(projection).dropStats();
-    if (partitionPredicate != null) read.withFilter(partitionPredicate);
-    this.boundedBatch = delegate != null;
+    this.read = read;
+    this.boundedBatch = delegate != null && delegate.getBoundedness() == Boundedness.BOUNDED;
     this.delegate =
         delegate == null ? new ContinuousFileStoreSource(read, table.options(), null) : delegate;
     this.batchRows = batchRows;

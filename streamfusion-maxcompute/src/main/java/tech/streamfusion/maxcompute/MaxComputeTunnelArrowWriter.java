@@ -16,6 +16,8 @@ import org.apache.flink.odps.sink.common.AbstractWriteOperatorFactory;
 import org.apache.flink.odps.sink.common.OdpsWriteCoordinatorProvider;
 import org.apache.flink.odps.sink.common.OdpsWriteOperatorFactory.OdpsWriteOperatorFactoryBuilder;
 import org.apache.flink.odps.sink.insert.InsertFunction;
+import org.apache.flink.odps.sink.common.WriteOperationType;
+import org.apache.flink.odps.sink.upsert.UpsertFunction;
 import org.apache.flink.odps.sink.utils.WriterStatus;
 import org.apache.flink.odps.table.OdpsOptions;
 import org.apache.flink.odps.util.OdpsUtils;
@@ -29,24 +31,28 @@ import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ColumnarRecordMetrics;
 import tech.streamfusion.operator.RowDataArrowConverter;
 import tech.streamfusion.operator.TaskOffHeapMemory;
+import tech.streamfusion.arrow.ArrowConversion;
 
 /** Uses the coordinated Tunnel writer's checkpoint and block protocol with Arrow batches. */
 public final class MaxComputeTunnelArrowWriter {
   private MaxComputeTunnelArrowWriter() {}
 
   public static StreamOperatorFactory<Object> factory(OdpsWriteOperatorFactoryBuilder builder) {
-    return new Factory(builder);
+    return new Factory(builder, null);
+  }
+
+  public static StreamOperatorFactory<Object> checkpointFactory(
+      OdpsWriteOperatorFactoryBuilder builder) {
+    return new Factory(builder, builder.getRowType());
   }
 
   private static final class Factory extends AbstractWriteOperatorFactory<RowData> {
     private final OdpsWriteOperatorFactoryBuilder builder;
 
-    Factory(OdpsWriteOperatorFactoryBuilder builder) {
-      super(
-          builder.getConf(),
-          builder.isFileCached()
-              ? operator(new MaxComputeCachedArrowWriter.CachedInsert(builder))
-              : operator(new ArrowInsert(builder)));
+    Factory(
+        OdpsWriteOperatorFactoryBuilder builder,
+        org.apache.flink.table.types.logical.RowType checkpointRows) {
+      super(builder.getConf(), operation(builder, checkpointRows));
       this.builder = builder;
     }
 
@@ -61,16 +67,61 @@ public final class MaxComputeTunnelArrowWriter {
   }
 
   private static <F extends AbstractWriteFunction<RowData> & BatchWriterFunction> Operator operator(
-      F writer) {
-    return new Operator(writer, writer);
+      F writer, org.apache.flink.table.types.logical.RowType checkpointRows) {
+    return new Operator(writer, writer, checkpointRows);
+  }
+
+  private static Operator operation(
+      OdpsWriteOperatorFactoryBuilder builder,
+      org.apache.flink.table.types.logical.RowType checkpointRows) {
+    if (builder.isFileCached())
+      return operator(
+          new MaxComputeCachedArrowWriter.CachedInsert(builder, checkpointRows != null),
+          checkpointRows);
+    if (builder.getWriteOperationType() == WriteOperationType.UPSERT)
+      return operator(new ArrowUpsert(builder), checkpointRows);
+    return operator(new ArrowInsert(builder), checkpointRows);
+  }
+
+  private static org.apache.flink.configuration.Configuration arrowConfig(
+      OdpsWriteOperatorFactoryBuilder builder) {
+    var config = new org.apache.flink.configuration.Configuration(builder.getConf());
+    config.set(OdpsOptions.INSERT_ARROW_WRITER_ENABLE, true);
+    return config;
+  }
+
+  @FunctionalInterface
+  interface RowConsumer {
+    void accept(RowData row) throws IOException;
+  }
+
+  static void visitBatchRows(
+      org.apache.arrow.vector.VectorSchemaRoot root,
+      org.apache.flink.table.types.logical.RowType type,
+      RowConsumer consumer)
+      throws IOException {
+    var reader = ArrowConversion.createArrowReader(root, type);
+    var kinds =
+        (org.apache.arrow.vector.TinyIntVector)
+            root.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
+    for (int index = 0; index < root.getRowCount(); index++) {
+      RowData row = reader.read(index);
+      row.setRowKind(kinds == null ? RowKind.INSERT : RowKind.fromByteValue(kinds.get(index)));
+      consumer.accept(row);
+    }
   }
 
   private static final class Operator extends AbstractWriteOperator<RowData> {
     private final BatchWriterFunction writer;
+    private final org.apache.flink.table.types.logical.RowType checkpointRows;
 
-    Operator(AbstractWriteFunction<RowData> function, BatchWriterFunction writer) {
+    Operator(
+        AbstractWriteFunction<RowData> function,
+        BatchWriterFunction writer,
+        org.apache.flink.table.types.logical.RowType checkpointRows) {
       super(function);
       this.writer = writer;
+      this.checkpointRows = checkpointRows;
     }
 
     @Override
@@ -83,9 +134,17 @@ public final class MaxComputeTunnelArrowWriter {
 
     @Override
     public void processElement(StreamRecord<RowData> element) throws Exception {
-      // The released operator manages coordination. The physical edge carries ArrowBatch.
       StreamRecord<?> record = element;
-      var batch = (ArrowBatch) record.getValue();
+      Object input = record.getValue();
+      var batch =
+          input instanceof ArrowBatch
+              ? (ArrowBatch) input
+              : new ArrowBatch(
+                  RowDataArrowConverter.write(
+                      java.util.List.of(element.getValue()),
+                      checkpointRows,
+                      tech.streamfusion.operator.NativeAllocator.SHARED,
+                      true));
       ColumnarRecordMetrics.countIngested(getMetricGroup(), batch.rowCount());
       writer.write(batch);
     }
@@ -104,7 +163,7 @@ public final class MaxComputeTunnelArrowWriter {
 
     ArrowInsert(OdpsWriteOperatorFactoryBuilder builder) {
       super(
-          builder.getConf(),
+          arrowConfig(builder),
           builder.getOdpsConf(),
           TableIdentifier.of(
               builder.getProjectName(), builder.getSchemaName(), builder.getTableName()),
@@ -158,7 +217,8 @@ public final class MaxComputeTunnelArrowWriter {
         for (int row = 0; row < root.getRowCount(); row++) {
           if (kinds.get(row) != insert) {
             try (root) {
-              throw new UnsupportedOperationException("MaxCompute Tunnel INSERT requires insert rows");
+              throw new UnsupportedOperationException(
+                  "MaxCompute Tunnel INSERT requires insert rows");
             }
           }
         }
@@ -324,6 +384,109 @@ public final class MaxComputeTunnelArrowWriter {
     private static final class PartitionBatches {
       final ArrayDeque<org.apache.arrow.vector.VectorSchemaRoot> pending = new ArrayDeque<>();
       MaxComputeArrowBuffers.ExportPlan buffers;
+    }
+  }
+
+  /** Runs the released Tunnel upsert protocol with Arrow buffers while bootstrapping sessions. */
+  private static final class ArrowUpsert extends UpsertFunction implements BatchWriterFunction {
+    private final MaxComputeTunnelPartitions partitioning;
+    private transient Map<String, ArrayDeque<org.apache.arrow.vector.VectorSchemaRoot>> pending;
+    private transient long pendingRows;
+
+    ArrowUpsert(OdpsWriteOperatorFactoryBuilder builder) {
+      super(
+          builder.getConf(),
+          builder.getOdpsConf(),
+          TableIdentifier.of(
+              builder.getProjectName(), builder.getSchemaName(), builder.getTableName()),
+          builder.getPartition(),
+          builder.getDataSchema(),
+          builder.isDynamicPartition(),
+          builder.isGroupPartition(),
+          builder.isSupportPartitionGrouping(),
+          builder.getWriteOptions(),
+          builder.getPartitionAssigner(),
+          builder.getWriteOperationType(),
+          builder.getRowType());
+      partitioning =
+          new MaxComputeTunnelPartitions(
+              rowType,
+              dataSchema.getPartitionKeys(),
+              builder.getPartition(),
+              config.get(OdpsOptions.PARTITION_DEFAULT_VALUE));
+    }
+
+    @Override
+    public void open(org.apache.flink.configuration.Configuration configuration)
+        throws IOException {
+      pending = new LinkedHashMap<>();
+      super.open(configuration);
+    }
+
+    @Override
+    public void write(ArrowBatch batch) throws IOException {
+      var root = batch.root();
+      if (root.getRowCount() == 0) root.close();
+      else if (isDynamicPartition) partitioning.group(root, this::enqueue);
+      else enqueue(partition, root);
+    }
+
+    private void enqueue(String key, org.apache.arrow.vector.VectorSchemaRoot root)
+        throws IOException {
+      var queue = pending.computeIfAbsent(key, ignored -> new ArrayDeque<>());
+      queue.addLast(root);
+      pendingRows += root.getRowCount();
+      if (!sessionRequest.containsKey(key)) {
+        if (isGroupPartition) bootstrapForGroupPartition(key);
+        else sendBootstrapEvent(key);
+      }
+      if (!ready(key) && pendingRows >= 10_000) awaitSession();
+      if (ready(key)) drain(key, queue);
+    }
+
+    private boolean ready(String key) {
+      String session = sessionRequest.get(key);
+      return session != null && !session.isEmpty();
+    }
+
+    private void awaitSession() throws IOException {
+      try {
+        executor.yield();
+      } catch (InterruptedException failure) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Waiting for the MaxCompute Tunnel upsert coordinator", failure);
+      }
+    }
+
+    private void drain(String key, ArrayDeque<org.apache.arrow.vector.VectorSchemaRoot> queue)
+        throws IOException {
+      while (!queue.isEmpty()) {
+        try (var root = queue.removeFirst()) {
+          pendingRows -= root.getRowCount();
+          // Tunnel upsert accepts ArrayRecord. Reuse the released SDK conversion and writer.
+          visitBatchRows(root, rowType, row -> writeData(key, row));
+        }
+      }
+    }
+
+    @Override
+    protected void flushRemaining(boolean endInput, long checkpoint) throws IOException {
+      for (var entry : pending.entrySet()) {
+        if (entry.getValue().isEmpty()) continue;
+        while (!ready(entry.getKey())) awaitSession();
+        drain(entry.getKey(), entry.getValue());
+      }
+      super.flushRemaining(endInput, checkpoint);
+    }
+
+    @Override
+    protected void reset() {
+      if (pending != null) {
+        for (var queue : pending.values()) while (!queue.isEmpty()) queue.removeFirst().close();
+        pending.clear();
+      }
+      pendingRows = 0;
+      super.reset();
     }
   }
 }

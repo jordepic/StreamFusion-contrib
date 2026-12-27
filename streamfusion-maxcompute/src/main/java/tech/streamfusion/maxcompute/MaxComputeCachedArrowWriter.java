@@ -22,6 +22,7 @@ import org.apache.flink.odps.sink.cache.Buckets;
 import org.apache.flink.odps.sink.cache.InProgressFileWriter;
 import org.apache.flink.odps.sink.cache.PartitionBucketWriter;
 import org.apache.flink.odps.sink.common.OdpsWriteOperatorFactory.OdpsWriteOperatorFactoryBuilder;
+import org.apache.flink.odps.sink.common.WriteOperationType;
 import org.apache.flink.odps.sink.insert.FileCachedInsertFunction;
 import org.apache.flink.odps.sink.table.TunnelCommitMessage;
 import org.apache.flink.odps.sink.table.TunnelMultiBlockCommitMessage;
@@ -50,8 +51,9 @@ final class MaxComputeCachedArrowWriter {
       implements MaxComputeTunnelArrowWriter.BatchWriterFunction {
     private final MaxComputeTunnelPartitions partitioning;
     private final int maxBatchRows;
+    private final boolean checkpointInput, upsert;
 
-    CachedInsert(OdpsWriteOperatorFactoryBuilder builder) {
+    CachedInsert(OdpsWriteOperatorFactoryBuilder builder, boolean checkpointInput) {
       super(
           builder.getConf(),
           builder.getOdpsConf(),
@@ -65,6 +67,8 @@ final class MaxComputeCachedArrowWriter {
           builder.getPartitionAssigner(),
           builder.getWriteOperationType(),
           builder.getRowType());
+      this.checkpointInput = checkpointInput;
+      upsert = builder.getWriteOperationType() == WriteOperationType.UPSERT;
       long batchSize = config.get(OdpsOptions.INSERT_ARROW_WRITE_BATCH_SIZE);
       maxBatchRows = (int) Math.min(Integer.MAX_VALUE, Math.max(1, batchSize));
       partitioning =
@@ -82,7 +86,7 @@ final class MaxComputeCachedArrowWriter {
       // threads, processing timers, file rolls, writer acknowledgements and checkpoint state.
       Field writerField = field(Buckets.class, "bucketWriter");
       var files = (PartitionBucketWriter) writerField.get(buckets);
-      var codec = new CacheSerializer();
+      var codec = new CacheSerializer(checkpointInput ? rowType : null);
       field(PartitionBucketWriter.class, "inputSerializer").set(files, codec);
       var writer = new CachedBucketWriter(files);
       var assigner = new AssignedPartition();
@@ -163,6 +167,7 @@ final class MaxComputeCachedArrowWriter {
       @Override
       public DataWriter<RowData> openDataWriter(String partition, WriterInfo writer)
           throws IOException {
+        if (upsert) return new UpsertUpload(files.openDataWriter(partition, writer), rowType);
         String sessionId = writer == null ? null : ((PartitionWriterInfo) writer).getSessionId();
         var session =
             OdpsUtils.getOrCreateWriteSession(
@@ -213,11 +218,17 @@ final class MaxComputeCachedArrowWriter {
   }
 
   static TypeSerializer<RowData> cacheSerializer() {
-    return new CacheSerializer();
+    return new CacheSerializer(null);
   }
 
   private static final class CacheSerializer extends TypeSerializer<RowData> {
+    private static final int ARROW_SPILL = 0xA6A0_D05F;
     private final ArrowBatchSerializer arrow = new ArrowBatchSerializer(false);
+    private final RowType releasedType;
+
+    CacheSerializer(RowType releasedType) {
+      this.releasedType = releasedType;
+    }
 
     @Override
     public boolean isImmutableType() {
@@ -226,7 +237,7 @@ final class MaxComputeCachedArrowWriter {
 
     @Override
     public TypeSerializer<RowData> duplicate() {
-      return new CacheSerializer();
+      return new CacheSerializer(releasedType);
     }
 
     @Override
@@ -251,11 +262,24 @@ final class MaxComputeCachedArrowWriter {
 
     @Override
     public void serialize(RowData value, DataOutputView output) throws IOException {
+      if (releasedType != null) output.writeInt(ARROW_SPILL);
       arrow.serialize(((CachedBatch) value).batch, output);
     }
 
     @Override
     public RowData deserialize(DataInputView input) throws IOException {
+      if (releasedType != null) {
+        int length = input.readInt();
+        if (length != ARROW_SPILL) {
+          if (length < 0) throw new IOException("Unknown MaxCompute cached record format");
+          byte[] bytes = new byte[length];
+          input.readFully(bytes);
+          var row =
+              new org.apache.flink.table.data.binary.BinaryRowData(releasedType.getFieldCount());
+          row.pointTo(org.apache.flink.core.memory.MemorySegmentFactory.wrap(bytes), 0, length);
+          return row;
+        }
+      }
       return new CachedBatch(null, arrow.deserialize(input));
     }
 
@@ -266,22 +290,78 @@ final class MaxComputeCachedArrowWriter {
 
     @Override
     public void copy(DataInputView input, DataOutputView output) throws IOException {
+      if (releasedType != null) {
+        int length = input.readInt();
+        output.writeInt(length);
+        if (length != ARROW_SPILL) {
+          if (length < 0) throw new IOException("Unknown MaxCompute cached record format");
+          output.write(input, length);
+          return;
+        }
+      }
       arrow.copy(input, output);
     }
 
     @Override
     public boolean equals(Object other) {
-      return other instanceof CacheSerializer;
+      return other instanceof CacheSerializer
+          && java.util.Objects.equals(releasedType, ((CacheSerializer) other).releasedType);
     }
 
     @Override
     public int hashCode() {
-      return CacheSerializer.class.hashCode();
+      return java.util.Objects.hash(CacheSerializer.class, releasedType);
     }
 
     @Override
     public TypeSerializerSnapshot<RowData> snapshotConfiguration() {
       return new MaxComputeCacheSerializerSnapshot();
+    }
+  }
+
+  private static final class UpsertUpload implements DataWriter<RowData> {
+    private final DataWriter<RowData> writer;
+    private final RowType type;
+
+    UpsertUpload(DataWriter<RowData> writer, RowType type) {
+      this.writer = writer;
+      this.type = type;
+    }
+
+    @Override
+    public void addElement(RowData input) throws IOException {
+      if (input instanceof CachedBatch) {
+        try (var root = ((CachedBatch) input).batch.root()) {
+          MaxComputeTunnelArrowWriter.visitBatchRows(root, type, writer::addElement);
+        }
+      } else {
+        writer.addElement(input);
+      }
+    }
+
+    @Override
+    public void flush() throws IOException {
+      writer.flush();
+    }
+
+    @Override
+    public CommitInfo finish(long checkpoint) throws IOException {
+      return writer.finish(checkpoint);
+    }
+
+    @Override
+    public void reset() {
+      writer.reset();
+    }
+
+    @Override
+    public void abort() {
+      writer.abort();
+    }
+
+    @Override
+    public String sessionId() {
+      return writer.sessionId();
     }
   }
 
@@ -317,7 +397,14 @@ final class MaxComputeCachedArrowWriter {
 
     @Override
     public void addElement(RowData item) throws IOException {
-      try (var input = ((CachedBatch) item).batch.root()) {
+      try (var input =
+          item instanceof CachedBatch
+              ? ((CachedBatch) item).batch.root()
+              : tech.streamfusion.operator.RowDataArrowConverter.write(
+                  java.util.List.of(item),
+                  type,
+                  tech.streamfusion.operator.NativeAllocator.SHARED,
+                  true)) {
         if (input.getRowCount() == 0) return;
         if (writer == null) {
           writer =

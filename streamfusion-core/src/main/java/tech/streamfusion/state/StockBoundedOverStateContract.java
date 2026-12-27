@@ -1,5 +1,6 @@
 package tech.streamfusion.state;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -44,7 +45,7 @@ import tech.streamfusion.operator.NativeAllocator;
 import tech.streamfusion.operator.RowDataArrowConverter;
 
 /** Shared raw arithmetic and retained-input projection for released bounded OVER operators. */
-abstract class StockBoundedOverStateContract implements StockStateContract {
+public class StockBoundedOverStateContract implements StockStateContract {
   private static final long serialVersionUID = 1L;
   private static final int CHUNK_ROWS = 1024, CHUNK_BYTES = 4 * 1024 * 1024;
   private static final String ACC = "accState", INPUT = "inputState";
@@ -67,6 +68,8 @@ abstract class StockBoundedOverStateContract implements StockStateContract {
   private final int timeColumn;
   private final int hiddenCount;
   private final int[] accumulatorFields;
+  private final boolean derivedSelections;
+  private Map<String, StateDescriptor.Type> selectionViews = Map.of();
   private final RowType constants;
   private final byte[] constantBytes;
   private transient RowData constantRow;
@@ -91,6 +94,42 @@ abstract class StockBoundedOverStateContract implements StockStateContract {
       boolean processingRows,
       boolean eventRows,
       boolean cleanupEnabled) {
+    this(
+        keys,
+        keyType,
+        inputType,
+        accumulatorType,
+        keyColumns,
+        timeColumn,
+        kinds,
+        widths,
+        hiddenCount,
+        constants,
+        constantBytes,
+        precedingRows,
+        processingRows,
+        eventRows,
+        cleanupEnabled,
+        new boolean[kinds.length]);
+  }
+
+  public StockBoundedOverStateContract(
+      TypeSerializer<RowData> keys,
+      RowType keyType,
+      RowType inputType,
+      RowType accumulatorType,
+      int[] keyColumns,
+      int timeColumn,
+      int[] kinds,
+      int[] widths,
+      int hiddenCount,
+      RowType constants,
+      byte[] constantBytes,
+      long precedingRows,
+      boolean processingRows,
+      boolean eventRows,
+      boolean cleanupEnabled,
+      boolean[] frameDerived) {
     if ((processingRows || eventRows) && precedingRows <= 0)
       throw new IllegalArgumentException("Bounded ROWS width must be positive");
     if (eventRows && processingRows)
@@ -116,24 +155,48 @@ abstract class StockBoundedOverStateContract implements StockStateContract {
         || timeColumn < 0
         || timeColumn >= inputType.getFieldCount()
         || kinds.length == 0
-        || kinds.length != widths.length)
+        || kinds.length != widths.length
+        || kinds.length != frameDerived.length)
       throw new IllegalArgumentException("Invalid bounded OVER layout");
     int fields = 0;
+    var selectionFields = new java.util.BitSet();
+    boolean derives = false;
+    boolean distinct = false;
     for (int i = 0; i < kinds.length; i++) {
-      if (kinds[i] < 0
-          || kinds[i] >= 100
-          || !Set.of(0, 3, 4, 22).contains(kinds[i])
-          || widths[i] != (kinds[i] == 0 || kinds[i] == 4 ? 2 : 1))
+      int kind = kinds[i];
+      if (StockOverDistinctView.supportsAggregate(kind)) {
+        distinct = true;
+        kind -= 100;
+      }
+      if (isDerivedSelection(kind) || frameDerived[i]) {
+        selectionFields.set(fields, fields + widths[i]);
+        derives = true;
+      } else if (!Set.of(0, 3, 4, 22).contains(kind)
+          || widths[i] != (kind == 0 || kind == 4 ? 2 : 1))
         throw new IllegalArgumentException("Unqualified bounded OVER accumulator/view layout");
       fields += widths[i];
     }
-    if (fields + (hiddenCount >= 0 ? 1 : 0) != accumulatorType.getFieldCount()
-        || hiddenCount >= accumulatorType.getFieldCount()
+    derivedSelections = derives || distinct;
+    int scalarFields = fields + (hiddenCount >= 0 ? 1 : 0);
+    if (scalarFields > accumulatorType.getFieldCount()
+        || !distinct && scalarFields != accumulatorType.getFieldCount()
+        || hiddenCount >= scalarFields
         || (hiddenCount >= 0 && !accumulatorType.getTypeAt(hiddenCount).is(LogicalTypeRoot.BIGINT)))
       throw new IllegalArgumentException("Unowned bounded OVER accumulator fields");
+    for (int i = scalarFields; i < accumulatorType.getFieldCount(); i++) {
+      if (!(accumulatorType.getTypeAt(i) instanceof org.apache.flink.table.types.logical.RawType)
+          || !(((org.apache.flink.table.types.logical.RawType<?>) accumulatorType.getTypeAt(i))
+                  .getTypeSerializer()
+              instanceof org.apache.flink.table.dataview.NullSerializer))
+        throw new IllegalArgumentException("Unqualified bounded OVER DISTINCT placeholder");
+    }
     accumulatorFields =
-        java.util.stream.IntStream.range(0, accumulatorType.getFieldCount())
+        java.util.stream.IntStream.range(0, scalarFields)
             .filter(index -> index != hiddenCount)
+            .filter(
+                index ->
+                    !selectionFields.get(
+                        hiddenCount >= 0 && index > hiddenCount ? index - 1 : index))
             .toArray();
     nativeAccumulatorType =
         new RowType(
@@ -157,7 +220,7 @@ abstract class StockBoundedOverStateContract implements StockStateContract {
         new RowType.RowField(RowDataArrowConverter.ROW_KIND_COLUMN, new TinyIntType()));
     for (String name : List.of("__over_frame_time", "__over_frame_clock", "__over_frame_position"))
       append(nativeFields, name, new BigIntType(false));
-    for (int i = 0; i < fields; i++)
+    for (int i = 0; i < accumulatorFields.length; i++)
       append(nativeFields, "__over_frame_fold" + i, nativeAccumulatorType.getTypeAt(i).copy(true));
     append(nativeFields, "__over_frame_cleanup", new BigIntType());
     append(nativeFields, "__over_frame_last_trigger", new BigIntType());
@@ -182,6 +245,16 @@ abstract class StockBoundedOverStateContract implements StockStateContract {
     protocolType = new RowType(protocol);
   }
 
+  public static boolean isDerivedSelection(int kind) {
+    return kind == 1 || kind == 2 || kind == 5 || kind == 6;
+  }
+
+  public void withSelectionViews(Map<String, StateDescriptor.Type> views) {
+    if (!derivedSelections && !views.isEmpty())
+      throw new IllegalArgumentException("Unexpected bounded OVER selection views");
+    selectionViews = Map.copyOf(views);
+  }
+
   private static void append(List<RowType.RowField> fields, String base, LogicalType type) {
     String name = base;
     while (contains(fields, name)) name += "_";
@@ -203,6 +276,7 @@ abstract class StockBoundedOverStateContract implements StockStateContract {
     var descriptors = new LinkedHashMap<String, StateDescriptor.Type>();
     descriptors.put(ACC, StateDescriptor.Type.VALUE);
     descriptors.put(INPUT, StateDescriptor.Type.MAP);
+    descriptors.putAll(selectionViews);
     if (cleanupEnabled) descriptors.put(cleanupState, StateDescriptor.Type.VALUE);
     if (processingRows || eventRows) descriptors.put(COUNT, StateDescriptor.Type.VALUE);
     if (processingRows) descriptors.put(SMALLEST, StateDescriptor.Type.VALUE);
@@ -350,6 +424,8 @@ abstract class StockBoundedOverStateContract implements StockStateContract {
   public void exportState(
       CheckpointableKeyedStateBackend<RowData> backend, long handle, boolean persistent)
       throws Exception {
+    if (derivedSelections)
+      throw new IOException("Bounded OVER derived state supports one-way checkpoint import");
     clear(backend);
     try (var lists =
         new StockMapListSpool<Long, RowData>(

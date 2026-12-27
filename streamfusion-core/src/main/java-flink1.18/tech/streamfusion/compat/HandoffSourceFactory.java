@@ -19,12 +19,12 @@ import org.apache.flink.streaming.runtime.watermarkstatus.WatermarkStatus;
 import org.apache.flink.table.data.RowData;
 import tech.streamfusion.planner.NativePlannerExtensions;
 
-/** Keeps Flink's reader, coordinator, split serializers and source task at the perimeter. */
-final class HandoffSourceFactory extends SourceOperatorFactory<RowData> {
+/** Runs the chosen reader at the original source vertex with its inline output adapters. */
+final class HandoffSourceFactory<OUT> extends SourceOperatorFactory<OUT> {
   private final SourceOperatorFactory<?> stock;
   private final List<FlinkStreamOperator<?>> stages;
-  private final Source<RowData, ?, ?> source;
-  private final WatermarkStrategy<RowData> watermarks;
+  private final Source<OUT, ?, ?> source;
+  private final WatermarkStrategy<OUT> watermarks;
   private final boolean progressive;
   private final boolean adaptedCoordinator;
 
@@ -36,29 +36,66 @@ final class HandoffSourceFactory extends SourceOperatorFactory<RowData> {
     var coordinatorSource = prepareSource(source, loader);
     return stages.isEmpty() && source == coordinatorSource
         ? stock
-        : new HandoffSourceFactory(
+        : new HandoffSourceFactory<>(
             stock,
             stages,
             source,
             coordinatorSource,
             field(stock, "watermarkStrategy"),
-            field(stock, "emitProgressiveWatermarks"));
+            field(stock, "emitProgressiveWatermarks"),
+            source != coordinatorSource);
+  }
+
+  static String readerName(SourceOperatorFactory<?> candidate) {
+    Source<?, ?, ?> source = field(candidate, "source");
+    return source.getClass().getSimpleName();
+  }
+
+  static <OUT> SourceOperatorFactory<OUT> nativeReader(
+      SourceOperatorFactory<?> stock,
+      SourceOperatorFactory<OUT> candidate,
+      List<FlinkStreamOperator<?>> stages) {
+    Source<OUT, ?, ?> source = field(candidate, "source");
+    Source<?, ?, ?> released = field(stock, "source");
+    if (!sameSerializer(released.getSplitSerializer(), source.getSplitSerializer())
+        || !sameSerializer(
+            released.getEnumeratorCheckpointSerializer(),
+            source.getEnumeratorCheckpointSerializer())
+        || released.getBoundedness() != source.getBoundedness()) {
+      throw new IllegalArgumentException("native source changed the released checkpoint contract");
+    }
+    return new HandoffSourceFactory<>(
+        stock,
+        stages,
+        source,
+        source,
+        field(candidate, "watermarkStrategy"),
+        field(stock, "emitProgressiveWatermarks"),
+        true);
+  }
+
+  private static boolean sameSerializer(
+      org.apache.flink.core.io.SimpleVersionedSerializer<?> released,
+      org.apache.flink.core.io.SimpleVersionedSerializer<?> nativeSerializer) {
+    return released.getClass() == nativeSerializer.getClass()
+        && released.getVersion() == nativeSerializer.getVersion();
   }
 
   private HandoffSourceFactory(
       SourceOperatorFactory<?> stock,
       List<FlinkStreamOperator<?>> stages,
-      Source<RowData, ?, ?> source,
-      Source<RowData, ?, ?> coordinatorSource,
-      WatermarkStrategy<RowData> watermarks,
-      boolean progressive) {
+      Source<OUT, ?, ?> source,
+      Source<OUT, ?, ?> coordinatorSource,
+      WatermarkStrategy<OUT> watermarks,
+      boolean progressive,
+      boolean adaptedCoordinator) {
     super(coordinatorSource, watermarks, progressive, field(stock, "numCoordinatorWorkerThread"));
     this.stock = stock;
     this.stages = List.copyOf(stages);
     this.source = source;
     this.watermarks = watermarks;
     this.progressive = progressive;
-    this.adaptedCoordinator = source != coordinatorSource;
+    this.adaptedCoordinator = adaptedCoordinator;
     if (adaptedCoordinator) setCoordinatorListeningID(field(stock, "coordinatorListeningID"));
     setChainingStrategy(stock.getChainingStrategy());
   }
@@ -80,13 +117,13 @@ final class HandoffSourceFactory extends SourceOperatorFactory<RowData> {
 
   @Override
   @SuppressWarnings("unchecked")
-  public <T extends StreamOperator<RowData>> T createStreamOperator(
-      StreamOperatorParameters<RowData> parameters) {
+  public <T extends StreamOperator<OUT>> T createStreamOperator(
+      StreamOperatorParameters<OUT> parameters) {
     return (T) create(parameters, source);
   }
 
-  private <S extends SourceSplit> SourceOperator<RowData, S> create(
-      StreamOperatorParameters<RowData> p, Source<RowData, S, ?> delegate) {
+  private <S extends SourceSplit> SourceOperator<OUT, S> create(
+      StreamOperatorParameters<OUT> p, Source<OUT, S, ?> delegate) {
     var task = p.getContainingTask();
     var id = p.getStreamConfig().getOperatorID();
     var dispatcher = p.getOperatorEventDispatcher();
@@ -94,11 +131,11 @@ final class HandoffSourceFactory extends SourceOperatorFactory<RowData> {
     var taskManager = task.getEnvironment().getTaskManagerInfo();
 
     @SuppressWarnings("unchecked")
-    Output<StreamRecord<RowData>> converted =
+    Output<StreamRecord<OUT>> converted =
         HandoffOutput.bind(
             stages, task, p.getStreamConfig(), p.getProcessingTimeService(), p.getOutput());
     var operator =
-        new SourceOperator<RowData, S>(
+        new SourceOperator<OUT, S>(
             delegate::createReader,
             gateway,
             delegate.getSplitSerializer(),
@@ -108,10 +145,10 @@ final class HandoffSourceFactory extends SourceOperatorFactory<RowData> {
             taskManager.getTaskManagerExternalAddress(),
             progressive,
             task.getCanEmitBatchOfRecords()) {
-          private final DataOutput<RowData> ingress =
+          private final DataOutput<OUT> ingress =
               new DataOutput<>() {
                 @Override
-                public void emitRecord(StreamRecord<RowData> record) {
+                public void emitRecord(StreamRecord<OUT> record) {
                   getSourceMetricGroup().recordEmitted(record.getTimestamp());
                   converted.collect(record);
                 }
@@ -134,7 +171,7 @@ final class HandoffSourceFactory extends SourceOperatorFactory<RowData> {
               };
 
           @Override
-          public DataInputStatus emitNext(DataOutput<RowData> output) throws Exception {
+          public DataInputStatus emitNext(DataOutput<OUT> output) throws Exception {
             var status = super.emitNext(ingress);
             if (status == DataInputStatus.END_OF_DATA || status == DataInputStatus.STOPPED)
               HandoffOutput.finish(stages);

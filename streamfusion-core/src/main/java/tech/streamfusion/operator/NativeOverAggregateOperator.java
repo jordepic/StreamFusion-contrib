@@ -117,7 +117,8 @@ public class NativeOverAggregateOperator extends AbstractNativeStatefulOperator<
   private void configureEventPolling(long stateHandle) {
     if (!proctime
         && (frameKind == 0 || frameKind == 3)
-        && java.util.Arrays.stream(aggregateKinds).noneMatch(kind -> kind >= 10 && kind <= 12)
+        && (hasStockStateContract()
+            || java.util.Arrays.stream(aggregateKinds).noneMatch(kind -> kind >= 10 && kind <= 12))
         && eventTimeVersion == 1) Native.bindOverEventPollingTimers(stateHandle);
   }
 
@@ -192,7 +193,26 @@ public class NativeOverAggregateOperator extends AbstractNativeStatefulOperator<
       throw new IllegalStateException("OVER output is missing constant argument columns");
     }
     var fields = new java.util.ArrayList<>(root.getFieldVectors().subList(0, inputArity));
-    fields.addAll(root.getFieldVectors().subList(nativeArity, root.getFieldVectors().size()));
+    for (var vector : root.getFieldVectors().subList(nativeArity, root.getFieldVectors().size())) {
+      var field = vector.getField();
+      int cache = tech.streamfusion.arrow.StringCacheColumns.index(field);
+      if (cache < inputArity) {
+        fields.add(vector);
+      } else if (cache < nativeArity) {
+        vector.close();
+      } else {
+        var renamed =
+            new org.apache.arrow.vector.types.pojo.Field(
+                tech.streamfusion.arrow.StringCacheColumns.name(
+                    cache - constantType.getFieldCount()),
+                field.getFieldType(),
+                field.getChildren());
+        var pair = vector.getTransferPair(renamed, vector.getAllocator());
+        pair.transfer();
+        fields.add((org.apache.arrow.vector.FieldVector) pair.getTo());
+        vector.close();
+      }
+    }
     var result = new VectorSchemaRoot(fields);
     result.setRowCount(root.getRowCount());
     // The remaining vectors move to result; only the internal arguments are released here.

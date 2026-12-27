@@ -27,6 +27,7 @@ final class NativePaimonSourceExecNode extends ExecNodeBase<ArrowBatch>
   private final RowType output;
   private final ScanWatermarkSpec watermark;
   private final Predicate partitionPredicate;
+  private NativePaimonSource checkpointSource;
 
   NativePaimonSourceExecNode(
       ReadableConfig config,
@@ -48,6 +49,11 @@ final class NativePaimonSourceExecNode extends ExecNodeBase<ArrowBatch>
     this.partitionPredicate = partitionPredicate;
   }
 
+  NativePaimonSourceExecNode withCheckpointSource(NativePaimonSource source) {
+    checkpointSource = source;
+    return this;
+  }
+
   @Override
   protected Transformation<ArrowBatch> translateToPlanInternal(
       PlannerBase planner, ExecNodeConfig config) {
@@ -57,13 +63,15 @@ final class NativePaimonSourceExecNode extends ExecNodeBase<ArrowBatch>
             .mapToInt(table.rowType().getFieldNames()::indexOf)
             .toArray();
     var source =
-        new NativePaimonSource(
-            table,
-            projection,
-            4096,
-            watermark == null ? -1 : watermark.rowtimeIndex,
-            watermark == null ? null : watermark.expression,
-            partitionPredicate);
+        checkpointSource != null
+            ? checkpointSource
+            : new NativePaimonSource(
+                table,
+                projection,
+                4096,
+                watermark == null ? -1 : watermark.rowtimeIndex,
+                watermark == null ? null : watermark.expression,
+                partitionPredicate);
     WatermarkStrategy<ArrowBatch> strategy =
         watermark == null
             ? WatermarkStrategy.noWatermarks()

@@ -611,14 +611,15 @@ read and write allocation diagnostic.
 ## Flink 1.18 aligned checkpoint handoff
 
 [Aligned checkpoint handoff](../backends/canonical-state.md#flink-118-aligned-checkpoint-handoff)
-keeps the released MaxCompute source and sink on their existing Flink nodes. Their reader offsets,
-enumerator progress and writer and coordinator state restore through Flink. StreamFusion converts
-records at the existing boundaries and accelerates eligible SQL operators between them. The released
-enumerator can request the same version when a periodic scan overlaps a reader-triggered scan.
-During handoff, the coordinator applies each discovery result before running the next scan. The
-reader and checkpoint serializers remain those of the released connector.
+installs the native Arrow reader and eligible writers at the existing Flink nodes. The reader
+restores offsets and enumerator progress through the released serializers. The coordinator
+applies each discovery result before running the next scan, including when periodic discovery
+overlaps reader-triggered discovery.
 
-The emulator integration tests check append and CDC source progress, coordinated Tunnel upserts, and
-Storage API appends across a stock checkpoint and a subsequent StreamFusion checkpoint. A wire
-fixture checks Storage API real-time upserts through the same handoff, with the released writer's
-at-least-once semantics.
+Storage API writers retain barrier flushing and at-least-once semantics. Coordinated Tunnel upserts
+retain the released coordinator and session protocol. The native writer buffers Arrow batches
+while it waits for a session and uses the Tunnel SDK's record interface when it uploads mutations.
+Emulator tests check native installation, append and CDC source progress, count-only scans,
+coordinated Tunnel inserts and upserts, file-cached Tunnel upserts, and Storage API appends across
+a stock checkpoint and a subsequent StreamFusion checkpoint.
+A wire fixture checks Storage API real-time upserts through the same handoff.

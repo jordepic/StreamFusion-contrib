@@ -8,12 +8,15 @@ import org.apache.calcite.rex.RexLiteral;
 import org.apache.flink.core.memory.DataOutputSerializer;
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.data.StringData;
+import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.DecimalType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeFamily;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 
 /** Typed, stock-encoded literal arguments for an OVER operator's internal Arrow columns. */
@@ -44,7 +47,13 @@ public final class OverConstantArguments {
     for (int i = 0; i < literals.size(); i++) {
       var literal = literals.get(i);
       var type = FlinkTypeFactory.toLogicalType(literal.getType());
-      if (!type.is(LogicalTypeFamily.NUMERIC)) {
+      if (!type.is(LogicalTypeFamily.NUMERIC)
+          && !type.is(LogicalTypeFamily.CHARACTER_STRING)
+          && !type.is(LogicalTypeRoot.BOOLEAN)
+          && !type.is(LogicalTypeRoot.DATE)
+          && !type.is(LogicalTypeRoot.TIME_WITHOUT_TIME_ZONE)
+          && !type.is(LogicalTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)
+          && !type.is(LogicalTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)) {
         if (referenced.contains(i)) return Optional.empty();
         fields.add(new RowType.RowField("constant_" + i, new BigIntType(false)));
         row.setField(i, 0L);
@@ -70,6 +79,8 @@ public final class OverConstantArguments {
       case SMALLINT:
         return literal.getValueAs(Short.class);
       case INTEGER:
+      case DATE:
+      case TIME_WITHOUT_TIME_ZONE:
         return literal.getValueAs(Integer.class);
       case BIGINT:
         return literal.getValueAs(Long.class);
@@ -77,6 +88,16 @@ public final class OverConstantArguments {
         return literal.getValueAs(Float.class);
       case DOUBLE:
         return literal.getValueAs(Double.class);
+      case BOOLEAN:
+        return literal.getValueAs(Boolean.class);
+      case CHAR:
+      case VARCHAR:
+        return StringData.fromString(literal.getValueAs(String.class));
+      case TIMESTAMP_WITHOUT_TIME_ZONE:
+      case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+        var timestamp = literal.getValueAs(org.apache.calcite.util.TimestampString.class);
+        return TimestampData.fromLocalDateTime(
+            java.time.LocalDateTime.parse(timestamp.toString().replace(' ', 'T')));
       case DECIMAL:
         var decimal = (DecimalType) type;
         return DecimalData.fromBigDecimal(

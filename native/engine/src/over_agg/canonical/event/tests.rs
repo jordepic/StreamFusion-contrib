@@ -789,13 +789,11 @@ fn older_native_snapshots_without_cleanup_footer_still_restore_fold_deadlines() 
 }
 
 #[test]
-fn event_state_transfer_rejects_processing_time_unbound_distinct_and_selection_views() {
+fn event_state_transfer_rejects_processing_time_and_unbound_distinct() {
     for (frame, kind, proctime) in [
         (3, 0, true),
         (0, 0, true),
         (1, 0, true),
-        (1, 1, false),
-        (2, 1, false),
         (3, 100, false),
         (0, 100, false),
     ] {
@@ -812,10 +810,10 @@ fn event_state_transfer_rejects_processing_time_unbound_distinct_and_selection_v
 }
 
 #[test]
-fn arithmetic_bounded_pending_rows_can_be_staged_for_the_frame_adapter() {
-    for frame in [1, 2] {
+fn bounded_pending_rows_can_be_staged_for_arithmetic_and_selection_frames() {
+    for (frame, kind) in [(1, 0), (2, 0), (1, 1), (2, 1)] {
         let mut target =
-            OverWindowAggregator::new(vec![1], vec![0], 2, vec![1], vec![0], frame, 2, false);
+            OverWindowAggregator::new(vec![1], vec![kind], 2, vec![1], vec![0], frame, 2, false);
         target.bind_canonical_frame_inputs().unwrap();
         let input = timed(&[Some(1)], &[Some(1.0)], &[10]);
         target.import_canonical_pending(input.clone()).unwrap();

@@ -77,7 +77,7 @@ public final class StockOverDistinctView implements Serializable {
   }
 
   public static boolean supportsAggregate(int kind) {
-    return kind == 100 || kind == 103 || kind == 104 || kind == 122;
+    return kind >= 100 && kind <= 104 || kind == 122;
   }
 
   public static boolean supportsValueType(LogicalType type) {
@@ -285,7 +285,8 @@ public final class StockOverDistinctView implements Serializable {
       int[] scalarFields,
       int[] kinds,
       RowType accumulatorType,
-      java.util.function.Consumer<RowData> keyValidator)
+      java.util.function.Consumer<RowData> keyValidator,
+      boolean independentLifetime)
       throws Exception {
     var map = state(backend);
     var marker = nullState(backend);
@@ -303,7 +304,7 @@ public final class StockOverDistinctView implements Serializable {
             validateFlags(nullFlags);
           }
           var wrapped = accumulators.value();
-          if (wrapped == null && nullFlags != null)
+          if (!independentLifetime && wrapped == null && nullFlags != null)
             throw new IllegalStateException("OVER DISTINCT NULL membership has no scalar owner");
           var counts = new long[aggregates.length];
           var sums = new long[aggregates.length];
@@ -325,17 +326,30 @@ public final class StockOverDistinctView implements Serializable {
             }
           for (int slot = 0; slot < aggregates.length; slot++) {
             if (wrapped == null) {
-              if (counts[slot] != 0)
+              if (!independentLifetime && counts[slot] != 0)
                 throw new IllegalStateException("OVER DISTINCT membership has no scalar owner");
               continue;
             }
             var value = wrapped.getUserValue();
             int aggregate = aggregates[slot], field = scalarFields[aggregate];
             int kind = kinds[aggregate];
+            if (independentLifetime) {
+              if (kind == 3 || kind == 4) {
+                long current = value.getLong(field + (kind == 4 ? 1 : 0));
+                if (current < 0 || current > counts[slot])
+                  throw new IllegalStateException(
+                      "OVER DISTINCT scalar exceeds lifetime membership");
+              }
+              continue;
+            }
             if ((kind == 3 || kind == 4)
                 && value.getLong(field + (kind == 4 ? 1 : 0)) != counts[slot])
               throw new IllegalStateException("OVER DISTINCT scalar and membership count differ");
-            if (kind != 3) {
+            if (kind == 1 || kind == 2) {
+              if (value.isNullAt(field) != (counts[slot] == 0))
+                throw new IllegalStateException(
+                    "OVER DISTINCT extremum has no matching membership");
+            } else if (kind != 3) {
               var type = accumulatorType.getTypeAt(field);
               Object actual =
                   RowData.createFieldGetter(type.copy(true), field).getFieldOrNull(value);
@@ -422,7 +436,9 @@ public final class StockOverDistinctView implements Serializable {
     return count;
   }
 
-  void importState(CheckpointableKeyedStateBackend<RowData> backend, long handle) throws Exception {
+  void importState(
+      CheckpointableKeyedStateBackend<RowData> backend, long handle, boolean includeNull)
+      throws Exception {
     var map = state(backend);
     var marker = nullState(backend);
     var getters = new RowData.FieldGetter[keyType.getFieldCount()];
@@ -451,7 +467,7 @@ public final class StockOverDistinctView implements Serializable {
             }
         }
       }
-      if (bridge.getTypeAt(keyType.getFieldCount()).isNullable())
+      if (includeNull && bridge.getTypeAt(keyType.getFieldCount()).isNullable())
         try (var stream = backend.getKeys(name + "_null_state", VoidNamespace.INSTANCE)) {
           var keys = stream.iterator();
           while (keys.hasNext()) {

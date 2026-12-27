@@ -27,6 +27,56 @@ class PaimonAlignedCheckpointHandoffTest {
   @TempDir Path directory;
 
   @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "false,true"})
+  @Timeout(150)
+  void bucketUnawareAppendRestoresTheNativeWriter(boolean coordinatorCommit, boolean compaction)
+      throws Exception {
+    if (coordinatorCommit) {
+      org.junit.jupiter.api.Assumptions.assumeTrue(
+          java.util.Arrays.stream(org.apache.paimon.flink.FlinkConnectorOptions.class.getFields())
+              .anyMatch(field -> field.getName().equals("SINK_COORDINATOR_COMMIT_ENABLED")));
+    }
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql("CREATE TABLE input_rows(k BIGINT,v BIGINT) WITH ('bucket'='-1')");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT,v BIGINT) WITH ('bucket'='-1','write-only'='"
+            + !compaction
+            + "'"
+            + (coordinatorCommit ? ",'sink.coordinator-commit.enabled'='true'" : "")
+            + ")");
+    batch.executeSql("INSERT INTO input_rows VALUES (1,10),(2,20)").await();
+    String query = "INSERT INTO output_rows SELECT k,v+1 FROM input_rows";
+    String writer =
+        coordinatorCommit ? "NativePaimonCoordinatorCommitOperator" : "NativePaimonWriteOperator";
+    var accelerated =
+        compaction
+            ? new String[] {"NativePaimonSource", writer, "NativePaimonAppendCompactWorker"}
+            : new String[] {"NativePaimonSource", writer};
+    var output = table("output_rows");
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:11", "2:21"));
+      var vertices = fixture.vertices(stock);
+      var stockCheckpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      batch.executeSql("INSERT INTO input_rows VALUES (3,30)").await();
+      var nativeJob = fixture.submit(query, this::openCatalog, stockCheckpoint, true, accelerated);
+      assertEquals(vertices, fixture.vertices(nativeJob));
+      await(nativeJob, output, List.of("1:11", "2:21", "3:31"));
+      var nativeCheckpoint = fixture.checkpoint(nativeJob);
+      fixture.cancelAndWait(nativeJob);
+
+      batch.executeSql("INSERT INTO input_rows VALUES (4,40)").await();
+      var resumed = fixture.submit(query, this::openCatalog, nativeCheckpoint, true, accelerated);
+      assertEquals(vertices, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:11", "2:21", "3:31", "4:41"));
+      fixture.cancelAndWait(resumed);
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource({"2,true,false", "-1,false,false", "2,false,true", "-1,true,true"})
   @Timeout(150)
   void stockScanAndCommitterContinueAcrossNativeHandoff(
@@ -72,7 +122,14 @@ class PaimonAlignedCheckpointHandoffTest {
             GenericRow.ofKind(RowKind.UPDATE_BEFORE, 21L, 2L, 30L),
             GenericRow.ofKind(RowKind.UPDATE_AFTER, 21L, 2L, 34L));
       else batch.executeSql("INSERT INTO input_rows VALUES (1,9),(2,4)").await();
-      var nativeJob = fixture.submit(query, this::openCatalog, stockCheckpoint, true);
+      var nativeJob =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              stockCheckpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
       assertEquals(vertices, fixture.vertices(nativeJob));
       await(nativeJob, output, List.of("1:30", "2:34"));
       var nativeCheckpoint = fixture.checkpoint(nativeJob);
@@ -82,7 +139,14 @@ class PaimonAlignedCheckpointHandoffTest {
         commit(
             input, 3, GenericRow.ofKind(RowKind.DELETE, 12L, 1L, 11L), GenericRow.of(31L, 3L, 7L));
       else batch.executeSql("INSERT INTO input_rows VALUES (1,2),(3,7)").await();
-      var resumed = fixture.submit(query, this::openCatalog, nativeCheckpoint, true);
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              nativeCheckpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
       assertEquals(vertices, fixture.vertices(resumed));
       await(resumed, output, List.of(changelog ? "1:19" : "1:32", "2:34", "3:7"));
       fixture.cancelAndWait(resumed);

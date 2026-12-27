@@ -103,6 +103,32 @@ public interface NativePlannerExtension {
     return source;
   }
 
+  /** Replaces a released writer while keeping its input, state and commit protocol. */
+  default CheckpointWriter prepareCheckpointWriter(
+      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released) {
+    return null;
+  }
+
+  final class CheckpointWriter {
+    public final org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> factory;
+    public final String name;
+    public final boolean acceptsArrow;
+
+    public CheckpointWriter(
+        org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> factory, String name) {
+      this(factory, name, false);
+    }
+
+    public CheckpointWriter(
+        org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> factory,
+        String name,
+        boolean acceptsArrow) {
+      this.factory = factory;
+      this.name = name;
+      this.acceptsArrow = acceptsArrow;
+    }
+  }
+
   /** Whether a substituted sink keeps the original writer/committer state contract. */
   default boolean preservesStockSinkState(
       org.apache.flink.table.planner.plan.nodes.exec.ExecNode<?> sink) {
@@ -119,6 +145,17 @@ public interface NativePlannerExtension {
       org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink sink,
       org.apache.flink.configuration.ReadableConfig config,
       org.apache.flink.table.connector.ChangelogMode inputMode) {
+    return null;
+  }
+
+  /** Supplies an Arrow reader that uses the captured source's checkpoint serializers. */
+  default org.apache.flink.table.planner.plan.nodes.exec.ExecNode<
+          tech.streamfusion.operator.ArrowBatch>
+      lowerCheckpointSource(
+          org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalTableSourceScan
+              scan,
+          org.apache.flink.configuration.ReadableConfig config,
+          org.apache.flink.api.connector.source.Source<?, ?, ?> released) {
     return null;
   }
 

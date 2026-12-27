@@ -37,44 +37,8 @@ public final class NativePaimonMaintenance {
           continue;
         var input = (OneInputTransformation<?, ?>) transformation;
         var factory = input.getOperatorFactory();
-        if (factory.getClass() == AppendBypassCompactWorkerOperator.Factory.class
-            || factory.getClass() == AppendOnlySingleTableCompactionWorkerOperator.Factory.class) {
-          try {
-            var table = (FileStoreTable) field(factory.getClass(), "table").get(factory);
-            if (!table.primaryKeys().isEmpty() || !NativePaimonAppendRewriter.available()) continue;
-            var user = (String) field(factory.getClass(), "commitUser").get(factory);
-            boolean workerStreaming = PaimonVersion.appendWorkerStreaming(factory, streaming);
-            var replacement =
-                new NativePaimonAppendCompactWorker.Factory(
-                    table,
-                    user,
-                    workerStreaming,
-                    factory.getClass() == AppendBypassCompactWorkerOperator.Factory.class);
-            replacement.setChainingStrategy(factory.getChainingStrategy());
-            replacements.put(input, replacement);
-          } catch (ReflectiveOperationException failure) {
-            throw new IllegalStateException(
-                "Cannot adapt the released Paimon append worker", failure);
-          }
-          continue;
-        }
-        if (!PaimonVersion.isCompactionFactory(factory)) continue;
-        try {
-          var type = factory.getClass();
-          var table = (FileStoreTable) field(type, "table").get(factory);
-          var stock = (StoreSinkWrite.Provider) field(type, "storeSinkWriteProvider").get(factory);
-          var provider = PaimonCompactionProvider.wrap(table, stock, streaming, false, false);
-          if (provider == stock) continue;
-          String user = (String) field(type, "initialCommitUser").get(factory);
-          boolean full = field(type, "fullCompaction").getBoolean(factory);
-          StreamOperatorFactory<?> replacement =
-              PaimonVersion.compactionFactory(factory, table, provider, user, full);
-          replacement.setChainingStrategy(factory.getChainingStrategy());
-          replacements.put(input, replacement);
-        } catch (ReflectiveOperationException failure) {
-          throw new IllegalStateException(
-              "Cannot adapt the released Paimon compaction factory", failure);
-        }
+        var replacement = replacement(factory, streaming);
+        if (replacement != factory) replacements.put(input, replacement);
       }
     }
     try {
@@ -85,6 +49,40 @@ public final class NativePaimonMaintenance {
       throw new IllegalStateException("Cannot install the Paimon compaction worker", failure);
     }
     return replacements.size();
+  }
+
+  static StreamOperatorFactory<?> replacement(StreamOperatorFactory<?> factory, boolean streaming) {
+    try {
+      var type = factory.getClass();
+      if (type == AppendBypassCompactWorkerOperator.Factory.class
+          || type == AppendOnlySingleTableCompactionWorkerOperator.Factory.class) {
+        var table = (FileStoreTable) field(type, "table").get(factory);
+        if (!table.primaryKeys().isEmpty() || !NativePaimonAppendRewriter.available())
+          return factory;
+        var user = (String) field(type, "commitUser").get(factory);
+        var replacement =
+            new NativePaimonAppendCompactWorker.Factory(
+                table,
+                user,
+                PaimonVersion.appendWorkerStreaming(factory, streaming),
+                type == AppendBypassCompactWorkerOperator.Factory.class);
+        replacement.setChainingStrategy(factory.getChainingStrategy());
+        return replacement;
+      }
+      if (!PaimonVersion.isCompactionFactory(factory)) return factory;
+      var table = (FileStoreTable) field(type, "table").get(factory);
+      var stock = (StoreSinkWrite.Provider) field(type, "storeSinkWriteProvider").get(factory);
+      var provider = PaimonCompactionProvider.wrap(table, stock, streaming, false, false);
+      if (provider == stock) return factory;
+      String user = (String) field(type, "initialCommitUser").get(factory);
+      boolean full = field(type, "fullCompaction").getBoolean(factory);
+      var replacement = PaimonVersion.compactionFactory(factory, table, provider, user, full);
+      replacement.setChainingStrategy(factory.getChainingStrategy());
+      return replacement;
+    } catch (ReflectiveOperationException failure) {
+      throw new IllegalStateException(
+          "Cannot adapt the released Paimon compaction worker", failure);
+    }
   }
 
   static Field field(Class<?> type, String name) throws NoSuchFieldException {

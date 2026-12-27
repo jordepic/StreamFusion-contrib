@@ -58,8 +58,10 @@ final class OverAggregateMatcher {
             + " result " + call.getType().getFullTypeString();
       }
     }
-    if (!allWindowFunctions(group) && valueColumns(window, group, over.getInput().getRowType()) == null)
-      return "OVER: expected COUNT(*) or one supported argument per aggregate; direct AVG requires DECIMAL";
+    if (!allWindowFunctions(group)
+        && valueColumns(window, group, over.getInput().getRowType()) == null)
+      return "OVER: expected COUNT(*) or one supported argument per aggregate; direct AVG requires"
+          + " DECIMAL";
     return null;
   }
 
@@ -89,7 +91,7 @@ final class OverAggregateMatcher {
   }
 
   /** Native code for a non-aggregate window function, or -1 if it is not one we implement. */
-  private static int windowFunctionKind(SqlKind kind) {
+  static int windowFunctionKind(SqlKind kind) {
     switch (kind) {
       case ROW_NUMBER:
         return 10;
@@ -329,15 +331,21 @@ final class OverAggregateMatcher {
             && arguments.get(0).getType().isNullable()) return null;
       }
     }
+    if (!(offsetArgument instanceof RexInputRef)) return lagKind(value, -1, defaultColumn);
+    int offsetColumn = ((RexInputRef) offsetArgument).getIndex();
+    if (offsetColumn >= inputType.getFieldCount() + window.constants.size()) return null;
+    return lagKind(value, offsetColumn, defaultColumn);
+  }
+
+  static Integer lagKind(Integer value, int offsetColumn, int defaultColumn) {
+    if (value != null && (value < 0 || value == Integer.MAX_VALUE)) return null;
     if (value != null && value <= MAX_INLINE_LAG_OFFSET) {
       long kind = -1L - value - (defaultColumn + 1L) * (MAX_INLINE_LAG_OFFSET + 1);
       return kind >= EXTENDED_LAG_END ? (int) kind : null;
     }
-    if (!(offsetArgument instanceof RexInputRef) || defaultColumn + 1 >= LAG_COLUMN_LIMIT)
-      return null;
-    int offsetColumn = ((RexInputRef) offsetArgument).getIndex();
-    if (offsetColumn < 0 || offsetColumn >= LAG_COLUMN_LIMIT
-        || offsetColumn >= inputType.getFieldCount() + window.constants.size()) return null;
+    if (offsetColumn < 0
+        || offsetColumn >= LAG_COLUMN_LIMIT
+        || defaultColumn + 1 >= LAG_COLUMN_LIMIT) return null;
     // Reserve the lowest quarter of the signed i32 space for two 15-bit column indices.
     return Integer.MIN_VALUE + (offsetColumn << LAG_COLUMN_BITS) + (defaultColumn + 1);
   }

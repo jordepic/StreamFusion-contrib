@@ -82,6 +82,15 @@ public final class MaxComputePlannerExtension implements NativePlannerExtension 
   }
 
   @Override
+  public CheckpointWriter prepareCheckpointWriter(
+      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released) {
+    return sinkEnabled()
+        ? tech.streamfusion.maxcompute.MaxComputeCheckpointWriters.adapt(
+            released, MaxComputePlannerExtension::supportsLayout)
+        : null;
+  }
+
+  @Override
   public void addSubstitutions(List<StreamRule<?>> entries) {
     // Resolve the optional connector before the extension is registered.
     Class<?> source = OdpsDynamicTableSource.class;
@@ -192,8 +201,36 @@ public final class MaxComputePlannerExtension implements NativePlannerExtension 
         scan.getCluster(), scan.getTraitSet(), scan.getRowType(), source);
   }
 
+  @Override
+  @SuppressWarnings("unchecked")
+  public org.apache.flink.table.planner.plan.nodes.exec.ExecNode<ArrowBatch> lowerCheckpointSource(
+      StreamPhysicalTableSourceScan scan, ReadableConfig config, Source<?, ?, ?> released) {
+    var table = scan.getTable().unwrap(TableSourceTable.class);
+    if (!sourceEnabled()
+        || !isSource(table, OdpsDynamicTableSource.class)
+        || !(released instanceof OdpsSourceBase)) return null;
+    var watermark = ScanWatermarkSpec.of(scan, true);
+    if (watermark == ScanWatermarkSpec.UNSUPPORTED) return null;
+    var type = FlinkTypeFactory$.MODULE$.toLogicalRowType(scan.getRowType());
+    var source = source(table, type, watermark, false, (OdpsSourceBase<?>) released);
+    if (source == null) return null;
+    return (org.apache.flink.table.planner.plan.nodes.exec.ExecNode<ArrowBatch>)
+        new StreamPhysicalNativeMaxComputeSource(
+                scan.getCluster(), scan.getTraitSet(), scan.getRowType(), source)
+            .translateToExecNode();
+  }
+
   private static MaxComputeArrowSource<?> source(
       TableSourceTable table, RowType type, ScanWatermarkSpec watermark, boolean batch) {
+    return source(table, type, watermark, batch, null);
+  }
+
+  private static MaxComputeArrowSource<?> source(
+      TableSourceTable table,
+      RowType type,
+      ScanWatermarkSpec watermark,
+      boolean batch,
+      OdpsSourceBase<?> released) {
     if (type.getFieldCount() == 0
         || type.getChildren().stream().anyMatch(child -> !supportsSourceType(child))) {
       return null;
@@ -216,12 +253,16 @@ public final class MaxComputePlannerExtension implements NativePlannerExtension 
         copy.applyWatermark(null);
       }
       var connection = (OdpsConf) field(copy, "odpsConf");
-      var wireOnly = selectRowCountWitness(copy, connection);
+      var wireOnly = released == null ? selectRowCountWitness(copy, connection) : Set.<String>of();
       if (wireOnly == null) return null;
-      var provider = copy.getScanRuntimeProvider(ScanRuntimeProviderContext.INSTANCE);
-      if (!(provider instanceof SourceProvider)) return null;
-      var delegate = ((SourceProvider) provider).createSource();
-      if (!(delegate instanceof OdpsSourceBase)) return null;
+      OdpsSourceBase<?> delegate = released;
+      if (delegate == null) {
+        var provider = copy.getScanRuntimeProvider(ScanRuntimeProviderContext.INSTANCE);
+        if (!(provider instanceof SourceProvider)) return null;
+        var planned = ((SourceProvider) provider).createSource();
+        if (!(planned instanceof OdpsSourceBase)) return null;
+        delegate = (OdpsSourceBase<?>) planned;
+      }
       boolean bounded = delegate.getBoundedness() == Boundedness.BOUNDED;
       if (!bounded
           && (batch
@@ -231,19 +272,23 @@ public final class MaxComputePlannerExtension implements NativePlannerExtension 
         return null;
       }
       var limit = (Long) field(copy, "limit");
-      return new MaxComputeArrowSource<>(
-          (OdpsSourceBase<?>) delegate,
-          connection,
-          options,
-          type,
-          metadata,
-          wireOnly,
-          watermark == null ? -1 : watermark.rowtimeIndex,
-          watermark == null ? null : watermark.expression,
-          watermark == null ? 0 : watermark.idleTimeoutMillis,
-          bounded && limit != null && limit >= 0 ? limit : null,
-          watermark != null && watermark.emitOnEvent,
-          alignment);
+      var arrow =
+          new MaxComputeArrowSource<>(
+              delegate,
+              connection,
+              options,
+              type,
+              metadata,
+              wireOnly,
+              watermark == null ? -1 : watermark.rowtimeIndex,
+              watermark == null ? null : watermark.expression,
+              watermark == null ? 0 : watermark.idleTimeoutMillis,
+              bounded && limit != null && limit >= 0 ? limit : null,
+              watermark != null && watermark.emitOnEvent,
+              alignment);
+      if (released instanceof ContinuousOdpsSource) arrow.serializeCheckpointDiscovery();
+      if (released != null) arrow.acceptUnprojectedCheckpointData();
+      return arrow;
     } catch (ReflectiveOperationException | ClassCastException | LinkageError incompatible) {
       return null;
     }

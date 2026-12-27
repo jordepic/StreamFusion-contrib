@@ -69,6 +69,8 @@ public final class MaxComputeArrowSource<CheckpointT>
   private final Long splitRowLimit;
   private final boolean emitOnEvent;
   private final WatermarkAlignmentParams alignment;
+  private boolean serializedCheckpointDiscovery;
+  private boolean unprojectedCheckpointData;
 
   public MaxComputeArrowSource(
       OdpsSourceBase<CheckpointT> delegate,
@@ -166,16 +168,31 @@ public final class MaxComputeArrowSource<CheckpointT>
     return delegate.getBoundedness();
   }
 
+  public void serializeCheckpointDiscovery() {
+    serializedCheckpointDiscovery = true;
+  }
+
+  public void acceptUnprojectedCheckpointData() {
+    unprojectedCheckpointData = true;
+  }
+
+  private SplitEnumeratorContext<OdpsSourceSplit> discoveryContext(
+      SplitEnumeratorContext<OdpsSourceSplit> context) {
+    return serializedCheckpointDiscovery
+        ? MaxComputeCheckpointHandoffSource.serializeDiscovery(context)
+        : context;
+  }
+
   @Override
   public SplitEnumerator<OdpsSourceSplit, CheckpointT> createEnumerator(
       SplitEnumeratorContext<OdpsSourceSplit> context) throws Exception {
-    return delegate.createEnumerator(context);
+    return delegate.createEnumerator(discoveryContext(context));
   }
 
   @Override
   public SplitEnumerator<OdpsSourceSplit, CheckpointT> restoreEnumerator(
       SplitEnumeratorContext<OdpsSourceSplit> context, CheckpointT checkpoint) throws Exception {
-    return delegate.restoreEnumerator(context, checkpoint);
+    return delegate.restoreEnumerator(discoveryContext(context), checkpoint);
   }
 
   @Override
@@ -297,9 +314,10 @@ public final class MaxComputeArrowSource<CheckpointT>
         new org.apache.arrow.vector.types.pojo.Schema(
             outputLayout.getFields().subList(0, rowType.getFieldCount() - metadata.size()));
     private final MaxComputeArrowBuffers.ImportPlan snapshotBuffers =
-        new MaxComputeArrowBuffers.ImportPlan(layout, wireOnlyFields);
+        new MaxComputeArrowBuffers.ImportPlan(layout, wireOnlyFields, unprojectedCheckpointData);
     private final MaxComputeArrowBuffers.ImportPlan incrementalBuffers =
-        new MaxComputeArrowBuffers.ImportPlan(layout, incrementalColumns());
+        new MaxComputeArrowBuffers.ImportPlan(
+            layout, incrementalColumns(), unprojectedCheckpointData);
     private final WatermarkExpression.Evaluator watermarks =
         watermark == null ? null : watermark.open();
     private final long maxRows = splitRowLimit == null ? Long.MAX_VALUE : splitRowLimit;

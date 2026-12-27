@@ -25,6 +25,7 @@ public final class NativePaimonCoordinatorCommitOperator
 
   private final int partitionArity;
   private final RowType rowType;
+  private final org.apache.paimon.table.sink.RowKeyExtractor checkpointKeys;
 
   NativePaimonCoordinatorCommitOperator(
       StreamOperatorParameters<Committable> parameters,
@@ -35,11 +36,13 @@ public final class NativePaimonCoordinatorCommitOperator
     super(parameters, table, provider, commitUser, gateway);
     partitionArity = table.partitionKeys().size();
     rowType = LogicalTypeConversion.toLogicalType(table.rowType());
+    checkpointKeys = table.createRowKeyExtractor();
   }
 
   @Override
   public void initializeState(org.apache.flink.runtime.state.StateInitializationContext context)
       throws Exception {
+    tech.streamfusion.operator.NativeAllocator.initializeFor(this);
     super.initializeState(context);
     if (options.get(org.apache.paimon.flink.FlinkConnectorOptions.SINK_USE_MANAGED_MEMORY)) {
       ((NativeAppendSinkWrite) write)
@@ -54,28 +57,66 @@ public final class NativePaimonCoordinatorCommitOperator
   @Override
   @SuppressWarnings("rawtypes")
   public void processElement(StreamRecord element) throws Exception {
-    BucketedArrowBatch batch = (BucketedArrowBatch) element.getValue();
-    NativePaimonWriteOperator.writeAppendBundle(
-        write, PaimonPartitions.fromBytes(batch.partition(), partitionArity), batch, rowType);
+    Object input = element.getValue();
+    if (input instanceof BucketedArrowBatch) {
+      var batch = (BucketedArrowBatch) input;
+      NativePaimonWriteOperator.writeAppendBundle(
+          write, PaimonPartitions.fromBytes(batch.partition(), partitionArity), batch, rowType);
+      return;
+    }
+    var row = (org.apache.paimon.data.InternalRow) input;
+    checkpointKeys.setRecord(row);
+    try {
+      var root =
+          tech.streamfusion.operator.RowDataArrowConverter.write(
+              java.util.List.of(new org.apache.paimon.flink.FlinkRowData(row)),
+              rowType,
+              tech.streamfusion.operator.NativeAllocator.SHARED,
+              true);
+      NativePaimonWriteOperator.writeAppendBundle(
+          write, checkpointKeys.partition(), checkpointKeys.bucket(), root, rowType);
+    } finally {
+      checkpointKeys.setRecord(null);
+    }
   }
 
   public static final class Factory extends TableWriteOperator.Factory<BucketedArrowBatch>
       implements CoordinatedOperatorFactory<Committable> {
 
     private final Committer.Factory<Committable, ManifestCommittable> committerFactory;
+    private final CoordinatedOperatorFactory<?> released;
 
     public Factory(
         FileStoreTable table,
         StoreSinkWrite.Provider provider,
         String commitUser,
         Committer.Factory<Committable, ManifestCommittable> committerFactory) {
+      this(table, provider, commitUser, committerFactory, null);
+    }
+
+    private Factory(
+        FileStoreTable table,
+        StoreSinkWrite.Provider provider,
+        String commitUser,
+        Committer.Factory<Committable, ManifestCommittable> committerFactory,
+        CoordinatedOperatorFactory<?> released) {
       super(table, provider, commitUser);
       this.committerFactory = committerFactory;
+      this.released = released;
+    }
+
+    static Factory forCheckpoint(
+        FileStoreTable table,
+        StoreSinkWrite.Provider provider,
+        String commitUser,
+        CoordinatedOperatorFactory<?> released) {
+      return new Factory(table, provider, commitUser, null, released);
     }
 
     @Override
     public OperatorCoordinator.Provider getCoordinatorProvider(
         String operatorName, OperatorID operatorID) {
+      if (released != null) return released.getCoordinatorProvider(operatorName, operatorID);
       return new CommittingWriteOperatorCoordinator.Provider(
           operatorID, committerFactory, true, initialCommitUser, true);
     }

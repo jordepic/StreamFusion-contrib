@@ -47,6 +47,44 @@ import org.apache.paimon.utils.StatsCollectorFactories;
 final class PaimonVersion {
   private PaimonVersion() {}
 
+  static StoreSinkWrite checkpointKeyValueWrite(
+      FileStoreTable table,
+      StoreSinkWrite delegate,
+      org.apache.paimon.flink.sink.StoreSinkWriteState state,
+      String commitUser) {
+    if (isPostpone(table)) {
+      return new NativeKeyValueSinkWrite(
+          table,
+          delegate,
+          String.format(
+              "%s-u-%s-s-%d-w-",
+              table.coreOptions().dataFilePrefix(), commitUser, state.getSubtaskId()));
+    }
+    return new NativeKeyValueSinkWrite(table, delegate, state);
+  }
+
+  static boolean isPostpone(FileStoreTable table) {
+    return table.bucketMode() == org.apache.paimon.table.BucketMode.POSTPONE_MODE;
+  }
+
+  static boolean hasLogSink(
+      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> factory) {
+    return false;
+  }
+
+  static org.apache.flink.streaming.api.operators.StreamOperatorFactory<?>
+      checkpointCoordinatorWriter(
+          FileStoreTable table,
+          StoreSinkWrite.Provider provider,
+          String commitUser,
+          org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released) {
+    return NativePaimonCoordinatorCommitOperator.Factory.forCheckpoint(
+        table,
+        provider,
+        commitUser,
+        (org.apache.flink.streaming.api.operators.CoordinatedOperatorFactory<?>) released);
+  }
+
   static org.apache.flink.api.connector.source.Source<
           tech.streamfusion.operator.ArrowBatch,
           org.apache.paimon.flink.source.FileStoreSourceSplit,

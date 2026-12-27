@@ -121,9 +121,13 @@ impl OverWindowAggregator {
         let OverInner::Bounded(inner) = &self.inner else {
             return Err(invalid("frame transfer requires a bounded OVER"));
         };
-        if inner.arithmetic_slots.len() != inner.kinds.len() || !inner.string_view_slots.is_empty()
-        {
-            return Err(invalid("frame transfer requires complete raw arithmetic; selection views transfer separately"));
+        if inner.kinds.iter().enumerate().any(|(slot, kind)| {
+            !inner.arithmetic_slots.contains(&slot)
+                && !matches!(kind, 1 | 2 | 5 | 6 | 101 | 102 | 103)
+        }) {
+            return Err(invalid(
+                "frame transfer requires complete raw arithmetic or derived selections",
+            ));
         }
         if self.proctime && !inner.rows_frame {
             return Err(invalid("processing-time RANGE frame is not admitted"));
@@ -139,7 +143,8 @@ impl OverWindowAggregator {
         let inner = self.canonical_frame()?;
         let last = batch.num_rows() - 1;
         let mut column = offset;
-        for (&kind, ty) in inner.kinds.iter().zip(&inner.value_types) {
+        for &slot in &inner.arithmetic_slots {
+            let (kind, ty) = (inner.kinds[slot], &inner.value_types[slot]);
             let state = OverAggState::bounded(kind, ty);
             if matches!(
                 &state.agg,
@@ -445,9 +450,10 @@ impl OverWindowAggregator {
     ) -> Result<FrameChunk, DataFusionError> {
         let inner = self.canonical_frame()?;
         let folds = inner.fold_types.clone();
+        let transfer_folds = &folds[..inner.arithmetic_width];
         let arity = batch
             .num_columns()
-            .checked_sub(METADATA_COLUMNS + folds.len())
+            .checked_sub(METADATA_COLUMNS + transfer_folds.len())
             .ok_or_else(|| invalid("frame input schema is incomplete"))?;
         if batch.num_rows() == 0 {
             return Err(invalid("empty retained partition"));
@@ -468,7 +474,7 @@ impl OverWindowAggregator {
             )),
             batch.columns()[..arity].to_vec(),
         )?;
-        let expected = frame_schema(original.schema().as_ref(), &folds);
+        let expected = frame_schema(original.schema().as_ref(), transfer_folds);
         if batch
             .schema()
             .fields()
@@ -591,7 +597,7 @@ impl OverWindowAggregator {
                 return Err(invalid("raw frame state must occur only on the final row"));
             }
         }
-        let cleanup_column = state_offset + folds.len();
+        let cleanup_column = state_offset + transfer_folds.len();
         let cleanup = (!batch.column(cleanup_column).is_null(last))
             .then(|| column_at_i64(batch, cleanup_column).value(last));
         let last_trigger = (!batch.column(cleanup_column + 1).is_null(last))
@@ -640,7 +646,7 @@ impl OverWindowAggregator {
         if keys.iter().any(|row| row.data() != key.0.as_ref()) {
             return Err(invalid("mixed or duplicate retained partition"));
         }
-        let fold = (0..folds.len())
+        let fold = (0..transfer_folds.len())
             .map(|index| ScalarValue::try_from_array(batch.column(state_offset + index), last))
             .collect::<Result<Vec<_>, _>>()?;
         let mut work = self.memory.temporary_reservation();

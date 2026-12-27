@@ -2176,9 +2176,13 @@ boundary without skipping the existing connector tests on either line.
 ### Flink 1.18 aligned checkpoint handoff
 
 With [aligned checkpoint handoff](../backends/canonical-state.md#flink-118-aligned-checkpoint-handoff)
-enabled, the SQL planner retains the released Paimon reader, writer and committer. Flink restores
-their checkpoint state and StreamFusion converts rows at their existing graph boundaries.
-`PaimonAlignedCheckpointHandoffTest` checks committed results for fixed and dynamic buckets
-with both append-only input and primary-key changelogs containing updates and deletes. It compares
-the deployed graph across a stock checkpoint and a subsequent StreamFusion checkpoint. The current
-Paimon 2.0.0 profile and the Paimon 1.0.0 compatibility profile share this test.
+enabled, StreamFusion installs its native reader and writer at the released connector's vertices.
+The reader resumes the released split offsets and enumerator state. The writer uses the released
+bucket assignments, state and commit protocol. On Paimon 2.0 this includes bucket-unaware append
+with either a downstream committer or a JobManager coordinator.
+`PaimonAlignedCheckpointHandoffTest` compares the deployed graph and committed rows across a
+stock checkpoint and a subsequent StreamFusion checkpoint. It checks native reader and writer
+installation for fixed and dynamic primary-key buckets, append and CDC sources, and
+bucket-unaware append sinks. `PaimonCoordinatorCommitRecoveryTest` restores a released writer's
+pending committables into the native writer. It checks recovery both before and after the
+checkpoint's data was committed to the table.

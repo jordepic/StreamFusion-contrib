@@ -1611,10 +1611,19 @@ impl BoundedOverAggregator {
                     .flatten()
                     .map(|views| views.into_vec())
                     .unwrap_or_else(|| {
-                        self.string_view_slots
+                        let mut views = self
+                            .string_view_slots
                             .iter()
                             .map(|&slot| StringView::new(self.kinds[slot]))
-                            .collect()
+                            .collect::<Vec<_>>();
+                        for previous in &self.keys.get(key).unwrap()[..i] {
+                            for (&slot, view) in self.string_view_slots.iter().zip(&mut views) {
+                                if let Some(text) = previous.text_value(slot) {
+                                    view.add(text, previous.java_cache(slot));
+                                }
+                            }
+                        }
+                        views
                     });
                 string_running.insert(ByteKey::from(key), (0, i, views));
             }
@@ -2682,7 +2691,6 @@ impl OverInner {
 
     /// Rebuilds one key's running state from persisted scalars — the same emit()/restore round
     /// trip the raw snapshot uses.
-    #[cfg(feature = "rocksdb-state")]
     fn seed_key(&mut self, key: &[u8], scalars: &[ScalarValue]) {
         match self {
             OverInner::Aggregates(inner) => {
@@ -2710,7 +2718,6 @@ impl OverInner {
     }
 
     /// One folded key's updated state scalars, for the write-through.
-    #[cfg(feature = "rocksdb-state")]
     fn export_key(&self, key: &[u8]) -> Vec<ScalarValue> {
         match self {
             OverInner::Aggregates(inner) => inner

@@ -62,16 +62,22 @@ class PaimonCoordinatorCommitRecoveryTest {
   @ValueSource(booleans = {false, true})
   @Timeout(60)
   void recoveryReplaysPendingCommitsExactlyOnce(boolean committedBeforeFailure) throws Exception {
-    FileStoreTable stock = runRecovery(false, committedBeforeFailure);
-    FileStoreTable ours = runRecovery(true, committedBeforeFailure);
+    FileStoreTable stock = runRecovery(false, false, committedBeforeFailure);
+    FileStoreTable ours = runRecovery(true, true, committedBeforeFailure);
+    FileStoreTable migrated = runRecovery(false, true, committedBeforeFailure);
     assertEquals(List.of("1|10", "2|20", "3|30"), PaimonTestTables.readRows(ours, ours.rowType()));
     assertEquals(
         PaimonTestTables.readRows(stock, stock.rowType()),
         PaimonTestTables.readRows(ours, ours.rowType()));
     assertEquals(snapshots(stock), snapshots(ours));
+    assertEquals(
+        PaimonTestTables.readRows(stock, stock.rowType()),
+        PaimonTestTables.readRows(migrated, migrated.rowType()));
+    assertEquals(snapshots(stock), snapshots(migrated));
   }
 
-  private static FileStoreTable runRecovery(boolean nativeWriter, boolean committedBeforeFailure)
+  private static FileStoreTable runRecovery(
+      boolean nativeWriter, boolean nativeRestore, boolean committedBeforeFailure)
       throws Exception {
     FileStoreTable table = createTable();
     List<OperatorEvent> events = new ArrayList<>();
@@ -118,7 +124,7 @@ class PaimonCoordinatorCommitRecoveryTest {
       MockOperatorCoordinatorContext restoredContext =
           new MockOperatorCoordinatorContext(new OperatorID(), 1);
       try (var coordinator = coordinator(table, restoredContext);
-          var harness = harness(table, nativeWriter, events::add)) {
+          var harness = harness(table, nativeRestore, events::add)) {
         coordinator.resetToCheckpoint(2, coordinatorState);
         coordinator.start();
         coordinator.waitProcessAllActions();
@@ -144,7 +150,7 @@ class PaimonCoordinatorCommitRecoveryTest {
         assertFalse(
             restoredContext.isJobFailed(),
             restoredContext.getJobFailureReason() + " snapshots=" + snapshots(table));
-        feed(harness, nativeWriter, 3);
+        feed(harness, nativeWriter && nativeRestore, 3);
         harness.processWatermark(new Watermark(300));
         harness.prepareSnapshotPreBarrier(4);
         harness.snapshot(4, 40);
