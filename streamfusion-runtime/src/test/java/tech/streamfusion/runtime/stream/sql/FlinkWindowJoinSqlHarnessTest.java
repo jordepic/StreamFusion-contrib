@@ -16,6 +16,8 @@ import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.runtime.common.NativeParity;
 
 /**
@@ -97,6 +99,19 @@ class FlinkWindowJoinSqlHarnessTest {
             + "(SELECT * FROM TABLE(TUMBLE(TABLE B, DESCRIPTOR(rt), INTERVAL '1' SECOND))) b "
             + "ON a.k = b.k AND a.window_start = b.window_start AND a.window_end = b.window_end "
             + "AND a.v < b.v");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"EXISTS", "NOT EXISTS"})
+  void windowExistenceJoinMatchesHost(String existence) throws Exception {
+    NativeParity.assertParity(
+        FlinkWindowJoinSqlHarnessTest::dataStreamEnvironment,
+        "SELECT a.k, a.v FROM (SELECT * FROM TABLE(TUMBLE(TABLE A, DESCRIPTOR(rt),"
+            + " INTERVAL '1' SECOND))) a WHERE "
+            + existence
+            + " (SELECT 1 FROM TABLE(TUMBLE(TABLE B, DESCRIPTOR(rt), INTERVAL '1' SECOND)) b"
+            + " WHERE a.k = b.k AND a.window_start = b.window_start"
+            + " AND a.window_end = b.window_end AND a.v < b.v)");
   }
 
   @Test

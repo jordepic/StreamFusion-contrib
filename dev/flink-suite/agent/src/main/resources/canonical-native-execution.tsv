@@ -62,8 +62,8 @@ org.apache.flink.table.planner.plan.nodes.exec.stream.WindowJoinEventTimeRestore
 org.apache.flink.table.planner.plan.nodes.exec.stream.WindowJoinEventTimeRestoreTest#testRestore	program=window_join_full_outer_tumble_event_time	NativeWindowJoinOperator
 org.apache.flink.table.planner.plan.nodes.exec.stream.WindowJoinEventTimeRestoreTest#testRestore	program=window_join_hop_event_time	NativeWindowJoinOperator
 org.apache.flink.table.planner.plan.nodes.exec.stream.WindowJoinEventTimeRestoreTest#testRestore	program=window_join_cumulate_event_time	NativeWindowJoinOperator
-org.apache.flink.table.planner.plan.nodes.exec.stream.WindowJoinEventTimeRestoreTest#testRestore	program=window_join_semi_tumble_event_time	!@NativeWindowJoinOperator:window join: semi/anti retain the released stock state owner&&StockWindowJoin
-org.apache.flink.table.planner.plan.nodes.exec.stream.WindowJoinEventTimeRestoreTest#testRestore	program=window_join_anti_tumble_event_time	!@NativeWindowJoinOperator:window join: semi/anti retain the released stock state owner&&StockWindowJoin
+org.apache.flink.table.planner.plan.nodes.exec.stream.WindowJoinEventTimeRestoreTest#testRestore	program=window_join_semi_tumble_event_time	@resume:NativeWindowJoinOperator
+org.apache.flink.table.planner.plan.nodes.exec.stream.WindowJoinEventTimeRestoreTest#testRestore	program=window_join_anti_tumble_event_time	@resume:NativeWindowJoinOperator
 org.apache.flink.table.planner.plan.nodes.exec.stream.WindowRankRestoreTest#testRestore	program=window_rank_tumble_tvf_min_top_n	@resume:NativeColumnarWindowRankOperator
 org.apache.flink.table.planner.plan.nodes.exec.stream.WindowRankRestoreTest#testRestore	program=window_rank_tumble_tvf_agg_min_top_n	NativeColumnarWindowRankOperator
 org.apache.flink.table.planner.plan.nodes.exec.stream.WindowRankRestoreTest#testRestore	program=window_rank_tumble_tvf_max_top_n	@resume:NativeColumnarWindowRankOperator

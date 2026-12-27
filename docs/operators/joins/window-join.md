@@ -9,14 +9,17 @@ retracting/updating input falls it back per the [insert-only guard](../index.md#
 
 The same [scalar key whitelist](../window-aggregate.md#scalar-grouping-and-partition-keys)
 and type/residual conditions as the [interval join](interval-join.md) — a supported-type
-equi-key, null-dropping keys for a non-INNER join, a non-equi residual the native expression engine
-can express, and all four join types (INNER/LEFT/RIGHT/FULL) native — plus one condition specific to
-this shape: **both sides must carry the same time semantics**, either both event-time windows or
+equi-key, null-dropping keys, and a non-equi residual the native expression engine
+can express. INNER, LEFT, RIGHT, FULL, SEMI, and ANTI are native. **Both sides must carry the same
+time semantics**, either both event-time windows or
 both proctime windows. An event-time/proctime mismatch between the two sides' windowing isn't
 native.
 
 User equi-keys may be empty: both window bounds still participate in the join key, so rows
 match within the same window and the residual predicate still applies.
+SEMI (`EXISTS`) emits each left input row that has at least one right match. ANTI (`NOT EXISTS`)
+emits each left input row that has no right match, including windows with no right input.
+Duplicate right matches do not multiply the output of either join.
 
 An event-time window join closes each window on the watermark, like the windowed aggregate; a
 proctime window join closes it on a processing-time timer instead. Watermarks and bounded-input
@@ -24,8 +27,7 @@ completion do not fire an unfinished processing-time window.
 
 ## Falls back to Flink when
 
-- the join type isn't INNER, LEFT, RIGHT, or FULL;
-- the key columns aren't null-dropping for a non-INNER join;
+- the key columns use null-safe equality;
 - the equi-key type is outside the supported set;
 - the non-equi residual isn't expressible by the native expression engine;
 - the two sides' windowing doesn't share time semantics (one event-time, one proctime);
@@ -112,6 +114,12 @@ sink effects match the stock baseline. Unaligned checkpoints currently retain th
 join because canonical exchange reassembly is not yet bound; two negative planner controls
 verify this boundary.
 
+SEMI and ANTI use the same lists and timers as INNER and outer window joins. The Flink 1.18
+aligned RocksDB handoff tests cover both full and incremental checkpoints, RocksDB and heap timer
+queues, keyed and keyless windows, and TUMBLE, HOP, and CUMULATE. They check native processing,
+identical deployed job vertices and operator IDs, a second restore from a StreamFusion checkpoint,
+and committed output against a stock Flink run.
+
 Wider rescale/type/version matrices and residual predicates remain
 unqualified. The isolated job fixtures use BIGINT keys/payloads; they do not establish every
 supported data type. Released Flink 2.2.1 rejects processing-time window joins, so its event-time
@@ -123,11 +131,9 @@ Benchmarking and tuning of canonical handoff are deferred while functionality is
 ### Unchanged upstream restore fixtures
 
 The stock compiled-plan integration passes all eight unchanged released Flink 2.2.1
-`WindowJoinEventTimeRestoreTest` fixtures on both engines. Six require native window-join work
-(INNER/LEFT/RIGHT/FULL TUMBLE, INNER HOP and CUMULATE), with actual imported native rows also
-recorded. SEMI and ANTI keep the released stock operator: their contracts require the exact
-planner fallback, initialized stock lists/timer service, and successfully processed stock input.
-Native Calc work alone cannot satisfy either state route. The sources, frozen plans/savepoints
+`WindowJoinEventTimeRestoreTest` fixtures on both engines. All eight require native window-join work.
+The SEMI and ANTI contracts also require positive native state import and continued input in that
+same operator. The sources, frozen plans/savepoints
 and expected results come from the released test artifact. These controls qualify those fixtures;
 they do not qualify the remaining full #569 matrix. Ordinary SQL binding is described below.
 See the [savepoint lane](../../upstream-flink-suite.md#window-join-canonical-restore-qualification).

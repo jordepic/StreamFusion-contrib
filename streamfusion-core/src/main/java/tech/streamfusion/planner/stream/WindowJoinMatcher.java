@@ -13,14 +13,9 @@ import tech.streamfusion.planner.ExpressionPlanning;
 import tech.streamfusion.planner.common.EncodedExpression;
 
 /**
- * Recognizes the event-time window joins the native operator implements: {@code a JOIN b ON a.k =
- * b.k} where both sides were windowed by identical event-time windowing TVFs, so each row carries
- * matching {@code window_start}/{@code window_end} columns. Requires an INNER/LEFT/RIGHT/FULL join,
- * equi-join keys of verified scalar types — zero or
- * more, since the sides' window bounds are always joined on, so a windows-only join (Nexmark q5)
- * matches within each window — null-filtering keys, a natively expressible residual (if any), and a
- * window-attached event-time windowing on both sides. Anything else (proctime, an inexpressible
- * filter, an unsupported key type) falls back.
+ * Recognizes window joins whose inputs carry matching {@code window_start}/{@code window_end}
+ * columns. INNER, LEFT, RIGHT, FULL, SEMI and ANTI support scalar null-filtering equi-keys and a
+ * native residual predicate. User keys are optional because the window bounds also join the inputs.
  */
 final class WindowJoinMatcher {
 
@@ -33,8 +28,8 @@ final class WindowJoinMatcher {
   /** The specific reason this window join is not accelerable, or null if it is. */
   static String unsupportedReason(StreamPhysicalWindowJoin join) {
     JoinSpec joinSpec = ((CommonPhysicalJoin) join).joinSpec();
-    if (IntervalJoinMatcher.joinTypeCode(joinSpec.getJoinType()) < 0) {
-      return "window join: only INNER/LEFT/RIGHT/FULL joins (semi/anti are regular joins)";
+    if (RegularJoinMatcher.joinTypeCode(joinSpec.getJoinType()) < 0) {
+      return "window join: unsupported join type";
     }
     int[] leftKeys = joinSpec.getLeftKeys();
     int[] rightKeys = joinSpec.getRightKeys();
@@ -51,7 +46,7 @@ final class WindowJoinMatcher {
     }
     for (boolean filterNull : joinSpec.getFilterNulls()) {
       if (!filterNull) {
-        return "window join: requires null-dropping (INNER) equi keys";
+        return "window join: null-safe equi keys are not supported";
       }
     }
     if (!(join.leftWindowing() instanceof WindowAttachedWindowingStrategy)
@@ -106,9 +101,8 @@ final class WindowJoinMatcher {
     return ExpressionPlanning.encodeJoinPredicate(expanded, join);
   }
 
-  /** The native join-type code (0=INNER,1=LEFT,2=RIGHT,3=FULL); never -1 once {@link #matches}. */
   static int joinTypeCode(StreamPhysicalWindowJoin join) {
-    return IntervalJoinMatcher.joinTypeCode(((CommonPhysicalJoin) join).joinSpec().getJoinType());
+    return RegularJoinMatcher.joinTypeCode(((CommonPhysicalJoin) join).joinSpec().getJoinType());
   }
 
   static int[] leftKeys(StreamPhysicalWindowJoin join) {

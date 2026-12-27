@@ -218,7 +218,7 @@
             <properties>
                 <canonical.engine>stock</canonical.engine>
                 <canonical.agent.args/>
-                <canonical.classpath.exclude>tech.streamfusion:streamfusion-runtime${streamfusion.artifact.suffix}</canonical.classpath.exclude>
+                <canonical.classpath.exclude>tech.streamfusion:*</canonical.classpath.exclude>
             </properties>
         </profile>
     </profiles>

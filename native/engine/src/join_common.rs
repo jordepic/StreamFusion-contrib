@@ -113,19 +113,29 @@ pub(crate) fn rename_positional(batch: &RecordBatch) -> RecordBatch {
         .expect("failed to rename join output")
 }
 
-/// Runs an INNER hash join of `left` and `right` on the given equi-key column-index pairs, with an
-/// optional residual filter, and returns the joined rows as one batch (left columns then right
-/// columns, fields renamed `c0..`). Empty when nothing matches. We own the buffering, keying, and
-/// eviction of join state; the match itself is delegated to DataFusion's `HashJoinExec` — the same
-/// split Arroyo's joins use (it runs a DataFusion join plan over the batches it has buffered).
-/// The join runs under the caller's `TaskContext`, so with a task off-heap budget attached its
-/// transient working memory (the build side `HashJoinExec` reserves) draws on the operator's pool;
-/// a denial fails the join with the budget remedy rather than growing unaccounted.
 pub(crate) fn hash_join_inner(
     left: RecordBatch,
     right: RecordBatch,
     key_pairs: &[(usize, usize)],
     filter: Option<JoinFilter>,
+    ctx: Arc<TaskContext>,
+) -> Result<RecordBatch, DataFusionError> {
+    hash_join(left, right, key_pairs, filter, JoinType::Inner, ctx)
+}
+
+/// Hash-joins the two inputs on the equi-keys with an optional residual and returns one batch
+/// with positional field names. We own the buffering, keying, and
+/// eviction of join state; the match itself is delegated to DataFusion's `HashJoinExec` — the same
+/// split Arroyo's joins use (it runs a DataFusion join plan over the batches it has buffered).
+/// The join runs under the caller's `TaskContext`, so with a task off-heap budget attached its
+/// transient working memory (the build side `HashJoinExec` reserves) draws on the operator's pool;
+/// a denial fails the join with the budget remedy rather than growing unaccounted.
+pub(crate) fn hash_join(
+    left: RecordBatch,
+    right: RecordBatch,
+    key_pairs: &[(usize, usize)],
+    filter: Option<JoinFilter>,
+    join_type: JoinType,
     ctx: Arc<TaskContext>,
 ) -> Result<RecordBatch, DataFusionError> {
     let left_schema = left.schema();
@@ -149,7 +159,7 @@ pub(crate) fn hash_join_inner(
         right_exec,
         on,
         filter,
-        &JoinType::Inner,
+        &join_type,
         None,
         PartitionMode::CollectLeft,
         // Null keys never match — Flink's INNER equi-join filters them (filterNulls).

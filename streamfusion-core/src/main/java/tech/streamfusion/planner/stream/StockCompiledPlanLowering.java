@@ -4997,12 +4997,9 @@ final class StockCompiledPlanLowering {
     var leftType = (RowType) left.getOutputType();
     var rightType = (RowType) right.getOutputType();
     var outputType = (RowType) stock.getOutputType();
-    int kind = IntervalJoinMatcher.joinTypeCode(joinSpec.getJoinType());
+    int kind = RegularJoinMatcher.joinTypeCode(joinSpec.getJoinType());
+    if (kind < 0) return stock;
     int[] leftKeys = joinSpec.getLeftKeys(), rightKeys = joinSpec.getRightKeys();
-    if (kind < 0) {
-      recordFallback("window join: semi/anti retain the released stock state owner");
-      return stock;
-    }
     if (leftKeys.length != rightKeys.length
         || !RowDataArrowConverter.supports(leftType)
         || !RowDataArrowConverter.supports(rightType)
@@ -5011,7 +5008,12 @@ final class StockCompiledPlanLowering {
         || !scalarFields(rightType, rightKeys)
         || !ArrowRowTypeSupport.supportsFields(leftType, leftKeys)
         || !ArrowRowTypeSupport.supportsFields(rightType, rightKeys)) return stock;
-    for (boolean filter : joinSpec.getFilterNulls()) if (!filter) return stock;
+    for (boolean filter : joinSpec.getFilterNulls()) {
+      if (!filter) {
+        recordFallback("window join: null-safe equi keys are not supported");
+        return stock;
+      }
+    }
     var config = new Configuration(planner.getTableConfig().getConfiguration());
     FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
     if (Boolean.parseBoolean(config.getString("table.exec.async-state.enabled", "false")))
@@ -5024,7 +5026,10 @@ final class StockCompiledPlanLowering {
                   new RexBuilder(planner.getTypeFactory()),
                   null,
                   joinSpec.getNonEquiCondition().get()), stock, config);
-      if (predicate == null || predicate.requiresCollectionRepresentation()) return stock;
+      if (predicate == null || predicate.requiresCollectionRepresentation()) {
+        recordFallback("window join: the residual non-equi condition is not natively expressible");
+        return stock;
+      }
     }
     var original =
         (org.apache.flink.streaming.api.transformations.TwoInputTransformation<?, ?, ?>)

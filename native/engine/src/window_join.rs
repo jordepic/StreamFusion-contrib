@@ -5,7 +5,7 @@ mod canonical;
 mod input;
 
 /// Buffered rows of one side of a window join, grouped by window then by equi-join key.
-/// Event-time INNER window join: the join of two windowing-TVF inputs on their equi-join key within
+/// Window join: the join of two windowing-TVF inputs on their equi-join key within
 /// the same window — `a JOIN b ON a.k = b.k` where both sides carry matching `window_start` /
 /// `window_end` columns (assigned upstream by identical `TUMBLE`/`HOP`/`CUMULATE` windows).
 ///
@@ -433,10 +433,21 @@ impl WindowJoiner {
             self.predicate.as_mut(),
         );
 
-        if self.join_type == JoinKind::Inner {
-            return match (left, right) {
-                (Some(left), Some(right)) if left.num_rows() > 0 && right.num_rows() > 0 => {
-                    hash_join_inner(left, right, &on, filter, self.memory.task_ctx())
+        let left_closed = left.filter(|b| b.num_rows() > 0);
+        let right_closed = right.filter(|b| b.num_rows() > 0);
+        let join_type = match self.join_type {
+            JoinKind::Inner => Some(JoinType::Inner),
+            JoinKind::Semi => Some(JoinType::LeftSemi),
+            JoinKind::Anti => Some(JoinType::LeftAnti),
+            _ => None,
+        };
+        if let Some(join_type) = join_type {
+            return match (left_closed, right_closed) {
+                (Some(left), Some(right)) => {
+                    hash_join(left, right, &on, filter, join_type, self.memory.task_ctx())
+                }
+                (Some(left), None) if join_type == JoinType::LeftAnti => {
+                    Ok(rename_positional(&left))
                 }
                 _ => Ok(empty_batch()),
             };
@@ -444,8 +455,6 @@ impl WindowJoiner {
 
         // Outer: tag the closed rows with transient row-ids (== row index), join, and from the matched
         // row-ids null-pad the closed rows of each outer side that never appeared in a pair.
-        let left_closed = left.filter(|b| b.num_rows() > 0);
-        let right_closed = right.filter(|b| b.num_rows() > 0);
         let left_types: Vec<DataType> = self
             .left_data_schema
             .fields()

@@ -163,8 +163,8 @@ The combined clean workflow passes 198 controls, including four shared-runner wi
 
 The unchanged released event-time and processing-time interval programs each import ten pending
 rows and consume five new native rows on restore. The three interval and eight window programs
-all pass on both engines. Eight programs execute native state owners; two window SEMI/ANTI paths
-retain verified stock owners. The remaining impossible-interval LEFT join is already stateless
+all pass on both engines. Ten programs execute native state owners, including window SEMI and
+ANTI. The remaining impossible-interval LEFT join is already stateless
 in Flink: its pinned contract proves a complete submitted graph without a join/CoProcess owner,
 no state import or fallback, and actual native Calc work. Its upstream assertions still verify
 the null-padded output. This is graph elision, not native interval-join coverage.

@@ -1908,8 +1908,8 @@ The `bin/canonical-savepoints.sh` SQL/native evidence workflow retains its separ
 
 The rank/list streaming cohort reuses the unchanged released append, update and retract rank
 programs, plus interval/temporal/window joins and window rank/dedup restore programs. Stock and
-native each pass 32 invocations with no skips. The native audit confirms 29 native routes, two
-expected stock window-join fallbacks and one interval elision. Thin contract import entry points
+native each passed 32 invocations with no skips in the original audit. The window SEMI and ANTI
+fixtures now also require native state import and continued native input. Thin contract import entry points
 retain the owned row list for instrumentation while the shared sender owns batching and C Data;
 retracting metadata headers and validation passes cannot count as imported rows. All four temporal
 programs now require canonical import and later input in the actual native temporal owner; new
@@ -2011,9 +2011,9 @@ connector/failure/version/ordinary-SQL matrix. Benchmarking remains deferred.
 
 
 After changing state registration to use actual runtime primary IDs, all 15 unchanged released
-2.2.1 temporal/interval/window restore programs pass on each engine. The native audit verifies
-12 actual join state imports with continued native input, two stock window SEMI/ANTI owners and
-one join elided by Flink. These retain the released programs' original UID settings. Separate
+2.2.1 temporal/interval/window restore programs pass on each engine. The 14 stateful join fixtures
+exercise native joins, including window SEMI/ANTI, and one join is elided by Flink. These retain the
+released programs' original UID settings. Separate
 StreamFusion integration jobs qualify 34 generated-ID round trips and ten explicit-UID controls;
 124 planner/identity and 249 job/runtime/metadata checks pass. The generated-ID job scope is
 listed in [canonical state coverage](backends/canonical-state.md#generated-operator-ids-in-qualified-compiled-plans).

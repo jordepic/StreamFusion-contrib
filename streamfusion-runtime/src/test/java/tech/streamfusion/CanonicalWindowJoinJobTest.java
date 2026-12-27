@@ -44,6 +44,23 @@ class CanonicalWindowJoinJobTest {
         Arguments.of(false, "rocksdb"));
   }
 
+  static Stream<Arguments> existenceCases() {
+    return Stream.of(
+        Arguments.of("SEMI", "TUMBLE", false, false, "rocksdb"),
+        Arguments.of("ANTI", "TUMBLE", false, false, "hashmap"),
+        Arguments.of("SEMI", "HOP", true, true, "hashmap"),
+        Arguments.of("ANTI", "CUMULATE", true, true, "rocksdb"));
+  }
+
+  @ParameterizedTest
+  @CanonicalCases("existenceCases")
+  @Timeout(value = 8, unit = TimeUnit.MINUTES)
+  void pendingExistenceJoinsContinueAcrossCleanProcesses(
+      String kind, String shape, boolean keyless, boolean nativeFirst, String backend)
+      throws Exception {
+    check(kind, shape, keyless, nativeFirst, backend, "continuation");
+  }
+
   @ParameterizedTest
   @CanonicalCases("cases")
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
@@ -140,20 +157,41 @@ class CanonicalWindowJoinJobTest {
         "k BIGINT,v BIGINT,rt AS TO_TIMESTAMP_LTZ(v,3),WATERMARK FOR rt AS rt - INTERVAL '1' DAY");
     String window =
         shape.equals("TUMBLE") ? "INTERVAL '3' SECOND" : "INTERVAL '1' SECOND, INTERVAL '3' SECOND";
-    Files.writeString(
-        root.resolve("query.sql"),
-        "INSERT INTO output_table SELECT l.k,l.v,r.v FROM (SELECT * FROM TABLE("
-            + shape
-            + "(TABLE input_table, DESCRIPTOR(rt), "
-            + window
-            + "))) l "
-            + kind
-            + " JOIN (SELECT * FROM TABLE("
+    String left =
+        "(SELECT * FROM TABLE(" + shape + "(TABLE input_table, DESCRIPTOR(rt), " + window + "))) l";
+    String right =
+        "(SELECT * FROM TABLE("
             + shape
             + "(TABLE right_input_table, DESCRIPTOR(rt), "
             + window
-            + "))) r ON l.window_start=r.window_start AND l.window_end=r.window_end"
-            + (keyless ? "" : " AND l.k=r.k"));
+            + "))) r";
+    String condition =
+        "l.window_start=r.window_start AND l.window_end=r.window_end"
+            + (keyless ? "" : " AND l.k=r.k");
+    boolean existence = kind.equals("SEMI") || kind.equals("ANTI");
+    if (existence) {
+      // An entire window has no right rows. The other windows have duplicate matches and NULL keys.
+      Files.writeString(root.resolve("input.csv"), "INSERT,1,6100\n", StandardOpenOption.APPEND);
+    }
+    Files.writeString(
+        root.resolve("query.sql"),
+        existence
+            ? "INSERT INTO output_table SELECT l.k,l.v,l.v+1 FROM "
+                + left
+                + (kind.equals("SEMI") ? " WHERE EXISTS (" : " WHERE NOT EXISTS (")
+                + "SELECT 1 FROM "
+                + right
+                + " WHERE "
+                + condition
+                + " AND l.v<r.v)"
+            : "INSERT INTO output_table SELECT l.k,l.v,r.v FROM "
+                + left
+                + " "
+                + kind
+                + " JOIN "
+                + right
+                + " ON "
+                + condition);
     Files.writeString(root.resolve("required-plan-node"), "stream-exec-window-join");
     Files.writeString(
         root.resolve("native-operator"), "NativeWindowJoin,RowDataToArrow,ArrowToRowData");

@@ -1086,9 +1086,9 @@ the jobs, while stock workers exclude StreamFusion. The clean workflow passes 19
 
 The unchanged released event-time and processing-time interval fixtures each import ten pending
 rows and process five new native rows. The three interval and eight window programs all pass on
-both engines. Native execution includes eight native state-owner programs, two verified stock
-window SEMI/ANTI paths and one impossible-interval graph with no join state owner. The latter is
-not native-join credit. Remaining ordinary-SQL combinations and the full #569 matrix remain open.
+both engines. Ten programs exercise native join state, including the two window SEMI/ANTI paths.
+The impossible-interval graph has no join state owner. Remaining ordinary-SQL combinations and
+the full #569 matrix remain open.
 Benchmarking stays deferred.
 
 ### Processing-time interval payloads and callbacks
@@ -1286,9 +1286,8 @@ registered contract key equals the actual runtime primary ID, with and without e
 The original three disabled-UID join controls failed before this change; explicit-UID controls
 already passed.
 
-All 15 unchanged released temporal/interval/window restore programs pass on each engine with the
-same production change. Twelve native-side programs require positive state import and continued
-input in the actual native join; two verify stock window SEMI/ANTI owners and one verifies a join
+All 15 unchanged released temporal/interval/window restore programs pass on each engine. The
+14 stateful programs exercise the native join, including window SEMI/ANTI, and one verifies a join
 Flink elides. These upstream programs use their original UID settings. Their strict audit exposed
 a false
 fallback diagnostic for a join already elided by stock. The final source passes the complete
@@ -1339,8 +1338,8 @@ independent oracle with no duplication. Native progress is required after every 
 leg. This qualifies the fixture's idempotent transaction protocol; full-job TTL expiry, other sink
 protocols/writer rescaling and broader type/version/failure matrices remain open.
 All 15 unchanged released temporal/interval/window restore programs still pass on
-each engine: 12 actual native imports with continued input, two verified stock window owners and
-one join elided by Flink. Every family remains partial under
+each engine. The native lane exercises 14 stateful joins and one join elided by Flink.
+Wider interoperability remains tracked under
 [#569](https://github.com/datafusion-contrib/StreamFusion/issues/569). Benchmarking stays deferred.
 
 

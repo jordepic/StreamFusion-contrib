@@ -8,6 +8,11 @@ into that stock layout rather than changing normal native state or replaying inp
 join. Original selected keys, row serializers and Long window-end namespaces remain Flink types.
 No StreamFusion serializer or saved execution graph is required by the stock state payload.
 
+Released Flink uses those same state descriptors and timers for SEMI and ANTI. Both native variants
+reuse the adapter and the existing window buffers and call DataFusion's left semi or left anti
+hash join at firing time. A right-side match changes which left rows are emitted and introduces no
+additional checkpoint state.
+
 The JNI boundary follows Comet's `native/jni-bridge/src/arrow_array_stream.rs` transfer/release
 pattern. Memory imports follow `native/core/src/execution/operators/copy.rs`: gather sliced arrays
 with `MutableArrayData` and own retained child/dictionary buffers before releasing Java's Arrow
