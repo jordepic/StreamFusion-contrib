@@ -1,5 +1,6 @@
 package tech.streamfusion.planner.stream;
 
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 import org.apache.calcite.rel.RelDistribution;
@@ -26,6 +27,9 @@ import org.apache.flink.table.planner.utils.ShortcutUtils;
 import org.apache.flink.table.runtime.operators.rank.ConstantRankRange;
 import org.apache.flink.table.runtime.operators.rank.RankType;
 import org.apache.flink.table.runtime.operators.rank.VariableRankRange;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
+import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.operator.RowDataArrowConverter;
 import tech.streamfusion.planner.ArrowRowTypeSupport;
 
@@ -40,6 +44,9 @@ import tech.streamfusion.planner.ArrowRowTypeSupport;
  * window {@code [offset+1, rankEnd]}) for a changelog input or an {@code OFFSET} (rank start > 1).
  */
 final class TopNMatcher {
+  static final String FLOATING_SORT_FALLBACK =
+      "Top-N: floating-point sort comparator can tie distinct Flink state keys for NaN and signed zero";
+
   private TopNMatcher() {}
 
   static boolean matches(StreamPhysicalRank rank, PlanContext context) {
@@ -99,6 +106,13 @@ final class TopNMatcher {
     // must be a type the conversion handles.
     var inputType = FlinkTypeFactory$.MODULE$.toLogicalRowType(rank.getInput().getRowType());
     if (!RowDataArrowConverter.supports(inputType)) return "Top-N: unsupported input carriage";
+    if (requiresStockFloatingRank(
+        rank.getInput(),
+        inputType,
+        sortIndices(rank),
+        isFastTop1(rank.rankStrategy(), offset(rank), limit(rank)))) {
+      return FLOATING_SORT_FALLBACK;
+    }
     if (tech.streamfusion.arrow.MapListRepresentation.containsMap(inputType)
         && !ChangelogPlanUtils.isInsertOnly((StreamPhysicalRel) rank.getInput())) {
       return "Top-N: updating MAP/MULTISET payload equality requires retained-row representation";
@@ -116,6 +130,56 @@ final class TopNMatcher {
       return "Top-N: a column type the boundary cannot carry";
     }
     return null;
+  }
+
+  static boolean isFastTop1(RankProcessStrategy strategy, long offset, long limit) {
+    return offset == 0
+        && limit == 1
+        && (strategy instanceof RankProcessStrategy.AppendFastStrategy
+            || strategy instanceof RankProcessStrategy.UpdateFastStrategy);
+  }
+
+  static boolean requiresStockFloatingRank(
+      RelNode input, RowType type, int[] sort, boolean fastTop1) {
+    return !fastTop1
+        && Arrays.stream(sort)
+            .anyMatch(column -> floating(type.getTypeAt(column)) && !integralCast(input, column));
+  }
+
+  private static boolean integralCast(RelNode input, int field) {
+    if (input instanceof Exchange
+        || input instanceof StreamPhysicalNativeColumnarExchange
+        || input instanceof StreamPhysicalRowDataToArrow)
+      return integralCast(input.getInput(0), field);
+    var program =
+        input instanceof Calc
+            ? ((Calc) input).getProgram()
+            : input instanceof StreamPhysicalNativeCalc
+                ? ((StreamPhysicalNativeCalc) input).sourceProgram()
+                : input instanceof StreamPhysicalNativeFilter
+                    ? ((StreamPhysicalNativeFilter) input).sourceProgram()
+                    : null;
+    if (program == null || !program.getOutputRowType().equals(input.getRowType())) return false;
+    var project = program.expandLocalRef(program.getProjectList().get(field));
+    return project instanceof RexInputRef
+        ? program.getInputRowType().equals(input.getInput(0).getRowType())
+            && integralCast(input.getInput(0), ((RexInputRef) project).getIndex())
+        : integralCast(project);
+  }
+
+  static boolean integralCast(RexNode project) {
+    if (!(project instanceof RexCall) || project.getKind() != org.apache.calcite.sql.SqlKind.CAST)
+      return false;
+    return org.apache.calcite.sql.type.SqlTypeFamily.INTEGER.contains(
+        ((RexCall) project).getOperands().get(0).getType());
+  }
+
+  static boolean floatingSort(RowType input, int[] sort) {
+    return Arrays.stream(sort).mapToObj(input::getTypeAt).anyMatch(TopNMatcher::floating);
+  }
+
+  static boolean floating(LogicalType type) {
+    return type.is(LogicalTypeRoot.FLOAT) || type.is(LogicalTypeRoot.DOUBLE);
   }
 
   private static boolean canTrackTiedRows(StreamPhysicalRank rank) {

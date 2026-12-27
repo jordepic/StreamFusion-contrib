@@ -14,6 +14,27 @@ import org.apache.flink.table.types.logical.utils.LogicalTypeChecks;
 
 /** Runtime-only equivalent of Flink's generated binary key projection, including NULL slots. */
 final class StockKeyProjection {
+  static void validateIntegralFloatingSort(RowData row, RowType type) {
+    for (int i = 0; i < type.getFieldCount(); i++) {
+      if (row.isNullAt(i)) continue;
+      boolean invalid;
+      switch (type.getTypeAt(i).getTypeRoot()) {
+        case FLOAT:
+          float single = row.getFloat(i);
+          invalid = !Float.isFinite(single) || Float.floatToRawIntBits(single) == Integer.MIN_VALUE;
+          break;
+        case DOUBLE:
+          double value = row.getDouble(i);
+          invalid = !Double.isFinite(value) || Double.doubleToRawLongBits(value) == Long.MIN_VALUE;
+          break;
+        default:
+          invalid = false;
+      }
+      if (invalid)
+        throw new IllegalStateException("Rank sort key cannot come from an integer cast");
+    }
+  }
+
   private final LogicalType[] types;
   private final RowData.FieldGetter[] getters;
   private final TypeSerializer<?>[] serializers;

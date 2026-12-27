@@ -544,29 +544,24 @@ additionally retains MAP/MULTISET descendants in its tagged Arrow
 representation; updating inputs with map descendants keep the existing retraction fallback.
 Algorithm, TTL, bound, async/unaligned and processing-time-indicator gates stay independent.
 
-Retracting canonical sort keys retain the existing FLOAT/DOUBLE exclusion. The released sorted
-count map uses comparator ties while the independent row-list MapState uses binary key equality;
-signed zero and NaN therefore require separate key representations. Java admission now preserves
-the native state-mode guard at planning time, instead of accepting a plan that native initialization
-would reject. Floating retained payloads and scalar partition keys remain eligible. New explicit
-both-line planner controls pin this fallback; decimal and wider non-floating sorts remain in the
-positive continuation matrix. These controls await local execution.
+Fast Top-1 accelerates insert-only and update-fast input with FLOAT or DOUBLE order fields.
+NaN ties with a non-NULL number for that field, so comparison continues at the next field in a
+compound order. Signed zeros tie and NULLs follow the declared placement. Both fresh execution
+and restore use that comparator. With TTL, the native winner uses the same cache expiration and
+snapshot write policy as Flink, including for insert-only input.
 
-Append-list canonical binding also excludes FLOAT/DOUBLE sort fields. Released append state
-writes the current binary sort key even when its sorted buffer ties that key with another value.
-Signed-zero keys can therefore own overlapping retained lists; the compact native ranking buffer
-does not preserve those independent map entries. Reconstructing keys from payloads is insufficient.
-Fast Top-1 has a single value state, but floating sorts also need compatible continuation:
-native encoded rank order places NaNs while the released primitive comparator treats them as
-ties. Portable canonical plans with FLOAT/DOUBLE sorts therefore retain stock owners for append,
-updating, fast Top-1 and retracting rank. An ordinary native route that remains unbound keeps its
-existing private checkpoint contract and receives no stock-interchange qualification for these
-sorts. Floating payloads and partition fields with non-floating
-sorts remain eligible. Authored heap/RocksDB stock controls
-inspect the overlapping lists, and constructor/ordinary/portable controls pin the exclusion. These
-new controls remain pending full qualification. A released fast Top-1 control also checks that a first NaN
-remains retained after a finite challenger. Updating rank has its separate unique-key tuple
-contract, whose complete projection does not resolve this comparison-policy difference.
+Wider append, updating and retracting ranks accelerate when each floating order field is a cast
+from an integer. Both planners verify that the cast cannot produce NaN, infinity or negative zero.
+Restore validates the retained sort values before importing state. Floating payloads and scalar
+partition keys can also use the existing state contracts.
+
+Wider ranks over unrestricted floating values keep their Flink-managed state during handoff. A
+non-transitive comparison involving NaN can change which group a search of Flink's TreeMap finds.
+The independent RocksDB row lists can also retain both signed-zero keys, with overlapping lists
+even when the comparator ties the keys. EXPLAIN identifies this route. Older private native
+checkpoints for those ranks require a separate migration to the released state format. The
+floating append Fast Top-1 TTL path shares the update-fast winner codec, so older private append
+checkpoints also require a migration when enabling that path.
 
 Updating-rank rescaling jobs with a preceding GROUP BY compare the complete signed final table
 and its independent rank oracle. Parallel grouped owners can interleave their updates differently

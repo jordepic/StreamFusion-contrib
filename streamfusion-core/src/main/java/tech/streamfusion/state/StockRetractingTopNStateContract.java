@@ -54,6 +54,7 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
   private final RowType keyType, rowType, sortType, bridgeType;
   private final Comparator<RowData> comparator;
   private final boolean variable, ttl;
+  private final boolean integralFloatingSort;
   private final int[] partitionColumns;
 
   public StockRetractingTopNStateContract(
@@ -87,6 +88,30 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
       boolean variable,
       boolean ttl,
       int[] partitionColumns) {
+    this(
+        keys,
+        partitionSelector,
+        sortSelector,
+        keyType,
+        rowType,
+        comparator,
+        variable,
+        ttl,
+        partitionColumns,
+        false);
+  }
+
+  public StockRetractingTopNStateContract(
+      TypeSerializer<RowData> keys,
+      RowDataKeySelector partitionSelector,
+      RowDataKeySelector sortSelector,
+      RowType keyType,
+      RowType rowType,
+      ComparableRecordComparator comparator,
+      boolean variable,
+      boolean ttl,
+      int[] partitionColumns,
+      boolean integralFloatingSort) {
     this.partitionColumns = partitionColumns.clone();
     this.keys = keys;
     this.partitionSelector = partitionSelector;
@@ -96,6 +121,7 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
     this.comparator = comparator;
     this.variable = variable;
     this.ttl = ttl;
+    this.integralFloatingSort = integralFloatingSort;
     sortType = (RowType) sortSelector.getProducedType().toLogicalType();
     var fields = new ArrayList<RowType.RowField>();
     for (var field : rowType.getFields())
@@ -382,6 +408,8 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
             pending.append(transfer(owner, null, null, COUNTS, 0, counters.written));
             for (var entry : counters) {
               validateKey(entry.f0, sortType);
+              if (integralFloatingSort)
+                StockKeyProjection.validateIntegralFloatingSort(entry.f0, sortType);
               var sort = sorts.project(entry.f0);
               if (entry.f1 == null || !inventory.add(2, GenericRowData.of(key, bytes(sort)), 0))
                 throw new IllegalStateException("Invalid retracting counter");
@@ -424,6 +452,8 @@ public final class StockRetractingTopNStateContract implements StockStateContrac
           (key, namespace, sourceSort, value) -> {
             validateKey(key, keyType);
             validateKey(sourceSort, sortType);
+            if (integralFloatingSort)
+              StockKeyProjection.validateIntegralFloatingSort(sourceSort, sortType);
             var sort = sorts.project(sourceSort);
             if (!inventory.add(4, GenericRowData.of(key, bytes(sort)), 0))
               throw new IllegalStateException("Invalid retracting data list");

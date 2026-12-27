@@ -10,12 +10,83 @@ import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.runtime.typeutils.ExternalTypeInfo;
 import org.apache.flink.types.Row;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.compat.FlinkTestSources;
 import tech.streamfusion.planner.NativePlanner;
 import tech.streamfusion.runtime.common.NativeParity;
 
 class FlinkFloatingNonTimeRankSqlHarnessTest {
+  @ParameterizedTest
+  @CsvSource({
+    "FLOAT,ASC,FIRST,false,false", "FLOAT,DESC,LAST,true,true",
+    "DOUBLE,ASC,LAST,true,false", "DOUBLE,DESC,FIRST,false,true"
+  })
+  void ordinaryFloatingPointTop1MatchesFlink(
+      String type, String direction, String nulls, boolean compound, boolean ttl) throws Exception {
+    String ranking =
+        "SELECT k,v,id,rn FROM (SELECT k,v,id,ROW_NUMBER() OVER "
+            + "(PARTITION BY k ORDER BY v "
+            + direction
+            + " NULLS "
+            + nulls
+            + (compound ? ",id DESC" : "")
+            + ") AS rn FROM src) WHERE rn<=";
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var stock = environment(metrics, type, 7, true);
+      var nativeTable = environment(metrics, type, 7, true);
+      if (ttl) {
+        stock.getConfig().set("table.exec.state.ttl", "1 h");
+        nativeTable.getConfig().set("table.exec.state.ttl", "1 h");
+      }
+      NativePlanner.install(nativeTable);
+      var plan = nativeTable.explainSql(ranking + "1");
+      assertTrue(plan.contains("NativeColumnarTopN"), plan);
+      assertEquals(collect(stock, ranking + "1", type), collect(nativeTable, ranking + "1", type));
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarTopN");
+      assertFalse(nativeTable.explainSql(ranking + "3").contains("NativeColumnarTopN"));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"FLOAT", "DOUBLE"})
+  void ordinaryFloatingPointSortLimitMatchesFlink(String type) throws Exception {
+    String sql = "SELECT k,v,id,CAST(1 AS BIGINT) AS rn FROM src ORDER BY v DESC NULLS LAST LIMIT ";
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var stock = environment(metrics, type, 7, true);
+      var nativeTable = environment(metrics, type, 7, true);
+      NativePlanner.install(nativeTable);
+      var plan = nativeTable.explainSql(sql + "1");
+      assertTrue(plan.contains("NativeColumnarTopN"), plan);
+      assertEquals(collect(stock, sql + "1", type), collect(nativeTable, sql + "1", type));
+      RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarTopN");
+      assertFalse(nativeTable.explainSql(sql + "3").contains("NativeColumnarTopN"));
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"FLOAT,true", "DOUBLE,true", "FLOAT,false", "DOUBLE,false"})
+  void ordinaryWideRankMatchesFlinkForFloatingSorts(String type, boolean integerCast)
+      throws Exception {
+    String key = integerCast ? "CAST(id AS " + type + ")" : "v";
+    String sql =
+        "SELECT k,v,id,rn FROM (SELECT k,v,id,ROW_NUMBER() OVER"
+            + " (PARTITION BY k ORDER BY "
+            + key
+            + " ASC NULLS LAST,id DESC) AS rn FROM src) WHERE rn<=3";
+    try (var metrics = new RecoveryExecutionMetrics()) {
+      var stock = environment(metrics, type, 7, true);
+      var nativeTable = environment(metrics, type, 7, true);
+      NativePlanner.install(nativeTable);
+      String plan = nativeTable.explainSql(sql);
+      assertEquals(integerCast, plan.contains("NativeColumnarTopN"), plan);
+      assertEquals(collect(stock, sql, type), collect(nativeTable, sql, type));
+      if (integerCast)
+        RecoveryExecutionMetrics.assertConsumed(metrics.nativeOperators(), "NativeColumnarTopN");
+    }
+  }
+
   static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> cases() {
     return java.util.stream.Stream.of("FLOAT", "DOUBLE")
         .flatMap(

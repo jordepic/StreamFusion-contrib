@@ -47,6 +47,7 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
             .map(|column| sort_array(batch.column(column.index)))
             .collect();
         let sorts = encode_group_keys(&converters.sort, &sort_arrays, batch.num_rows());
+        let floating_order = converters.floating_top1_order(&sort_arrays);
         let payloads = converters
             .payload
             .convert_columns(&batch.columns()[..arity])?;
@@ -78,7 +79,7 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
                 expired = first_touch && previous.is_some_and(|entry| ttl.expired(entry.ts_ms));
                 let order = previous
                     .filter(|_| !expired)
-                    .map(|entry| sort.cmp(&entry.sort.row()));
+                    .map(|entry| compare_top1(floating_order.as_ref(), sort, entry.sort.row()));
                 improves = order.is_none_or(|order| order.is_lt());
                 // Immediate hidden-rank ties retain the existing list-write TTL rule.
                 let refresh_tie = ttl.enabled()

@@ -2,7 +2,6 @@ package tech.streamfusion.state;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +34,7 @@ import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.IntType;
 import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.TinyIntType;
 import org.apache.flink.table.types.logical.VarBinaryType;
@@ -53,6 +53,7 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
   private final RowType rowType;
   private final RowType rowKeyType;
   private final RowType sortType;
+  private final boolean integralFloatingSort;
   private final RowType bridgeType;
   private final RowDataKeySelector keySelector;
   private final RowDataKeySelector rowKeySelector;
@@ -118,10 +119,37 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
       boolean variable,
       int[] partitionColumns,
       boolean ttl) {
+    this(
+        keys,
+        keySelector,
+        rowKeySelector,
+        sortSelector,
+        keyType,
+        rowType,
+        top1,
+        variable,
+        partitionColumns,
+        ttl,
+        false);
+  }
+
+  public StockUpdatingTopNStateContract(
+      TypeSerializer<RowData> keys,
+      RowDataKeySelector keySelector,
+      RowDataKeySelector rowKeySelector,
+      RowDataKeySelector sortSelector,
+      RowType keyType,
+      RowType rowType,
+      boolean top1,
+      boolean variable,
+      int[] partitionColumns,
+      boolean ttl,
+      boolean integralFloatingSort) {
     this.partitionColumns = partitionColumns.clone();
     if (top1 && variable)
       throw new IllegalArgumentException("Variable rank requires updating tuple state");
     this.ttl = ttl;
+    this.integralFloatingSort = integralFloatingSort;
     this.variable = variable;
     this.keys = keys;
     this.keyType = keyType;
@@ -132,11 +160,10 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
     this.top1 = top1;
     rowKeyType = (RowType) rowKeySelector.getProducedType().toLogicalType();
     sortType = (RowType) sortSelector.getProducedType().toLogicalType();
-    if (sortType.getChildren().stream()
-        .anyMatch(
-            type ->
-                type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.FLOAT)
-                    || type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.DOUBLE)))
+    if (!top1
+        && !integralFloatingSort
+        && sortType.getChildren().stream()
+            .anyMatch(type -> type.is(LogicalTypeRoot.FLOAT) || type.is(LogicalTypeRoot.DOUBLE)))
       throw new IllegalArgumentException(
           "Floating rank continuation requires the released comparison policy");
     var fields = new ArrayList<RowType.RowField>();
@@ -454,6 +481,8 @@ public final class StockUpdatingTopNStateContract implements StockStateContract 
               validatePayload(key, rowKey, value.f0);
               var sort = sortSerializer.toBinaryRow(sortSelector.getKey(value.f0)).copy();
               validateKey(sort, sortType);
+              if (integralFloatingSort)
+                StockKeyProjection.validateIntegralFloatingSort(sort, sortType);
               var group = GenericRowData.of(key, bytes(sort));
               // After partial expiry, Flink may leave gaps or write duplicate positions.
               // Keep the original map iterator order within each tied position.

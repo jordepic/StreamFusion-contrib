@@ -63,11 +63,11 @@ fn floating_group_size(row: &TopNRow) -> usize {
     (-tagged - 2) as usize
 }
 
-struct FloatingRowNumberOrder {
+struct FloatingRankOrder {
     bounds: arrow::row::Rows,
 }
 
-impl FloatingRowNumberOrder {
+impl FloatingRankOrder {
     fn new(sort: &RowConverter, data_type: &DataType) -> Self {
         let values: ArrayRef = match data_type {
             DataType::Float32 => Arc::new(Float32Array::from(vec![
@@ -90,7 +90,9 @@ impl FloatingRowNumberOrder {
     }
 
     fn is_nan(&self, key: arrow::row::Row<'_>) -> bool {
-        key < self.bounds.row(1) || key > self.bounds.row(2)
+        let negative = self.bounds.row(1);
+        let positive = self.bounds.row(2);
+        key < negative.min(positive) || key > negative.max(positive)
     }
 
     fn compare(&self, left: arrow::row::Row<'_>, right: arrow::row::Row<'_>) -> std::cmp::Ordering {
@@ -119,6 +121,70 @@ impl FloatingRowNumberOrder {
             }
         }
         (start, None)
+    }
+}
+
+enum FloatingTop1Order<'a> {
+    Single(FloatingRankOrder),
+    Compound(&'a RowConverter),
+}
+
+impl FloatingTop1Order<'_> {
+    fn compare(&self, left: arrow::row::Row<'_>, right: arrow::row::Row<'_>) -> std::cmp::Ordering {
+        use arrow::array::AsArray;
+        use arrow::datatypes::{Float32Type, Float64Type};
+        match self {
+            Self::Single(order) => order.compare(left, right),
+            Self::Compound(sort) if left != right => {
+                let mut fields = sort
+                    .convert_rows([left, right])
+                    .expect("decode Top-1 sort keys");
+                let mut masked = false;
+                for field in &mut fields {
+                    if field.null_count() != 0 {
+                        continue;
+                    }
+                    let nan = match field.data_type() {
+                        DataType::Float32 => field
+                            .as_primitive::<Float32Type>()
+                            .values()
+                            .iter()
+                            .any(|value| value.is_nan()),
+                        DataType::Float64 => field
+                            .as_primitive::<Float64Type>()
+                            .values()
+                            .iter()
+                            .any(|value| value.is_nan()),
+                        _ => false,
+                    };
+                    if nan {
+                        // Flink treats this field as a tie and compares the next ORDER BY field.
+                        *field = new_null_array(field.data_type(), 2);
+                        masked = true;
+                    }
+                }
+                if masked {
+                    let comparable = sort
+                        .convert_columns(&fields)
+                        .expect("mask tied sort fields");
+                    comparable.row(0).cmp(&comparable.row(1))
+                } else {
+                    left.cmp(&right)
+                }
+            }
+            Self::Compound(_) => std::cmp::Ordering::Equal,
+        }
+    }
+}
+
+fn compare_top1(
+    floating_order: Option<&FloatingTop1Order<'_>>,
+    incoming: arrow::row::Row<'_>,
+    existing: arrow::row::Row<'_>,
+) -> std::cmp::Ordering {
+    match floating_order {
+        Some(order) => order.compare(incoming, existing),
+        None => incoming.cmp(&existing),
     }
 }
 
@@ -226,6 +292,20 @@ pub(crate) struct TopNConverters {
 }
 
 impl TopNConverters {
+    fn floating_order(&self, sort_arrays: &[ArrayRef]) -> Option<FloatingRankOrder> {
+        (self.floating_sort && sort_arrays.len() == 1)
+            .then(|| FloatingRankOrder::new(&self.sort, sort_arrays[0].data_type()))
+    }
+
+    fn floating_top1_order(&self, sort_arrays: &[ArrayRef]) -> Option<FloatingTop1Order<'_>> {
+        self.floating_sort.then(|| {
+            self.floating_order(sort_arrays).map_or(
+                FloatingTop1Order::Compound(&self.sort),
+                FloatingTop1Order::Single,
+            )
+        })
+    }
+
     /// Builds the three arrow-row converters from a batch's column types.
     pub(crate) fn build(
         batch: &RecordBatch,
@@ -1080,6 +1160,10 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
             .collect();
         let data_arrays: Vec<ArrayRef> = (0..arity).map(|i| batch.column(i).clone()).collect();
         let keys = encode_group_keys(&conv.sort, &sort_arrays, batch.num_rows());
+        let floating_top1 =
+            (self.limit == 1 && self.rank_end_column.is_none() && !self.non_time_row_number)
+                .then(|| conv.floating_top1_order(&sort_arrays))
+                .flatten();
         // A fixed append-only bound only improves within this batch. A row already worse than
         // its full partition cannot enter later; TTL and changing bounds must inspect all rows.
         let needs_payloads = self.first_bound
@@ -1090,9 +1174,10 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
                 let part = parts.encode(row);
                 self.groups.get(part).is_none_or(|buffer| {
                     buffer.len() < self.limit.max(0) as usize
-                        || buffer
-                            .last()
-                            .is_none_or(|last| keys.row(row) < last.sort.row())
+                        || buffer.last().is_none_or(|last| {
+                            compare_top1(floating_top1.as_ref(), keys.row(row), last.sort.row())
+                                .is_lt()
+                        })
                 })
             });
         if !needs_payloads {
@@ -1112,15 +1197,10 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
         // An append-only OFFSET uses the same positional updates as projected rank, but
         // skips output for the hidden prefix and keeps the original payload schema.
         let positional_rank = self.output_rank_number || self.offset > 0;
-        let floating_row_number = (self.non_time_row_number
-            && conv.floating_sort
-            && self.sort_columns.len() == 1)
-            .then(|| {
-                FloatingRowNumberOrder::new(
-                    &conv.sort,
-                    batch.column(self.sort_columns[0].index).data_type(),
-                )
-            });
+        let floating_row_number = self
+            .non_time_row_number
+            .then(|| conv.floating_order(&sort_arrays))
+            .flatten();
         let track = self.memory.tracking();
         let mut delta = 0isize;
         let groups = &mut self.groups;
@@ -1174,12 +1254,32 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
                 && positional_rank
                 && !self.non_time_row_number
                 && buffer.len() >= limit
-                && buffer.last().is_some_and(|last| key_row >= last.sort.row())
+                && buffer.last().is_some_and(|last| {
+                    !compare_top1(floating_top1.as_ref(), key_row, last.sort.row()).is_lt()
+                })
             {
                 continue;
             }
+            if let Some(order) = &floating_top1 {
+                if let Some(winner) = buffer.first_mut() {
+                    let comparison = order.compare(key_row, winner.sort.row());
+                    if !comparison.is_lt() {
+                        if ttl.enabled() && comparison.is_eq() {
+                            winner.ts_ms = ttl.now();
+                        }
+                        continue;
+                    }
+                }
+            }
             let (pos, floating_group) = floating_row_number.as_ref().map_or_else(
-                || (buffer.partition_point(|e| e.sort.row() <= key_row), None),
+                || {
+                    (
+                        buffer.partition_point(|e| {
+                            !compare_top1(floating_top1.as_ref(), key_row, e.sort.row()).is_lt()
+                        }),
+                        None,
+                    )
+                },
                 |order| order.position(buffer, key_row),
             );
 
@@ -1377,6 +1477,9 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
             .collect();
         let data_arrays: Vec<ArrayRef> = (0..arity).map(|i| batch.column(i).clone()).collect();
         let keys = encode_group_keys(&conv.sort, &sort_arrays, batch.num_rows());
+        let floating_top1 = (self.limit == 1 && self.rank_end_column.is_none())
+            .then(|| conv.floating_top1_order(&sort_arrays))
+            .flatten();
         let payloads = conv
             .payload
             .convert_columns(&data_arrays)
@@ -1438,10 +1541,14 @@ impl<S: KeyedStateStore<TopNPartition>> TopNRanker<S> {
             {
                 continue;
             }
-            let pos = buffer.partition_point(|e| e.sort.row() <= key_row);
+            let pos = buffer.partition_point(|e| {
+                !compare_top1(floating_top1.as_ref(), key_row, e.sort.row()).is_lt()
+            });
             if output_rank && rank_ends.is_none() {
                 if buffer.len() >= limit
-                    && buffer.last().is_some_and(|last| key_row >= last.sort.row())
+                    && buffer.last().is_some_and(|last| {
+                        !compare_top1(floating_top1.as_ref(), key_row, last.sort.row()).is_lt()
+                    })
                 {
                     continue;
                 }
@@ -3708,6 +3815,9 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
             .rank_end_column
             .map(|index| integral_rank_ends(batch.column(index)));
         let top1 = self.rank_end_column.is_none() && self.limit == 1;
+        let floating_order = top1
+            .then(|| conv.floating_top1_order(&sort_arrays))
+            .flatten();
         let offset = self.offset as usize;
         let positional_updates = self.output_rank_number || offset > 0;
         let track = self.memory.tracking();
@@ -3779,7 +3889,9 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                                 .and_then(|partition| partition.first())
                                 .filter(|winner| !ttl.expired(winner.ts_ms))
                         });
-                    if previous.is_some_and(|winner| key_row >= winner.sort.row()) {
+                    if previous.is_some_and(|winner| {
+                        !compare_top1(floating_order.as_ref(), key_row, winner.sort.row()).is_lt()
+                    }) {
                         continue;
                     }
                     let old = previous.map(|winner| Arc::clone(&winner.payload));
@@ -3893,7 +4005,10 @@ impl<S: KeyedStateStore<UpdatableTopNPartition>> UpdatableTopNRanker<S> {
                         }
                         buffer.push(entry);
                     }
-                    Some(current) if key_row < current.sort.row() => {
+                    Some(current)
+                        if compare_top1(floating_order.as_ref(), key_row, current.sort.row())
+                            .is_lt() =>
+                    {
                         let old_payload = Arc::clone(&current.payload);
                         if track {
                             *row_delta -= updatable_entry_bytes(&buffer[0]) as isize;
@@ -6320,6 +6435,46 @@ pub extern "system" fn Java_tech_streamfusion_Native_closeTopNRanker<'local>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compound_top1_uses_the_next_field_after_a_flink_float_tie() {
+        use super::*;
+        use std::cmp::Ordering;
+
+        let first: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(f64::NAN),
+            Some(10.0),
+            Some(10.0),
+            None,
+            Some(-0.0),
+            Some(0.0),
+        ]));
+        let second: ArrayRef = Arc::new(Float32Array::from(vec![
+            Some(5.0),
+            Some(f32::NAN),
+            Some(1.0),
+            Some(1.0),
+            Some(1.0),
+            Some(2.0),
+        ]));
+        let third: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 2, 3, 2, 2]));
+        let batch =
+            RecordBatch::try_from_iter([("first", first), ("second", second), ("third", third)])
+                .unwrap();
+        let columns = [0, 1, 2].map(|index| SortColumn {
+            index,
+            ascending: index != 1,
+            nulls_first: false,
+        });
+        let converters = TopNConverters::build(&batch, 3, &[], &columns);
+        let arrays: Vec<_> = batch.columns().iter().map(sort_array).collect();
+        let keys = converters.sort.convert_columns(&arrays).unwrap();
+        let order = converters.floating_top1_order(&arrays).unwrap();
+        assert_eq!(order.compare(keys.row(0), keys.row(1)), Ordering::Less);
+        assert_eq!(order.compare(keys.row(0), keys.row(2)), Ordering::Less);
+        assert_eq!(order.compare(keys.row(0), keys.row(3)), Ordering::Less);
+        assert_eq!(order.compare(keys.row(4), keys.row(5)), Ordering::Greater);
+    }
+
     #[test]
     fn nullable_rank_end_uses_zero_without_reading_arrow_null_payload() {
         use super::*;

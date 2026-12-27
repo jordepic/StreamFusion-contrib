@@ -3652,6 +3652,25 @@ final class StockCompiledPlanLowering {
         || node instanceof org.apache.flink.table.planner.plan.nodes.exec.stream.StreamExecSortLimit;
   }
 
+  private boolean integralRankSort(ExecNode<?> input, RowType type, int[] sort) throws IOException {
+    for (int field : sort)
+      if (TopNMatcher.floating(type.getTypeAt(field)) && !integralRankSortField(input, field))
+        return false;
+    return true;
+  }
+
+  private boolean integralRankSortField(ExecNode<?> node, int field) throws IOException {
+    if (node instanceof StreamExecExchange)
+      return integralRankSortField(node.getInputEdges().get(0).getSource(), field);
+    if (!(node instanceof StreamExecCalc)) return false;
+    var project = (RexNode) ((List<?>) releasedField(node, "projection")).get(field);
+    if (project instanceof org.apache.calcite.rex.RexInputRef)
+      return integralRankSortField(
+          node.getInputEdges().get(0).getSource(),
+          ((org.apache.calcite.rex.RexInputRef) project).getIndex());
+    return TopNMatcher.integralCast(project);
+  }
+
   private ExecNode<?> lowerValueRank(
       ExecNode<?> stock, OneInputTransformation<?, ?> original, Object function)
       throws IOException {
@@ -3734,16 +3753,6 @@ final class StockCompiledPlanLowering {
     int[] keys = partition.getFieldIndices();
     ExecNode<?> input = stock.getInputEdges().get(0).getSource();
     RowType inputType = (RowType) input.getOutputType();
-    if (Arrays.stream(sort.getFieldIndices())
-        .anyMatch(
-            index ->
-                inputType.getTypeAt(index).is(LogicalTypeRoot.FLOAT)
-                    || inputType.getTypeAt(index).is(LogicalTypeRoot.DOUBLE))) {
-      if (keepStockConnectors)
-        recordFallback(
-            "Top-N: retains Flink's floating-point sort comparator and saved state (NaN compares equal to numbers)");
-      return stock;
-    }
     if ((!keepStockConnectors && sort.getFieldSize() < 1)
         || inputType.getChildren().stream()
             .anyMatch(type -> !retracting && LogicalTypeChecks.isProctimeAttribute(type))
@@ -3780,7 +3789,22 @@ final class StockCompiledPlanLowering {
         || Boolean.parseBoolean(config.getString("table.exec.async-state.enabled", "false")))
       return stock;
     var ttl = (org.apache.flink.api.common.state.StateTtlConfig) FlinkPlanCompat.stateTtl(function);
-    if (updating && ttl.isEnabled() && !keepStockConnectors) return stock;
+    boolean floatingSort = TopNMatcher.floatingSort(inputType, sort.getFieldIndices());
+    boolean integralFloatingSort =
+        floatingSort
+            && !top1
+            && integralRankSort(
+                stockNodes.get(stock.getId()).getInputEdges().get(0).getSource(),
+                inputType,
+                sort.getFieldIndices());
+    if (floatingSort && !top1 && !integralFloatingSort) {
+      if (keepStockConnectors) recordFallback(TopNMatcher.FLOATING_SORT_FALLBACK);
+      return stock;
+    }
+    if (updating && ttl.isEnabled() && !keepStockConnectors && !floatingSort)
+      return stock;
+    // FastTop1Function uses the same ValueState and cache for append and update-fast input.
+    if (!updating && floatingSort && top1 && ttl.isEnabled()) rowKeys = keys;
     config.setString(
         "table.exec.state.ttl", (ttl.isEnabled() ? FlinkPlanCompat.ttlMillis(ttl) : 0) + " ms");
     if (!(original.getStateKeySelector()
@@ -3812,8 +3836,9 @@ final class StockCompiledPlanLowering {
                   releasedField(function, "serializableComparator"),
               bound >= 0,
               ttl.isEnabled(),
-              keys);
-    } else if (updating) {
+              keys,
+              integralFloatingSort);
+    } else if (rowKeys != null) {
       if (!ArrowRowTypeSupport.supportsFields(inputType, rowKeys)) return stock;
       var rowKeySelector =
           top1
@@ -3834,7 +3859,8 @@ final class StockCompiledPlanLowering {
               top1,
               bound >= 0,
               keys,
-              ttl.isEnabled());
+              ttl.isEnabled(),
+              integralFloatingSort);
     } else {
       contract =
           new tech.streamfusion.state.StockAppendTopNStateContract(
@@ -3847,7 +3873,8 @@ final class StockCompiledPlanLowering {
               top1,
               bound >= 0,
               ttl.isEnabled(),
-              keys);
+              keys,
+              integralFloatingSort);
     }
     int maximum = stockMaximum(original);
     var exchange =

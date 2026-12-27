@@ -16,6 +16,7 @@ import org.apache.flink.util.InstantiationUtil;
 import org.example.canonical.CanonicalFixtureFactory;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import tech.streamfusion.NativePlannerTestEnvironment;
 import tech.streamfusion.operator.CanonicalRankScalarFixture;
@@ -54,6 +55,26 @@ class CanonicalRankScalarPlanTest {
   @MethodSource("cases")
   void existingScalarKeysSortsAndRetainedValuesKeepOriginalCanonicalIdentity(
       String shape, String mode, boolean compiled, String uids, int bound) throws Exception {
+    verify(shape, mode, compiled, uids, bound, false);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "append,false",
+    "update,false",
+    "retract,false",
+    "append,true",
+    "update,true",
+    "retract,true"
+  })
+  void integerCastsBindWiderRanksInOrdinaryAndCompiledPlans(String mode, boolean compiled)
+      throws Exception {
+    verify("scalar-double", mode, compiled, "DISABLED", 3, true);
+  }
+
+  private void verify(
+      String shape, String mode, boolean compiled, String uids, int bound, boolean integerCast)
+      throws Exception {
     var config = new Configuration();
     config.setString("streamfusion.native.enabled", "true");
     config.setString("parallelism.default", "2");
@@ -61,12 +82,13 @@ class CanonicalRankScalarPlanTest {
     config.setString("table.exec.uid.generation", uids);
     var table = NativePlannerTestEnvironment.create(config, CanonicalFixtureFactory.class);
     String type = CanonicalRankScalarFixture.sql(shape);
+    String valueType = integerCast ? "BIGINT" : type;
     table.createTemporaryTable(
         "input_table",
         org.apache.flink.table.api.TableDescriptor.forConnector("canonical-fixture")
             .schema(
                 tech.streamfusion.CanonicalTestSchemas.columns(
-                        "k", type, "v", type, "id", "BIGINT", "p", "BIGINT")
+                        "k", type, "v", valueType, "id", "BIGINT", "p", "BIGINT")
                     .build())
             .option("input", "unused.csv")
             .option("insert-only", Boolean.toString(!mode.equals("retract")))
@@ -75,14 +97,17 @@ class CanonicalRankScalarPlanTest {
         "output_table",
         org.apache.flink.table.api.TableDescriptor.forConnector("blackhole")
             .schema(
-                tech.streamfusion.CanonicalTestSchemas.columns("k", type, "v", type, "n", "BIGINT")
+                tech.streamfusion.CanonicalTestSchemas.columns(
+                        "k", type, "v", valueType, "n", "BIGINT")
                     .build())
             .build());
     String source =
         mode.equals("update")
             ? "(SELECT k,v,id,p,COUNT(*) AS c FROM input_table GROUP BY k,v,id,p)"
             : "input_table";
-    String order = mode.equals("update") ? "c DESC,v ASC,id DESC" : "v ASC,p DESC,id ASC";
+    String score = integerCast ? "CAST(v AS " + type + ")" : "v";
+    String order =
+        mode.equals("update") ? "c DESC," + score + " ASC,id DESC" : score + " ASC,p DESC,id ASC";
     String query =
         "INSERT INTO output_table SELECT k,v,rn FROM (SELECT *,ROW_NUMBER() OVER"
             + " (PARTITION BY k ORDER BY "
@@ -108,13 +133,8 @@ class CanonicalRankScalarPlanTest {
                             instanceof NativeColumnarTopNOperator)
             .collect(java.util.stream.Collectors.toList());
     boolean floating = shape.equals("scalar-float") || shape.equals("scalar-double");
-    if (floating) {
-      for (var candidate : owners)
-        assertNull(
-            GroupAggregateStockTestFixture.field(
-                ((SimpleOperatorFactory<?>) candidate.getOperatorFactory()).getOperator(),
-                "stockStateContract"));
-      if (compiled) assertTrue(owners.isEmpty(), graph.getStreamingPlanAsJSON());
+    if (floating && !integerCast && (bound != 1 || mode.equals("retract"))) {
+      assertTrue(owners.isEmpty(), graph.getStreamingPlanAsJSON());
       assertFalse(portable.contains("tech.streamfusion"));
       if (compiled) assertEquals(portable, plan.asJsonString());
       return;

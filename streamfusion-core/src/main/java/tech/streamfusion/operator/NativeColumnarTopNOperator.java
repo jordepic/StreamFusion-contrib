@@ -243,7 +243,7 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
     this.stateTtlMillis = stateTtlMillis;
   }
 
-  /** Whether this is Flink's UpdatableTopNFunction shape (a unique-keyed changelog input). */
+  /** Uses the update-fast codec for keyed updates or a cached FastTop1 winner. */
   private boolean updateFast() {
     return rowKeyColumns != null;
   }
@@ -251,6 +251,7 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
   private long rankCacheSize = org.apache.flink.table.api.config.ExecutionConfigOptions
       .TABLE_EXEC_RANK_TOPN_CACHE_SIZE.defaultValue();
   private boolean tiedRowKeyOrder;
+  private boolean stockRankTtlCache;
 
   public void setTiedRowKeyOrder(boolean enabled) {
     tiedRowKeyOrder = enabled;
@@ -260,13 +261,19 @@ public class NativeColumnarTopNOperator extends AbstractNativeStatefulOperator<A
     rankCacheSize = size;
   }
 
+  public void setStockRankTtlCache(boolean enabled) {
+    stockRankTtlCache = enabled;
+  }
+
   private RowType keyType(int[] columns) {
     return RowType.of(java.util.Arrays.stream(columns).mapToObj(rowType::getTypeAt)
         .toArray(org.apache.flink.table.types.logical.LogicalType[]::new));
   }
 
   private boolean usesStockTtlCache() {
-    return updateFast() && stateTtlMillis > 0 && (firstBound || hasStockStateContract());
+    return updateFast()
+        && stateTtlMillis > 0
+        && (firstBound || hasStockStateContract() || stockRankTtlCache);
   }
 
   private void flushStockTtlCache() {

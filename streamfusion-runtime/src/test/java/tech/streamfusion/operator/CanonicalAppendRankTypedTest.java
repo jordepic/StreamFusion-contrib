@@ -115,20 +115,48 @@ class CanonicalAppendRankTypedTest {
 
   @ParameterizedTest
   @MethodSource("floatingListCases")
-  void releasedFastTop1RetainsTheFirstNanInsteadOfOrderingIt(String shape, boolean rocks)
+  void fastTop1RetainsTheFirstNanAfterCheckpointImport(String shape, boolean rocks)
       throws Exception {
     var type = RowType.of(new IntType(), CanonicalRankScalarFixture.type(shape), new BigIntType());
+    var output =
+        RowType.of(
+            new IntType(),
+            CanonicalRankScalarFixture.type(shape),
+            new BigIntType(),
+            new BigIntType());
+    var key = selector(type, new int[] {0});
+    var keyType = (RowType) key.getProducedType().toLogicalType();
+    var contract =
+        new StockAppendTopNStateContract(
+            new RowDataSerializer(keyType),
+            key,
+            selector(type, new int[] {1}),
+            keyType,
+            type,
+            new int[] {1},
+            true,
+            false,
+            false,
+            new int[] {0});
     Object nan = CanonicalRankScalarFixture.score(shape, 50);
     Object finite = CanonicalRankScalarFixture.score(shape, 1);
-    try (var owner = stock(type, type, new int[] {0}, 1, 0, true, false, rocks)) {
-      owner.open();
-      synchronizeCacheClock(owner, true);
-      feed(owner, type, List.of(GenericRowData.of(1, nan, 1L)));
-      assertFalse(owner.extractOutputValues().isEmpty());
-      feed(owner, type, List.of(GenericRowData.of(1, finite, 2L)));
-      assertTrue(
-          owner.extractOutputValues().isEmpty(),
-          "Primitive comparison treats a retained NaN as a tie");
+    try (var stock = stock(type, output, new int[] {0}, 1, 0, true, true, rocks);
+        var nativeRank = nativeHarness(type, new int[] {0}, 1, 0, true, true, rocks, contract)) {
+      stock.open();
+      feed(stock, type, List.of(GenericRowData.of(1, nan, 1L)));
+      assertFalse(stock.extractOutputValues().isEmpty());
+      var checkpoint = snapshot(stock);
+      try {
+        nativeRank.initializeState(checkpoint);
+        nativeRank.open();
+        var challenger = List.<RowData>of(GenericRowData.of(1, finite, 2L));
+        feed(stock, type, challenger);
+        push(nativeRank, type, challenger, 0);
+        assertTrue(stock.extractOutputValues().isEmpty());
+        assertTrue(collect(nativeRank, output).isEmpty(), "A finite value ties the restored NaN");
+      } finally {
+        checkpoint.discardState();
+      }
     }
   }
 
@@ -284,7 +312,7 @@ class CanonicalAppendRankTypedTest {
                 false,
                 ttl,
                 key);
-    if (shape.equals("scalar-float") || shape.equals("scalar-double")) {
+    if ((shape.equals("scalar-float") || shape.equals("scalar-double")) && (!fast || ttl)) {
       assertThrows(IllegalArgumentException.class, factory::call);
       return;
     }

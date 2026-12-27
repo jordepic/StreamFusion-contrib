@@ -31,6 +31,7 @@ import org.apache.flink.types.RowKind;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.state.CanonicalStateBackend;
 import tech.streamfusion.state.CanonicalStateBackendFactory;
 import tech.streamfusion.state.StockUpdatingTopNStateContract;
@@ -159,6 +160,13 @@ class CanonicalUpdateRankTypedTest {
     verify(shape, fast, rocks, before, rank, twoSorts, 0);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"scalar-float", "scalar-double"})
+  void floatingPointFastTop1ContinuesAcrossCanonicalSwitch(String shape) throws Exception {
+    verify(shape, true, true, true, true, false, 0);
+    verify(shape, true, true, true, true, true, 0);
+  }
+
   private void verify(
       String shape,
       boolean fast,
@@ -175,7 +183,8 @@ class CanonicalUpdateRankTypedTest {
       fields.add(new RowType.RowField("rank", new BigIntType()));
       output = new RowType(fields);
     }
-    if (shape.equals("scalar-float") || shape.equals("scalar-double")) {
+    boolean floating = shape.equals("scalar-float") || shape.equals("scalar-double");
+    if (floating && !fast) {
       assertThrows(IllegalArgumentException.class, () -> contract(layout, fast));
       return;
     }
@@ -183,13 +192,15 @@ class CanonicalUpdateRankTypedTest {
         var nativeHarness = nativeHarness(layout, fast, rocks, before, rank, offset)) {
       stock.open();
       var prefix =
-          List.of(
-              layout.row(1, 20, 1),
-              layout.row(1, 10, 2),
-              layout.row(1, 10, 3),
-              layout.row(1, 30, 4),
-              layout.row(2, 30, 1),
-              layout.row(null, 40, 1));
+          new ArrayList<>(
+              List.of(
+                  layout.row(1, 20, 1),
+                  layout.row(1, 10, 2),
+                  layout.row(1, 10, 3),
+                  layout.row(1, 30, 4),
+                  layout.row(2, 30, 1),
+                  layout.row(null, 40, 1)));
+      if (floating) prefix.add(layout.row(4, 50, 1));
       feed(stock, layout.type, prefix);
       nativeHarness.initializeState(snapshot(stock));
       nativeHarness.open();
@@ -206,12 +217,14 @@ class CanonicalUpdateRankTypedTest {
               CanonicalUnboundedOverScalarTest.raw(returned));
         }
       var suffix =
-          List.of(
-              layout.update(1, 5, 4),
-              layout.update(1, 8, 3),
-              layout.update(2, 25, 1),
-              layout.update(null, 35, 1),
-              layout.row(1, 8, 5));
+          new ArrayList<>(
+              List.of(
+                  layout.update(1, 5, 4),
+                  layout.update(1, 8, 3),
+                  layout.update(2, 25, 1),
+                  layout.update(null, 35, 1),
+                  layout.row(1, 8, 5)));
+      if (floating) suffix.add(layout.update(4, 5, 1));
       feed(stock, layout.type, suffix);
       push(nativeHarness, layout.type, suffix);
       var expected = bytes(output, stock.extractOutputValues());

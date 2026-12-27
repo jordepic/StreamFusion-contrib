@@ -26,6 +26,7 @@ import org.apache.flink.table.data.binary.BinarySegmentUtils;
 import org.apache.flink.table.runtime.keyselector.RowDataKeySelector;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.BigIntType;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.TinyIntType;
 import org.apache.flink.table.types.logical.VarBinaryType;
@@ -50,6 +51,7 @@ public final class StockAppendTopNStateContract implements StockStateContract {
   private final boolean top1;
   private final boolean variableBound;
   private final boolean ttl;
+  private final boolean integralFloatingSort;
 
   public StockAppendTopNStateContract(
       TypeSerializer<RowData> keys,
@@ -85,6 +87,32 @@ public final class StockAppendTopNStateContract implements StockStateContract {
       boolean variableBound,
       boolean ttl,
       int[] partitionColumns) {
+    this(
+        keys,
+        keySelector,
+        sortSelector,
+        keyType,
+        rowType,
+        sortColumns,
+        top1,
+        variableBound,
+        ttl,
+        partitionColumns,
+        false);
+  }
+
+  public StockAppendTopNStateContract(
+      TypeSerializer<RowData> keys,
+      RowDataKeySelector keySelector,
+      RowDataKeySelector sortSelector,
+      RowType keyType,
+      RowType rowType,
+      int[] sortColumns,
+      boolean top1,
+      boolean variableBound,
+      boolean ttl,
+      int[] partitionColumns,
+      boolean integralFloatingSort) {
     this.partitionColumns = partitionColumns.clone();
     this.keys = keys;
     this.keySelector = keySelector;
@@ -95,12 +123,12 @@ public final class StockAppendTopNStateContract implements StockStateContract {
     this.top1 = top1;
     this.variableBound = variableBound;
     this.ttl = ttl;
+    this.integralFloatingSort = integralFloatingSort;
     sortType = (RowType) sortSelector.getProducedType().toLogicalType();
-    if (sortType.getChildren().stream()
-        .anyMatch(
-            type ->
-                type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.FLOAT)
-                    || type.is(org.apache.flink.table.types.logical.LogicalTypeRoot.DOUBLE)))
+    if (!(top1 && !ttl)
+        && !integralFloatingSort
+        && sortType.getChildren().stream()
+            .anyMatch(type -> type.is(LogicalTypeRoot.FLOAT) || type.is(LogicalTypeRoot.DOUBLE)))
       throw new IllegalArgumentException(
           "Floating rank continuation requires the released comparison policy");
     var fields = new ArrayList<RowType.RowField>();
@@ -367,6 +395,8 @@ public final class StockAppendTopNStateContract implements StockStateContract {
             (key, namespace, sort, encoded) -> {
               validateKey(key, keyType);
               validateKey(sort, sortType);
+              if (integralFloatingSort)
+                StockKeyProjection.validateIntegralFloatingSort(sort, sortType);
               if (!inventory.add(2, GenericRowData.of(key, bytes(sortKeys.toBinaryRow(sort))), 0))
                 throw new IllegalStateException("Duplicate append Top-N sort key");
               var values = StockRankValues.list(encoded, ttl, rows);

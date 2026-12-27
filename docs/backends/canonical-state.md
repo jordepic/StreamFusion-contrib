@@ -187,8 +187,10 @@ processing-time OFFSET keeps the original First-N counter. COLLECT and COLLECT(D
 the released Flink data views in the columnar JVM aggregate.
 Update-fast Top-N imports the original expiration timestamps for the Top-1 winner, each
 retained tuple and any variable bound. It preserves Flink's stored tie positions through
-partial expiration. Floating-point order keys retain the Flink rank implementation, with the
-reason shown in EXPLAIN.
+partial expiration. Fast Top-1 restores the released winner for single or compound floating-point
+orders, with or without TTL. Wider append, updating and retracting ranks import floating sort keys
+when they come from integer casts. Wider ranks over unrestricted floating-point values keep their
+original Flink RocksDB owner, with the reason shown in EXPLAIN.
 The path rejects in-flight channel state and unaligned checkpointing. StreamFusion writes its own
 regular checkpoints after the handoff.
 

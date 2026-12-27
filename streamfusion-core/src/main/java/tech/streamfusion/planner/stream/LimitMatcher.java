@@ -92,8 +92,8 @@ final class LimitMatcher {
 
   static RelNode substitute(Sort sort, PlanContext ctx) {
     if (LimitMatcher.matches(sort)) {
-      if (tech.streamfusion.arrow.MapListRepresentation.containsMap(
-              FlinkTypeFactory$.MODULE$.toLogicalRowType(sort.getInput().getRowType()))
+      var inputType = FlinkTypeFactory$.MODULE$.toLogicalRowType(sort.getInput().getRowType());
+      if (tech.streamfusion.arrow.MapListRepresentation.containsMap(inputType)
           && !ChangelogPlanUtils.isInsertOnly((StreamPhysicalRel) sort.getInput())) {
         ctx.decline(
             "limit: updating MAP/MULTISET payload equality requires retained-row representation");
@@ -110,15 +110,21 @@ final class LimitMatcher {
         ctx.decline("limit: the selected Flink rank strategy is unavailable");
         return null;
       }
+      if (TopNMatcher.requiresStockFloatingRank(
+          sort.getInput(),
+          inputType,
+          sortIndices(sort),
+          TopNMatcher.isFastTop1(strategy, offset, limit(sort)))) {
+        ctx.decline(TopNMatcher.FLOATING_SORT_FALLBACK);
+        return null;
+      }
       int[] rowKeyColumns = null;
       if (strategy instanceof RankProcessStrategy.UpdateFastStrategy) {
         RankProcessStrategy.UpdateFastStrategy updateFast =
             ((RankProcessStrategy.UpdateFastStrategy) strategy);
 
         rowKeyColumns = updateFast.getPrimaryKeys();
-        if (!ArrowRowTypeSupport.supportsFields(
-            FlinkTypeFactory$.MODULE$.toLogicalRowType(sort.getInput().getRowType()),
-            rowKeyColumns)) {
+        if (!ArrowRowTypeSupport.supportsFields(inputType, rowKeyColumns)) {
           ctx.decline("limit: MAP/MULTISET unique keys require a separate equality contract");
           return null;
         }

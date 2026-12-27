@@ -7,18 +7,6 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
                 "stock retracting state requires per-record changelog output",
             ));
         }
-        if self.sort_columns.iter().any(|sort| {
-            self.schema.as_ref().is_some_and(|schema| {
-                matches!(
-                    schema.field(sort.index).data_type(),
-                    DataType::Float32 | DataType::Float64
-                )
-            })
-        }) {
-            return Err(invalid(
-                "stock retracting floating comparator is not qualified",
-            ));
-        }
         self.stock_state = true;
         Ok(())
     }
@@ -35,15 +23,28 @@ impl<S: KeyedStateStore<TopNPartition>> RetractableTopNRanker<S> {
         }
         let arity = data_arity(batch);
         let schema = data_schema(batch);
-        if self.sort_columns.iter().any(|sort| {
-            matches!(
-                schema.field(sort.index).data_type(),
-                DataType::Float32 | DataType::Float64
-            )
-        }) {
-            return Err(invalid(
-                "stock retracting floating comparator is not qualified",
-            ));
+        use arrow::array::AsArray;
+        use arrow::datatypes::{Float32Type, Float64Type};
+        for sort in &self.sort_columns {
+            let column = batch.column(sort.index);
+            let invalid_float = match column.data_type() {
+                DataType::Float32 => column
+                    .as_primitive::<Float32Type>()
+                    .iter()
+                    .flatten()
+                    .any(|v| !v.is_finite() || v.to_bits() == (-0.0_f32).to_bits()),
+                DataType::Float64 => column
+                    .as_primitive::<Float64Type>()
+                    .iter()
+                    .flatten()
+                    .any(|v| !v.is_finite() || v.to_bits() == (-0.0_f64).to_bits()),
+                _ => false,
+            };
+            if invalid_float {
+                return Err(invalid(
+                    "floating sort key cannot come from an integer cast",
+                ));
+            }
         }
         self.schema = Some(schema);
         if self.converters.is_none() {

@@ -174,6 +174,19 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
       PlannerBase planner, ExecNodeConfig config) {
     Transformation<ArrowBatch> input =
         (Transformation<ArrowBatch>) getInputEdges().get(0).translateToPlan(planner);
+    RowType inputRowType = (RowType) getInputEdges().get(0).getOutputType();
+    // The job-wide idle-state retention also applies to ranks.
+    long stateTtlMillis = config.getStateRetentionTime();
+    boolean fastTop1 =
+        !nonTimeRowNumber && !retracting && rankEndColumn < 0 && offset == 0 && limit == 1;
+    boolean floatingStockCache =
+        stateTtlMillis > 0
+            && (fastTop1 || rowKeyColumns != null)
+            && TopNMatcher.floatingSort(inputRowType, sortIndices);
+    boolean usePartitionKeyAsRowKey = floatingStockCache && rowKeyColumns == null;
+    int[] operatorRowKeys = usePartitionKeyAsRowKey ? partitionColumns : rowKeyColumns;
+    int[] operatorRowKeyPrecisions =
+        usePartitionKeyAsRowKey ? keyTimestampPrecisions : rowKeyTimestampPrecisions;
     // Under mini-batch, both rankers emit the net logical-bundle rank diff instead of exposing
     // per-record intermediate rank windows. The final materialized Top-N is identical; with
     // mini-batch off, the per-input-row changelog remains byte-identical to the host path.
@@ -184,18 +197,14 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
         stateMaxParallelism == null
             && !nonTimeRowNumber
             && !firstBound
+            && !floatingStockCache
             && config.get(ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_ENABLED)
             && !(retracting && offset > 0 && !outputRankNumber && rowKeyColumns == null);
     long miniBatchSize = config.get(ExecutionConfigOptions.TABLE_EXEC_MINIBATCH_SIZE);
-    // The job-wide idle-state retention; Flink defines STATE_TTL hints only for joins and
-    // aggregates, so ranks have no per-operator override to resolve.
-    long stateTtlMillis = config.getStateRetentionTime();
     int maxParallelism =
         stateMaxParallelism != null
             ? stateMaxParallelism
             : FlinkKeyGroupUtils.maxParallelism(planner.getExecEnv(), input.getParallelism());
-    // The buffered state row is the input row, even when the output appends a rank column.
-    RowType inputRowType = (RowType) getInputEdges().get(0).getOutputType();
     NativeColumnarTopNOperator operator =
         stockRetractingState
             ? new NativeColumnarStockRetractingTopNOperator(
@@ -209,8 +218,8 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
                 limit,
                 outputRankNumber,
                 retracting,
-                rowKeyColumns,
-                rowKeyTimestampPrecisions,
+                operatorRowKeys,
+                operatorRowKeyPrecisions,
                 generateUpdateBefore,
                 netDiff,
                 miniBatchSize,
@@ -220,29 +229,30 @@ public class NativeColumnarTopNExecNode extends ExecNodeBase<ArrowBatch>
                 firstBound,
                 nonTimeRowNumber)
             : new NativeColumnarTopNOperator(
-                partitionColumns,
-                keyTimestampPrecisions,
-                inputRowType,
-                sortIndices,
-                sortAscending,
-                sortNullsFirst,
-                offset,
-                limit,
-                outputRankNumber,
-                retracting,
-                rowKeyColumns,
-                rowKeyTimestampPrecisions,
-                generateUpdateBefore,
-                netDiff,
-                miniBatchSize,
-                stateTtlMillis,
-                maxParallelism,
-                rankEndColumn,
-                firstBound,
-                nonTimeRowNumber)
+                    partitionColumns,
+                    keyTimestampPrecisions,
+                    inputRowType,
+                    sortIndices,
+                    sortAscending,
+                    sortNullsFirst,
+                    offset,
+                    limit,
+                    outputRankNumber,
+                    retracting,
+                    operatorRowKeys,
+                    operatorRowKeyPrecisions,
+                    generateUpdateBefore,
+                    netDiff,
+                    miniBatchSize,
+                    stateTtlMillis,
+                    maxParallelism,
+                    rankEndColumn,
+                    firstBound,
+                    nonTimeRowNumber)
                 .withBytePayload(bytePayload);
     operator.setRankCacheSize(config.get(ExecutionConfigOptions.TABLE_EXEC_RANK_TOPN_CACHE_SIZE));
-    operator.setTiedRowKeyOrder(tiedRowKeyOrder);
+    operator.setTiedRowKeyOrder(tiedRowKeyOrder || (floatingStockCache && !fastTop1));
+    operator.setStockRankTtlCache(floatingStockCache);
     OneInputTransformation<ArrowBatch, ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
             input,
