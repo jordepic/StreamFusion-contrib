@@ -48,7 +48,7 @@ public final class PaimonSourceAdmission {
         && !PaimonCodecs.available(options.changelogFileFormat())) {
       return "changelog-file.format requires an installed native Parquet or ORC module";
     }
-    if (options.queryAuthEnabled()) {
+    if (!capturedEnumerator && options.queryAuthEnabled()) {
       return "query authorization retains the stock source";
     }
     if (streaming && table.options().containsKey("consumer-id")) {
@@ -80,7 +80,7 @@ public final class PaimonSourceAdmission {
             table.options().getOrDefault("source.checkpoint-align.enabled", "false"))) {
       return "source.checkpoint-align.enabled requires the stock source";
     }
-    if (options.dataEvolutionEnabled() || options.rowTrackingEnabled()) {
+    if (!capturedEnumerator && (options.dataEvolutionEnabled() || options.rowTrackingEnabled())) {
       return "data evolution and row tracking are not supported";
     }
     for (String key : table.options().keySet()) {

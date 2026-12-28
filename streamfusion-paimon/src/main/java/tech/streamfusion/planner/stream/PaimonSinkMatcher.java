@@ -206,10 +206,14 @@ final class PaimonSinkMatcher {
             .getName()
             .equals("org.apache.paimon.privilege.PrivilegedFileStore"))
       return "privilege-protected primary-key writes retain the stock writer";
-    return tableFallbackReason(table);
+    return tableFallbackReason(table, true);
   }
 
   private static String tableFallbackReason(FileStoreTable table) {
+    return tableFallbackReason(table, false);
+  }
+
+  private static String tableFallbackReason(FileStoreTable table, boolean capturedWriter) {
     boolean primaryKey = !table.primaryKeys().isEmpty();
     CoreOptions coreOptions = table.coreOptions();
     Options options = coreOptions.toConfiguration();
@@ -251,10 +255,10 @@ final class PaimonSinkMatcher {
     if (!new FileIndexOptions(coreOptions).isEmpty()) {
       return "file indexes are not supported";
     }
-    if (coreOptions.rowTrackingEnabled()) {
+    if (!capturedWriter && coreOptions.rowTrackingEnabled()) {
       return "row tracking is not supported";
     }
-    if (coreOptions.dataEvolutionEnabled()) {
+    if (!capturedWriter && coreOptions.dataEvolutionEnabled()) {
       return "data evolution is not supported";
     }
     if (!CoreOptions.blobField(table.options()).isEmpty()) {

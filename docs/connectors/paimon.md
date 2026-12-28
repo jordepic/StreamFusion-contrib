@@ -1701,7 +1701,8 @@ one at deployment rather than mixing incompatible Paimon APIs in one classloader
 metadata, hash indexes, commit messages, and checkpoint lifecycle. Streaming
 splits containing before-files retain Java's reverse-row-kind reader. Postpone
 buckets and newer coordinator/partition-routing modes do not exist in this release.
-External log systems retain the stock source and sink.
+External log systems use the released source and sink in ordinary planning.
+[Aligned checkpoint handoff](#flink-118-aligned-checkpoint-handoff) also supports Kafka-backed logs.
 Numeric aggregation preserves 1.0's wrapping integer arithmetic and empty-accumulator
 product retractions; Paimon 2.0 on Flink 1.18 keeps checked integer arithmetic, while the
 2.1/Flink 2.2 adapter follows that release's per-field overflow settings. ORC timestamp
@@ -2191,3 +2192,18 @@ postponed-bucket staging and reads the final rows after released compaction. Its
 check a retained event-time window and CDC row kinds from a watermark-bounded tail.
 `PaimonCoordinatorCommitRecoveryTest` restores a released writer's pending committables into the
 native writer and checks recovery both before and after the checkpoint's data was committed.
+
+For Paimon 2.0, the handoff also supports append writes into row-tracking and Data Evolution
+tables. Native reads carry each file's first row ID and written column list, which lets them
+align partial-column files with the original rows. Paimon's stock committer assigns row IDs
+and publishes snapshots. A query-authorized source decodes its splits through the captured
+Paimon TableRead and converts the authorized rows to Arrow. Split offsets count rows after
+Paimon's filters and masks. [Apache Paimon row tracking](https://paimon.apache.org/docs/2.0/append-table/row-tracking/)
+
+For Paimon 1.0 Kafka logs, the released Kafka and hybrid readers retain their split state,
+record decoders and broker offsets. The source emits Arrow at the existing vertex. The writer
+uses StreamFusion file encoding for Parquet and ORC inside Paimon's released log writer,
+which still owns Kafka transactions, offset committables and file commits. The Kafka fixture
+checks both log-only and snapshot-plus-log jobs with and without an input changelog producer.
+It compares committed upserts against stock Flink across a Flink checkpoint and a subsequent
+StreamFusion checkpoint.

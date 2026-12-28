@@ -57,10 +57,40 @@ final class PaimonVersion {
     return false;
   }
 
+  @SuppressWarnings("unchecked")
+  static org.apache.flink.api.connector.source.Source<tech.streamfusion.operator.ArrowBatch, ?, ?>
+      checkpointLogSource(
+          FileStoreTable table,
+          org.apache.flink.api.connector.source.Source<?, ?, ?> released,
+          org.apache.flink.table.types.logical.RowType output,
+          int rowtimeIndex,
+          tech.streamfusion.operator.WatermarkExpression watermarkExpression) {
+    if (!"kafka".equals(table.options().get("log.system"))) return null;
+    var type = released.getClass().getName();
+    if (!type.equals("org.apache.flink.connector.kafka.source.KafkaSource")
+        && !type.equals("org.apache.flink.connector.base.source.hybrid.HybridSource")) return null;
+    return new NativePaimonLogSource<>(
+        (org.apache.flink.api.connector.source.Source<org.apache.flink.table.data.RowData, ?, ?>)
+            released,
+        output,
+        rowtimeIndex,
+        watermarkExpression);
+  }
+
   static boolean hasLogSink(
       org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> factory) {
     return factory instanceof org.apache.paimon.flink.sink.RowDataStoreWriteOperator.Factory
         && PaimonCheckpointWriter.field(factory, "logSinkFunction") != null;
+  }
+
+  static StreamOperatorFactory<?> checkpointLogWriter(
+      FileStoreTable table, StreamOperatorFactory<?> released) {
+    return new NativePaimonLogWriteOperator.Factory(
+        table,
+        (org.apache.paimon.flink.sink.LogSinkFunction)
+            PaimonCheckpointWriter.field(released, "logSinkFunction"),
+        (StoreSinkWrite.Provider) PaimonCheckpointWriter.field(released, "storeSinkWriteProvider"),
+        (String) PaimonCheckpointWriter.field(released, "initialCommitUser"));
   }
 
   static org.apache.flink.streaming.api.operators.StreamOperatorFactory<?>
@@ -216,6 +246,12 @@ final class PaimonVersion {
   static boolean snapshotSequenceOrdering(CoreOptions options) {
     return false;
   }
+
+  static boolean requiresReleasedSplitRead(FileStoreTable table) {
+    return false;
+  }
+
+  static void addReadFileMetadata(DataFileMeta file, java.util.Map<String, Object> descriptor) {}
 
   static boolean specialFileMetadata(DataFileMeta file) {
     return false;

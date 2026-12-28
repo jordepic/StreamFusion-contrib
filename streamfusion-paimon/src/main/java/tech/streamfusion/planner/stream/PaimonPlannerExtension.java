@@ -129,7 +129,7 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
       return null;
     }
     var source =
-        tech.streamfusion.paimon.NativePaimonSource.fromCheckpoint(
+        tech.streamfusion.paimon.NativePaimonSource.capture(
             table,
             ((SourceTransformation<?, ?, ?>) released).getSource(),
             output,

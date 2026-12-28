@@ -34,7 +34,9 @@ public final class NativePaimonParquetFormat extends FileFormat implements Nativ
 
   public NativePaimonParquetFormat(FormatContext context) {
     super(NativePaimonParquetFormatFactory.IDENTIFIER);
-    this.batchRowEncoding = Boolean.parseBoolean(context.options().get(BATCH_ROW_ENCODING));
+    this.batchRowEncoding =
+        Boolean.parseBoolean(context.options().get(BATCH_ROW_ENCODING))
+            || Boolean.parseBoolean(context.options().get(CHECKPOINT_ROW_ENCODING));
     this.delegate = new ParquetFileFormat(context);
     this.parquetOptions = parquetOptions(context);
     this.fileCompression = context.options().get(CoreOptions.FILE_COMPRESSION);

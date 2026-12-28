@@ -26,10 +26,12 @@ public final class NativePaimonOrcFormat extends FileFormat implements NativePai
   private final OrcFileFormat delegate;
   private final Map<String, String> properties = new LinkedHashMap<>();
   private final String compression;
+  private final boolean checkpointRowEncoding;
 
   public NativePaimonOrcFormat(FormatContext context) {
     super("orc");
     delegate = new OrcFileFormat(context);
+    checkpointRowEncoding = Boolean.parseBoolean(context.options().get(CHECKPOINT_ROW_ENCODING));
     delegate.orcProperties().forEach((k, v) -> properties.put(k.toString(), v.toString()));
     compression = context.options().get(CoreOptions.FILE_COMPRESSION);
   }
@@ -86,13 +88,14 @@ public final class NativePaimonOrcFormat extends FileFormat implements NativePai
       OrcWriterSettings settings = settings(type, compression);
       if (settings.fallbackReason() != null) return stock.create(out, compression);
       return new NativePaimonFileWriter(
-          type,
-          new OrcCodec(description, false, new PaimonOrcWriter()),
-          settings.keys(),
-          settings.values(),
-          out,
-          compression,
-          stock);
+              type,
+              new OrcCodec(description, false, new PaimonOrcWriter()),
+              settings.keys(),
+              settings.values(),
+              out,
+              compression,
+              stock)
+          .withRowEncoding(checkpointRowEncoding);
     };
   }
 

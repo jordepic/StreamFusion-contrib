@@ -30,6 +30,12 @@ public final class CheckpointHandoffFixture implements AutoCloseable {
   public CheckpointHandoffFixture(
       Path checkpointDirectory, boolean incremental, long checkpointIntervalMillis)
       throws Exception {
+    this(checkpointDirectory, incremental, checkpointIntervalMillis, 4);
+  }
+
+  public CheckpointHandoffFixture(
+      Path checkpointDirectory, boolean incremental, long checkpointIntervalMillis, int slots)
+      throws Exception {
     this.checkpointIntervalMillis = checkpointIntervalMillis;
     configuration.set(StateBackendOptions.STATE_BACKEND, "rocksdb");
     configuration.set(CheckpointingOptions.INCREMENTAL_CHECKPOINTS, incremental);
@@ -45,7 +51,7 @@ public final class CheckpointHandoffFixture implements AutoCloseable {
             new MiniClusterConfiguration.Builder()
                 .setConfiguration(configuration)
                 .setNumTaskManagers(1)
-                .setNumSlotsPerTaskManager(4)
+                .setNumSlotsPerTaskManager(slots)
                 .build());
     cluster.start();
   }

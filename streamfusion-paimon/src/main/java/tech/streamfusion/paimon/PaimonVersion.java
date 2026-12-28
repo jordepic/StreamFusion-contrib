@@ -67,9 +67,25 @@ final class PaimonVersion {
     return table.bucketMode() == org.apache.paimon.table.BucketMode.POSTPONE_MODE;
   }
 
+  static org.apache.flink.api.connector.source.Source<tech.streamfusion.operator.ArrowBatch, ?, ?>
+      checkpointLogSource(
+          FileStoreTable table,
+          org.apache.flink.api.connector.source.Source<?, ?, ?> released,
+          org.apache.flink.table.types.logical.RowType output,
+          int rowtimeIndex,
+          tech.streamfusion.operator.WatermarkExpression watermarkExpression) {
+    return null;
+  }
+
   static boolean hasLogSink(
       org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> factory) {
     return false;
+  }
+
+  static org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> checkpointLogWriter(
+      FileStoreTable table,
+      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released) {
+    return released;
   }
 
   static org.apache.flink.streaming.api.operators.StreamOperatorFactory<?>
@@ -224,6 +240,15 @@ final class PaimonVersion {
 
   static boolean snapshotSequenceOrdering(CoreOptions options) {
     return options.snapshotSequenceOrdering();
+  }
+
+  static boolean requiresReleasedSplitRead(FileStoreTable table) {
+    return table.coreOptions().queryAuthEnabled();
+  }
+
+  static void addReadFileMetadata(DataFileMeta file, java.util.Map<String, Object> descriptor) {
+    descriptor.put("firstRowId", file.firstRowId());
+    descriptor.put("writeCols", file.writeCols());
   }
 
   static boolean specialFileMetadata(DataFileMeta file) {

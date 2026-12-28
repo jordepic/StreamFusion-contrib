@@ -30,6 +30,8 @@ public final class PaimonSourceAdmission {
     if (!(source.getTable() instanceof FileStoreTable)) return "not a Paimon file-store table";
     var table = (FileStoreTable) source.getTable();
     CoreOptions options = table.coreOptions();
+    boolean checkpointKafka =
+        capturedEnumerator && "kafka".equals(table.options().get("log.system"));
     if (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
       if (table.options().keySet().stream().anyMatch(k -> k.endsWith("sequence-group")))
         return "Paimon 1.0 partial-update sequence groups retain the stock source";
@@ -51,6 +53,7 @@ public final class PaimonSourceAdmission {
       return "file.format requires an installed native Parquet or ORC module";
     }
     if (streaming
+        && !checkpointKafka
         && !table.primaryKeys().isEmpty()
         && options.changelogProducer() == CoreOptions.ChangelogProducer.NONE) {
       return "primary-key tailing requires a changelog producer";
@@ -98,7 +101,7 @@ public final class PaimonSourceAdmission {
           && java.util.Set.of("true", "false").contains(table.options().get(key))) continue;
       if (key.startsWith("scan.")
           || key.startsWith("streaming-read-")
-          || key.startsWith("log.")
+          || !capturedEnumerator && key.startsWith("log.")
           || key.startsWith("parquet.")
           || key.startsWith("orc.")) {
         return "source option " + key + " is not supported";

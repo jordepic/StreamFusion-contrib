@@ -43,8 +43,18 @@ public final class PaimonCheckpointWriter {
     }
     String reason = tableFallback.apply(table);
     if (reason == null) reason = NativePaimonSource.unsupportedTypeReason(table);
-    if (reason == null && PaimonVersion.hasLogSink(released))
-      reason = "Paimon log sinks require the released writer";
+    if (reason == null && PaimonVersion.hasLogSink(released)) {
+      var options = table.coreOptions();
+      var format =
+          org.apache.paimon.format.FileFormat.fromIdentifier(
+              options.fileFormatString(), options.toConfiguration());
+      if (!(format instanceof NativePaimonFileFormat)) {
+        reason = "the released log writer did not resolve the native file encoder";
+      } else {
+        reason = ((NativePaimonFileFormat) format).nativeWriterFallbackReason(table.rowType());
+      }
+      if (reason == null) return PaimonVersion.checkpointLogWriter(table, released);
+    }
     if (reason != null) {
       fallback.accept(reason);
       return released;

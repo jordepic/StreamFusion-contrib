@@ -13,8 +13,8 @@ import org.apache.paimon.flink.NestedProjectedRowData;
 import org.apache.paimon.flink.source.ContinuousFileStoreSource;
 import org.apache.paimon.flink.source.FileStoreSourceSplit;
 import org.apache.paimon.flink.source.FlinkSource;
-import org.apache.paimon.flink.source.StaticFileStoreSource;
 import org.apache.paimon.flink.source.PendingSplitsCheckpoint;
+import org.apache.paimon.flink.source.StaticFileStoreSource;
 import org.apache.paimon.flink.source.align.AlignedContinuousFileStoreSource;
 import org.apache.paimon.flink.utils.TableScanUtils;
 import org.apache.paimon.predicate.Predicate;
@@ -70,6 +70,20 @@ public final class NativePaimonSource
     if (delegate.getBoundedness() != Boundedness.BOUNDED)
       throw new IllegalArgumentException("A bounded Paimon source delegate is required");
     return new NativePaimonSource(table, projection, batchRows, -1, null, null, delegate);
+  }
+
+  public static Source<ArrowBatch, ?, ?> capture(
+      FileStoreTable table,
+      Source<?, ?, ?> released,
+      RowType output,
+      int batchRows,
+      int rowtimeIndex,
+      WatermarkExpression watermarkExpression) {
+    if (!"none".equals(table.options().getOrDefault("log.system", "none"))) {
+      return PaimonVersion.checkpointLogSource(
+          table, released, output, rowtimeIndex, watermarkExpression);
+    }
+    return fromCheckpoint(table, released, output, batchRows, rowtimeIndex, watermarkExpression);
   }
 
   public static NativePaimonSource fromCheckpoint(

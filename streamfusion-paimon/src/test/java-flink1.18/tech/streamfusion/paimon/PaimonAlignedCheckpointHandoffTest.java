@@ -158,7 +158,9 @@ class PaimonAlignedCheckpointHandoffTest {
       awaitStaged(resumed, output, 6);
       fixture.cancelAndWait(resumed);
     }
-    batch.getConfig().set(org.apache.flink.table.api.config.TableConfigOptions.TABLE_DML_SYNC, true);
+    batch
+        .getConfig()
+        .set(org.apache.flink.table.api.config.TableConfigOptions.TABLE_DML_SYNC, true);
     batch
         .executeSql("CALL sys.compact('default.output_rows'" + ", ''".repeat(6) + ", 'full')")
         .await();
@@ -168,7 +170,8 @@ class PaimonAlignedCheckpointHandoffTest {
   @ParameterizedTest
   @CsvSource({
     "false,false,plain", "true,false,plain", "false,true,plain",
-    "false,false,consumer", "false,false,nested", "false,false,checkpoint-align"
+    "false,false,consumer", "false,false,nested", "false,false,checkpoint-align",
+    "false,false,row-tracking", "false,false,data-evolution"
   })
   @Timeout(150)
   void bucketUnawareAppendRestoresTheNativeWriter(
@@ -176,6 +179,16 @@ class PaimonAlignedCheckpointHandoffTest {
     boolean exactConsumer = sourceMode.equals("consumer");
     boolean nested = sourceMode.equals("nested");
     boolean checkpointAlign = sourceMode.equals("checkpoint-align");
+    boolean dataEvolution = sourceMode.equals("data-evolution");
+    boolean rowTracking = dataEvolution || sourceMode.equals("row-tracking");
+    if (rowTracking) {
+      org.junit.jupiter.api.Assumptions.assumeTrue(
+          java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
+              .anyMatch(field -> field.getName().equals("ROW_TRACKING_ENABLED")));
+    }
+    String storageOptions =
+        (rowTracking ? ",'row-tracking.enabled'='true'" : "")
+            + (dataEvolution ? ",'data-evolution.enabled'='true'" : "");
     if (checkpointAlign) {
       org.junit.jupiter.api.Assumptions.assumeTrue(
           java.util.Arrays.stream(org.apache.paimon.flink.FlinkConnectorOptions.class.getFields())
@@ -200,12 +213,14 @@ class PaimonAlignedCheckpointHandoffTest {
                 ? ",'source.checkpoint-align.enabled'='true','scan.parallelism'='1'"
                 : "")
             + (exactConsumer || checkpointAlign ? ",'continuous.discovery-interval'='100 ms'" : "")
+            + storageOptions
             + ")");
     batch.executeSql(
         "CREATE TABLE output_rows(k BIGINT,v BIGINT) WITH ('bucket'='-1','write-only'='"
             + !compaction
             + "'"
             + (coordinatorCommit ? ",'sink.coordinator-commit.enabled'='true'" : "")
+            + storageOptions
             + ")");
     String seed =
         "INSERT INTO input_rows VALUES "
@@ -255,6 +270,17 @@ class PaimonAlignedCheckpointHandoffTest {
       var resumed = fixture.submit(query, this::openCatalog, nativeCheckpoint, true, accelerated);
       assertEquals(vertices, fixture.vertices(resumed));
       await(resumed, output, List.of("1:11", second, "3:31", "4:41"));
+      if (rowTracking) {
+        var rowIds = new java.util.TreeSet<Long>();
+        for (var entry : output.store().newScan().plan().files()) {
+          var file = entry.file();
+          long first = (Long) file.getClass().getMethod("firstRowId").invoke(file);
+          for (long row = 0; row < file.rowCount(); row++) {
+            assertTrue(rowIds.add(first + row), "Paimon committed a duplicate row ID");
+          }
+        }
+        assertEquals(4, rowIds.size());
+      }
       if (exactConsumer) {
         var input = table("input_rows");
         var consumers =

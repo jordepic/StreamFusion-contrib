@@ -37,7 +37,7 @@ final class NativePaimonSourceExecNode extends ExecNodeBase<ArrowBatch>
   private final RowType output;
   private final ScanWatermarkSpec watermark;
   private final Predicate partitionPredicate;
-  private NativePaimonSource checkpointSource;
+  private org.apache.flink.api.connector.source.Source<ArrowBatch, ?, ?> checkpointSource;
   private OneInputTransformation<Split, ArrowBatch> checkpointSplitReader;
   private Transformation<ArrowBatch> checkpointOutput;
   private Map<Integer, Integer> checkpointBindings = Map.of();
@@ -63,7 +63,8 @@ final class NativePaimonSourceExecNode extends ExecNodeBase<ArrowBatch>
     this.partitionPredicate = partitionPredicate;
   }
 
-  NativePaimonSourceExecNode withCheckpointSource(NativePaimonSource source) {
+  NativePaimonSourceExecNode withCheckpointSource(
+      org.apache.flink.api.connector.source.Source<ArrowBatch, ?, ?> source) {
     checkpointSource = source;
     return this;
   }

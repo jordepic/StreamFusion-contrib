@@ -46,6 +46,7 @@ public final class NativePaimonSplitReader
   private FileStoreSourceReaderMetrics metrics;
   private final RowType outputType;
   private final boolean primaryKey;
+  private final boolean releasedSplitRead;
   private final int batchRows;
   private final int rowtimeIndex;
   private final WatermarkExpression.Evaluator watermarkExpression;
@@ -146,6 +147,7 @@ public final class NativePaimonSplitReader
     this.outputType = LogicalTypeConversion.toLogicalType(readType);
     this.nativeDecodeType = outputType;
     this.primaryKey = !table.primaryKeys().isEmpty();
+    this.releasedSplitRead = PaimonVersion.requiresReleasedSplitRead(table);
     this.batchRows = batchRows;
     this.rowtimeIndex = rowtimeIndex;
     this.copy = new RowDataSerializer(outputType);
@@ -181,7 +183,10 @@ public final class NativePaimonSplitReader
       }
       position = current.recordsToSkip();
       skip = position;
-      if (canDecode(current)) {
+      if (releasedSplitRead) {
+        // The captured Paimon TableRead applies authorization filters and masks.
+        rows = stock.createReader(current.split());
+      } else if (canDecode(current)) {
         rust =
             new PaimonRustReader(
                 table, (DataSplit) current.split(), nativeDecodeType, batchRows, true);

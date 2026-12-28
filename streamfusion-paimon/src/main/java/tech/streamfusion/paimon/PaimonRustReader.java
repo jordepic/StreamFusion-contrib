@@ -219,6 +219,7 @@ final class PaimonRustReader implements AutoCloseable {
     value.put("minSequence", file.minSequenceNumber());
     value.put("maxSequence", file.maxSequenceNumber());
     value.put("deletes", file.deleteRowCount().orElse(null));
+    PaimonVersion.addReadFileMetadata(file, value);
     value.put("path", file.externalPath().orElse(split.bucketPath() + "/" + file.fileName()));
     return value;
   }

@@ -51,6 +51,8 @@ struct File {
     min_sequence: i64,
     max_sequence: i64,
     deletes: Option<i64>,
+    first_row_id: Option<i64>,
+    write_cols: Option<Vec<String>>,
     path: String,
 }
 
@@ -77,8 +79,8 @@ impl File {
             file_source: None,
             value_stats_cols: None,
             external_path: Some(self.path),
-            first_row_id: None,
-            write_cols: None,
+            first_row_id: self.first_row_id,
+            write_cols: self.write_cols,
             column_max_sequence_numbers: None,
         }
     }

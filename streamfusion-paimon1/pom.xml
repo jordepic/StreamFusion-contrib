@@ -60,6 +60,15 @@
         </dependency>
         <dependency>
             <groupId>org.apache.paimon</groupId>
+            <artifactId>paimon-flink-cdc</artifactId>
+            <version>${paimon.version}</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.paimon</groupId>
             <artifactId>paimon-flink-${flink.line}</artifactId>
             <version>${paimon.version}</version>
             <scope>provided</scope>
@@ -250,6 +259,42 @@
                                     <filtering>false</filtering>
                                 </resource>
                             </resources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>default-test</id>
+                        <configuration>
+                            <excludedGroups>paimon-kafka-log</excludedGroups>
+                            <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
+                            <classpathDependencyExcludes>
+                                <classpathDependencyExclude>org.apache.paimon:paimon-flink-cdc</classpathDependencyExclude>
+                            </classpathDependencyExcludes>
+                        </configuration>
+                    </execution>
+                    <!-- The published Paimon Kafka log adapter uses relocated Kafka client classes. -->
+                    <execution>
+                        <id>paimon-kafka-log</id>
+                        <phase>test</phase>
+                        <goals><goal>test</goal></goals>
+                        <configuration>
+                            <groups>paimon-kafka-log</groups>
+                            <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
+                            <classpathDependencyExcludes>
+                                <classpathDependencyExclude>org.apache.flink:flink-connector-kafka</classpathDependencyExclude>
+                            </classpathDependencyExcludes>
+                            <additionalClasspathDependencies>
+                                <additionalClasspathDependency>
+                                    <groupId>org.apache.flink</groupId>
+                                    <artifactId>flink-sql-connector-kafka</artifactId>
+                                    <version>${flink.connector.kafka.version}</version>
+                                </additionalClasspathDependency>
+                            </additionalClasspathDependencies>
                         </configuration>
                     </execution>
                 </executions>
