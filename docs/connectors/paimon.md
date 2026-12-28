@@ -69,7 +69,7 @@ snapshot and time-travel choices, split assignment, and checkpoint serialization
 Java fallback decoders use the same projection and logical-row offsets as the streaming reader.
 Batch output omits the streaming row-kind sidecar after snapshot materialization.
 Execution mode determines this choice: streaming scans stopped by `scan.bounded.watermark`
-retain their changelog sidecar, including across split checkpoint/recovery.
+retain their changelog sidecar, including when restored through the captured Flink reader.
 Snapshot admission checks the data-file format; unused streaming changelog-format settings
 do not impose an ORC module or timezone requirement on Parquet snapshots.
 
@@ -2177,12 +2177,17 @@ boundary without skipping the existing connector tests on either line.
 
 With [aligned checkpoint handoff](../backends/canonical-state.md#flink-118-aligned-checkpoint-handoff)
 enabled, StreamFusion installs its native reader and writer at the released connector's vertices.
-The reader resumes the released split offsets and enumerator state. The writer uses the released
-bucket assignments, state and commit protocol. On Paimon 2.0 this includes bucket-unaware append
-with either a downstream committer or a JobManager coordinator.
+The reader resumes the released split offsets and enumerator state. It applies captured nested
+projections to Arrow batches, including the validity of nullable parent rows. For exactly-once
+consumer retention, the original monitor retains its snapshot cursor, the native reader decodes
+its assigned splits, and the released watermark operator supplies event-time progress when
+configured. The checkpoint-aligned source uses the released enumerator's checkpoint events.
+The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this
+includes bucket-unaware append with either a downstream committer or a JobManager coordinator.
 `PaimonAlignedCheckpointHandoffTest` compares the deployed graph and committed rows across a
-stock checkpoint and a subsequent StreamFusion checkpoint. It checks native reader and writer
-installation for fixed and dynamic primary-key buckets, append and CDC sources, and
-bucket-unaware append sinks. `PaimonCoordinatorCommitRecoveryTest` restores a released writer's
-pending committables into the native writer. It checks recovery both before and after the
-checkpoint's data was committed to the table.
+stock checkpoint and a subsequent StreamFusion checkpoint. It covers fixed and dynamic primary-key
+buckets, append and CDC sources, and bucket-unaware append sinks. It also checks Paimon 2.0
+postponed-bucket staging and reads the final rows after released compaction. Its watermark cases
+check a retained event-time window and CDC row kinds from a watermark-bounded tail.
+`PaimonCoordinatorCommitRecoveryTest` restores a released writer's pending committables into the
+native writer and checks recovery both before and after the checkpoint's data was committed.

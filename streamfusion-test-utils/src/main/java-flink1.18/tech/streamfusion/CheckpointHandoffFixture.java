@@ -21,10 +21,20 @@ import org.apache.flink.table.api.internal.TableEnvironmentImpl;
 public final class CheckpointHandoffFixture implements AutoCloseable {
   private final Configuration configuration = new Configuration();
   private final MiniCluster cluster;
+  private final long checkpointIntervalMillis;
 
   public CheckpointHandoffFixture(Path checkpointDirectory, boolean incremental) throws Exception {
+    this(checkpointDirectory, incremental, 250);
+  }
+
+  public CheckpointHandoffFixture(
+      Path checkpointDirectory, boolean incremental, long checkpointIntervalMillis)
+      throws Exception {
+    this.checkpointIntervalMillis = checkpointIntervalMillis;
     configuration.set(StateBackendOptions.STATE_BACKEND, "rocksdb");
     configuration.set(CheckpointingOptions.INCREMENTAL_CHECKPOINTS, incremental);
+    configuration.set(CheckpointingOptions.MAX_RETAINED_CHECKPOINTS, 4);
+    configuration.set(org.apache.flink.configuration.RestOptions.BIND_PORT, "0");
     configuration.set(
         CheckpointingOptions.CHECKPOINTS_DIRECTORY, checkpointDirectory.toUri().toString());
     configuration.setString("restart-strategy.type", "fixed-delay");
@@ -61,7 +71,7 @@ public final class CheckpointHandoffFixture implements AutoCloseable {
     var env = new TestStreamEnvironment(cluster, config, 2, List.of(), List.of());
     env.setParallelism(2);
     env.setMaxParallelism(128);
-    env.enableCheckpointing(250);
+    env.enableCheckpointing(checkpointIntervalMillis);
     env.getCheckpointConfig()
         .enableExternalizedCheckpoints(
             CheckpointConfig.ExternalizedCheckpointCleanup.RETAIN_ON_CANCELLATION);
@@ -96,6 +106,24 @@ public final class CheckpointHandoffFixture implements AutoCloseable {
   public String checkpoint(JobClient job) throws Exception {
     CommonTestUtils.waitForAllTaskRunning(cluster, job.getJobID(), false);
     return cluster.triggerCheckpoint(job.getJobID()).get(60, TimeUnit.SECONDS);
+  }
+
+  public String latestCompletedCheckpoint(JobClient job) throws Exception {
+    var completed =
+        deployment(job).getCheckpointStatsSnapshot().getHistory().getLatestCompletedCheckpoint();
+    if (completed == null || completed.getExternalPath() == null)
+      throw new AssertionError("Flink did not publish a retained checkpoint for " + job.getJobID());
+    return completed.getExternalPath();
+  }
+
+  public void awaitCheckpointStarted(JobClient job) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    do {
+      if (deployment(job).getCheckpointStatsSnapshot().getCounts().getTotalNumberOfCheckpoints()
+          > 0) return;
+      Thread.sleep(25);
+    } while (System.nanoTime() < deadline);
+    throw new AssertionError("Flink did not start a checkpoint for " + job.getJobID());
   }
 
   public void cancelAndWait(JobClient job) throws Exception {

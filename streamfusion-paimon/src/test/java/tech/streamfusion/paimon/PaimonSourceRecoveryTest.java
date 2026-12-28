@@ -17,6 +17,7 @@ import org.apache.flink.metrics.groups.SourceReaderMetricGroup;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.apache.flink.util.SimpleUserCodeClassLoader;
 import org.apache.flink.util.UserCodeClassLoader;
+import org.apache.paimon.flink.source.ContinuousFileStoreSource;
 import org.apache.paimon.flink.source.FileStoreSourceSplit;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.Split;
@@ -162,7 +163,10 @@ class PaimonSourceRecoveryTest {
       }
       saved = restored;
     }
-    var restoredSource = new NativePaimonSource(table, new int[] {0, 3}, 3, -1);
+    var restoredSource =
+        NativePaimonSource.fromCheckpoint(
+            table, new ContinuousFileStoreSource(read, table.options(), null), type, 3, -1, null);
+    assertNotNull(restoredSource);
     try (var reader = restoredSource.createReader(new Context())) {
       reader.addSplits(saved);
       reader.notifyNoMoreSplits();

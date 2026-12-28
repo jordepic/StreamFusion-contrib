@@ -17,12 +17,27 @@ import tech.streamfusion.operator.NativeSourceRecord;
 abstract class PaimonSourceReaderCompat
     extends SingleThreadMultiplexSourceReaderBase<
         NativeSourceRecord, ArrowBatch, FileStoreSourceSplit, PaimonSourceSplitState> {
+  private final Fetcher fetcher;
+
   protected PaimonSourceReaderCompat(
       Supplier<SplitReader<NativeSourceRecord, FileStoreSourceSplit>> supplier,
       RecordEmitter<NativeSourceRecord, ArrowBatch, PaimonSourceSplitState> emitter,
       Configuration config,
       SourceReaderContext context) {
-    super(new Fetcher(supplier, config), emitter, config, context);
+    this(new Fetcher(supplier, config), emitter, config, context);
+  }
+
+  private PaimonSourceReaderCompat(
+      Fetcher fetcher,
+      RecordEmitter<NativeSourceRecord, ArrowBatch, PaimonSourceSplitState> emitter,
+      Configuration config,
+      SourceReaderContext context) {
+    super(fetcher, emitter, config, context);
+    this.fetcher = fetcher;
+  }
+
+  protected void notifyReaderAvailable() {
+    fetcher.getQueue().notifyAvailable();
   }
 
   static class Fetcher

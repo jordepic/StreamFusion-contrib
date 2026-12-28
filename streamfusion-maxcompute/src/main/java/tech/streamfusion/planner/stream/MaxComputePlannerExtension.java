@@ -83,11 +83,10 @@ public final class MaxComputePlannerExtension implements NativePlannerExtension 
 
   @Override
   public CheckpointWriter prepareCheckpointWriter(
-      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released) {
-    return sinkEnabled()
-        ? tech.streamfusion.maxcompute.MaxComputeCheckpointWriters.adapt(
-            released, MaxComputePlannerExtension::supportsLayout)
-        : null;
+      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released,
+      java.util.function.Consumer<String> fallback) {
+    return tech.streamfusion.maxcompute.MaxComputeCheckpointWriters.adapt(
+        released, sinkEnabled(), MaxComputePlannerExtension::supportsLayout, fallback);
   }
 
   @Override
@@ -204,16 +203,36 @@ public final class MaxComputePlannerExtension implements NativePlannerExtension 
   @Override
   @SuppressWarnings("unchecked")
   public org.apache.flink.table.planner.plan.nodes.exec.ExecNode<ArrowBatch> lowerCheckpointSource(
-      StreamPhysicalTableSourceScan scan, ReadableConfig config, Source<?, ?, ?> released) {
+      StreamPhysicalTableSourceScan scan,
+      ReadableConfig config,
+      Transformation<?> released,
+      java.util.function.Consumer<String> fallback) {
     var table = scan.getTable().unwrap(TableSourceTable.class);
-    if (!sourceEnabled()
-        || !isSource(table, OdpsDynamicTableSource.class)
-        || !(released instanceof OdpsSourceBase)) return null;
+    if (!isSource(table, OdpsDynamicTableSource.class)) return null;
+    var delegate =
+        released instanceof org.apache.flink.streaming.api.transformations.SourceTransformation
+            ? ((org.apache.flink.streaming.api.transformations.SourceTransformation<?, ?, ?>)
+                    released)
+                .getSource()
+            : null;
+    if (!sourceEnabled() || !(delegate instanceof OdpsSourceBase)) {
+      fallback.accept(
+          sourceEnabled()
+              ? "the released MaxCompute reader does not expose the supported split protocol"
+              : "native MaxCompute source execution is disabled");
+      return null;
+    }
     var watermark = ScanWatermarkSpec.of(scan, true);
-    if (watermark == ScanWatermarkSpec.UNSUPPORTED) return null;
+    if (watermark == ScanWatermarkSpec.UNSUPPORTED) {
+      fallback.accept("unsupported MaxCompute source watermark expression");
+      return null;
+    }
     var type = FlinkTypeFactory$.MODULE$.toLogicalRowType(scan.getRowType());
-    var source = source(table, type, watermark, false, (OdpsSourceBase<?>) released);
-    if (source == null) return null;
+    var source = source(table, type, watermark, false, (OdpsSourceBase<?>) delegate);
+    if (source == null) {
+      fallback.accept("the MaxCompute source mode, projection or metadata layout is unsupported");
+      return null;
+    }
     return (org.apache.flink.table.planner.plan.nodes.exec.ExecNode<ArrowBatch>)
         new StreamPhysicalNativeMaxComputeSource(
                 scan.getCluster(), scan.getTraitSet(), scan.getRowType(), source)

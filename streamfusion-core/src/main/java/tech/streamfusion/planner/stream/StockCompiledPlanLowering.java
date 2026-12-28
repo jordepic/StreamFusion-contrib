@@ -80,6 +80,7 @@ import tech.streamfusion.planner.JsonStringIdentity;
 import tech.streamfusion.planner.JvmFunctionTypes;
 import tech.streamfusion.planner.NativeCalcExecNode;
 import tech.streamfusion.planner.NativeConfig;
+import tech.streamfusion.planner.NativePlannerExtension;
 import tech.streamfusion.planner.NativePlannerExtensions;
 import tech.streamfusion.planner.NativeShareExecNode;
 import tech.streamfusion.planner.RowDataToArrowExecNode;
@@ -504,12 +505,16 @@ final class StockCompiledPlanLowering {
         transposes.add(transformation.getInputs().get(0).getId());
       }
     } else {
+      if (keepStockConnectors && node instanceof NativePlannerExtension.CheckpointSourceGraph)
+        ((NativePlannerExtension.CheckpointSourceGraph) node)
+            .bindCheckpointSource(anchors, transposes);
       int originalId = bindings.containsKey(node) ? bindings.get(node).originalId : node.getId();
       Transformation<?> original = stockTransformations.get(originalId);
       if (original != null
           && stockOwners.contains(originalId)
           && stock.getStreamNode(original.getId()) != null
-          && runtime.getStreamNode(transformation.getId()) != null) {
+          && runtime.getStreamNode(transformation.getId()) != null
+          && !transposes.contains(transformation.getId())) {
         anchors.put(transformation.getId(), original.getId());
       }
     }
@@ -1170,7 +1175,19 @@ final class StockCompiledPlanLowering {
       result = lowerRank(node);
     if (keepStockConnectors && result == node && fallbackReasons.size() == reasonsBefore) {
       var original = stockTransformations.get(node.getId());
-      if (original instanceof OneInputTransformation
+      if (node instanceof StreamExecCalc) {
+        recordFallback(
+            node.getDescription()
+                + (NativeConfig.operatorEnabled("calc")
+                    ? ": its expressions have no compatible native implementation"
+                    : ": native Calc execution is disabled"));
+      } else if (node instanceof StreamExecCorrelate) {
+        recordFallback(
+            node.getDescription()
+                + (NativeConfig.operatorEnabled("tableFunction")
+                    ? ": the released table function has no compatible native implementation"
+                    : ": native table function execution is disabled"));
+      } else if (original instanceof OneInputTransformation
               && ((OneInputTransformation<?, ?>) original).getStateKeyType() != null
           || original
                   instanceof org.apache.flink.streaming.api.transformations.TwoInputTransformation
@@ -2359,52 +2376,97 @@ final class StockCompiledPlanLowering {
                 slots));
       }
       int hiddenCount = infos.countStarInserted() ? infos.getIndexOfCountStar() : -1;
-      contract =
-          !bounded
-              ? processing
-                  ? new tech.streamfusion.state.StockOverFoldStateContract(
-                      serializer,
-                      keyType,
-                      RowType.of(generated),
-                      kinds,
-                      widths,
-                      retention > 0,
-                      distinctViews,
-                      true)
-                  : new tech.streamfusion.state.StockOverEventFoldStateContract(
-                      serializer,
-                      keyType,
-                      inputType,
-                      RowType.of(generated),
-                      keys,
-                      frame.timeColumn(),
-                      kinds,
-                      widths,
-                      constants.get().type(),
-                      constants.get().encodedValues(),
-                      retention > 1,
-                      eventTimeVersion,
-                      distinctViews)
-              : new tech.streamfusion.state.StockBoundedOverStateContract(
-                  serializer,
-                  keyType,
-                  inputType,
-                  RowType.of(generated),
-                  keys,
-                  frame.timeColumn(),
-                  kinds,
-                  widths,
-                  hiddenCount,
-                  constants.get().type(),
-                  constants.get().encodedValues(),
-                  frame.rows() ? offset + 1 : 0,
-                  processing,
-                  !processing && frame.rows(),
-                  !frame.rows() || retention > 1,
-                  frameDerived);
-      if (contract instanceof tech.streamfusion.state.StockBoundedOverStateContract)
-        ((tech.streamfusion.state.StockBoundedOverStateContract) contract)
-            .withSelectionViews(selectionViews);
+      if (bounded && keepStockConnectors) {
+        var handoff =
+            new tech.streamfusion.state.StockBoundedOverStateContract(
+                serializer,
+                keyType,
+                inputType,
+                RowType.of(generated),
+                keys,
+                frame.timeColumn(),
+                kinds,
+                widths,
+                hiddenCount,
+                constants.get().type(),
+                constants.get().encodedValues(),
+                frame.rows() ? offset + 1 : 0,
+                processing,
+                !processing && frame.rows(),
+                !frame.rows() || retention > 1,
+                frameDerived);
+        handoff.withSelectionViews(selectionViews);
+        contract = handoff;
+      } else {
+        contract =
+            !bounded
+                ? processing
+                    ? new tech.streamfusion.state.StockOverFoldStateContract(
+                        serializer,
+                        keyType,
+                        RowType.of(generated),
+                        kinds,
+                        widths,
+                        retention > 0,
+                        distinctViews,
+                        true)
+                    : new tech.streamfusion.state.StockOverEventFoldStateContract(
+                        serializer,
+                        keyType,
+                        inputType,
+                        RowType.of(generated),
+                        keys,
+                        frame.timeColumn(),
+                        kinds,
+                        widths,
+                        constants.get().type(),
+                        constants.get().encodedValues(),
+                        retention > 1,
+                        eventTimeVersion,
+                        distinctViews)
+                : processing
+                    ? new tech.streamfusion.state.StockOverProcessingRowsStateContract(
+                        serializer,
+                        keyType,
+                        inputType,
+                        RowType.of(generated),
+                        keys,
+                        frame.timeColumn(),
+                        kinds,
+                        widths,
+                        hiddenCount,
+                        constants.get().type(),
+                        constants.get().encodedValues(),
+                        offset + 1,
+                        retention > 1)
+                    : frame.rows()
+                        ? new tech.streamfusion.state.StockOverEventRowsStateContract(
+                            serializer,
+                            keyType,
+                            inputType,
+                            RowType.of(generated),
+                            keys,
+                            frame.timeColumn(),
+                            kinds,
+                            widths,
+                            hiddenCount,
+                            constants.get().type(),
+                            constants.get().encodedValues(),
+                            offset + 1,
+                            retention > 1)
+                        : new tech.streamfusion.state.StockOverRangeStateContract(
+                            serializer,
+                            keyType,
+                            inputType,
+                            RowType.of(generated),
+                            keys,
+                            frame.timeColumn(),
+                            kinds,
+                            widths,
+                            hiddenCount,
+                            constants.get().type(),
+                            constants.get().encodedValues());
+      }
     } catch (IllegalArgumentException unsupported) {
       return stock;
     }
@@ -4379,17 +4441,10 @@ final class StockCompiledPlanLowering {
   }
 
   private ExecNode<?> lowerSource(StreamExecTableSourceScan stock) throws IOException {
-    org.apache.flink.api.connector.source.Source<?, ?, ?> released = null;
-    if (keepStockConnectors) {
-      if (!(stockTransformations.get(stock.getId())
-          instanceof org.apache.flink.streaming.api.transformations.SourceTransformation)) {
-        recordFallback(stock.getDescription() + ": no compatible FLIP-27 native reader");
-        return stock;
-      }
-      released =
-          ((org.apache.flink.streaming.api.transformations.SourceTransformation<?, ?, ?>)
-                  stockTransformations.get(stock.getId()))
-              .getSource();
+    var released = keepStockConnectors ? stockTransformations.get(stock.getId()) : null;
+    if (keepStockConnectors && released == null) {
+      recordFallback(stock.getDescription() + ": there is no captured source transformation");
+      return stock;
     }
     var spec =
         keepStockConnectors
@@ -4421,12 +4476,13 @@ final class StockCompiledPlanLowering {
     var scan = FlinkPlanCompat.sourceScan(cluster, table);
     Configuration config = new Configuration(planner.getTableConfig().getConfiguration());
     FlinkPlanCompat.persistedConfig(stock).toMap().forEach(config::setString);
+    var declines = new ArrayList<String>();
     for (var extension :
         NativePlannerExtensions.load(planner.getFlinkContext().getClassLoader()).extensions()) {
       var source =
           released == null
               ? extension.lowerCompiledSource(scan, config)
-              : extension.lowerCheckpointSource(scan, config, released);
+              : extension.lowerCheckpointSource(scan, config, released, declines::add);
       if (source == null) continue;
       source.setInputEdges(List.of());
       bindings.put(source, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
@@ -4436,8 +4492,10 @@ final class StockCompiledPlanLowering {
       connect(source, exit);
       return exit;
     }
-    if (keepStockConnectors)
-      recordFallback(stock.getDescription() + ": the released reader or projection is unbound");
+    if (keepStockConnectors) {
+      if (declines.isEmpty()) declines.add("the released reader or projection is unbound");
+      declines.forEach(reason -> recordFallback(stock.getDescription() + ": " + reason));
+    }
     return stock;
   }
 
@@ -5378,7 +5436,7 @@ final class StockCompiledPlanLowering {
     }
   }
 
-  private void recordFallback(String reason) {
+  void recordFallback(String reason) {
     fallbackReasons.add(reason);
   }
 

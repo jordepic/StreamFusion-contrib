@@ -223,7 +223,11 @@ public final class NativeStreamPlanner extends StreamPlanner {
         bindings = lowering.handoffBindings(stockStreamGraph, runtimeStreamGraph, runtimeGraph);
         nativeConnectors =
             CheckpointMetadataCompat.fuseHandoffGraph(
-                stockStreamGraph, runtimeStreamGraph, bindings, getFlinkContext().getClassLoader());
+                stockStreamGraph,
+                runtimeStreamGraph,
+                bindings,
+                getFlinkContext().getClassLoader(),
+                lowering::recordFallback);
       } catch (IllegalArgumentException unsupported) {
         return fallback(graph, unsupported.getMessage());
       }

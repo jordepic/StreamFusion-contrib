@@ -29,8 +29,9 @@ public final class CheckpointMetadataCompat {
       org.apache.flink.streaming.api.graph.StreamGraph stock,
       org.apache.flink.streaming.api.graph.StreamGraph nativeGraph,
       java.util.Map<Integer, Integer> bindings,
-      ClassLoader loader) {
-    return HandoffGraph.fuse(stock, nativeGraph, bindings, loader);
+      ClassLoader loader,
+      java.util.function.Consumer<String> fallback) {
+    return HandoffGraph.fuse(stock, nativeGraph, bindings, loader, fallback);
   }
 
   public static java.util.List<org.apache.flink.api.dag.Transformation<?>> preparedHandoff(

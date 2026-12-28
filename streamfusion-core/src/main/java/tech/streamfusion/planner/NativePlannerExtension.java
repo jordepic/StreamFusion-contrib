@@ -105,7 +105,8 @@ public interface NativePlannerExtension {
 
   /** Replaces a released writer while keeping its input, state and commit protocol. */
   default CheckpointWriter prepareCheckpointWriter(
-      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released) {
+      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released,
+      java.util.function.Consumer<String> fallback) {
     return null;
   }
 
@@ -148,15 +149,22 @@ public interface NativePlannerExtension {
     return null;
   }
 
-  /** Supplies an Arrow reader that uses the captured source's checkpoint serializers. */
+  /** Supplies an Arrow reader that uses the captured source's deployed state contract. */
   default org.apache.flink.table.planner.plan.nodes.exec.ExecNode<
           tech.streamfusion.operator.ArrowBatch>
       lowerCheckpointSource(
           org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalTableSourceScan
               scan,
           org.apache.flink.configuration.ReadableConfig config,
-          org.apache.flink.api.connector.source.Source<?, ?, ?> released) {
+          org.apache.flink.api.dag.Transformation<?> released,
+          java.util.function.Consumer<String> fallback) {
     return null;
+  }
+
+  /** Identifies the vertices and representation adapters of a multi-vertex checkpoint source. */
+  interface CheckpointSourceGraph {
+    void bindCheckpointSource(
+        java.util.Map<Integer, Integer> bindings, java.util.Set<Integer> adapters);
   }
 
   /** Reuses this artifact's source admission policy when loading a portable stock plan. */

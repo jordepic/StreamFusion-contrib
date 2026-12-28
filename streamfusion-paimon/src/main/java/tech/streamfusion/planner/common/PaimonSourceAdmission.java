@@ -17,6 +17,11 @@ public final class PaimonSourceAdmission {
   private PaimonSourceAdmission() {}
 
   public static String fallback(TableSourceTable resolved, RowType type, boolean streaming) {
+    return fallback(resolved, type, streaming, false);
+  }
+
+  public static String fallback(
+      TableSourceTable resolved, RowType type, boolean streaming, boolean capturedEnumerator) {
     if (resolved == null || !(resolved.tableSource() instanceof DataTableSource))
       return "not a Paimon data-table source";
     var source = (DataTableSource) resolved.tableSource();
@@ -47,7 +52,7 @@ public final class PaimonSourceAdmission {
       return "query authorization retains the stock source";
     }
     if (streaming && table.options().containsKey("consumer-id")) {
-      if (!"at-least-once".equals(table.options().get("consumer.mode"))) {
+      if (!capturedEnumerator && !"at-least-once".equals(table.options().get("consumer.mode"))) {
         return "exactly-once consumer retention requires the stock source";
       }
       if (!table.options().containsKey("consumer.expiration-time")) {
@@ -62,7 +67,6 @@ public final class PaimonSourceAdmission {
     }
     for (String option :
         Set.of(
-            "source.checkpoint-align.enabled",
             "chain-table.enabled",
             "postpone.merge-on-read",
             "data-file.thin-mode",
@@ -70,6 +74,11 @@ public final class PaimonSourceAdmission {
       if (Boolean.parseBoolean(table.options().getOrDefault(option, "false"))) {
         return option + " requires the stock source";
       }
+    }
+    if (!capturedEnumerator
+        && Boolean.parseBoolean(
+            table.options().getOrDefault("source.checkpoint-align.enabled", "false"))) {
+      return "source.checkpoint-align.enabled requires the stock source";
     }
     if (options.dataEvolutionEnabled() || options.rowTrackingEnabled()) {
       return "data evolution and row tracking are not supported";
@@ -103,8 +112,9 @@ public final class PaimonSourceAdmission {
         return "source option " + key + " is not supported";
       }
     }
-    if (Boolean.parseBoolean(
-        table.options().getOrDefault("scan.dedicated-split-generation", "false"))) {
+    if (!capturedEnumerator
+        && Boolean.parseBoolean(
+            table.options().getOrDefault("scan.dedicated-split-generation", "false"))) {
       return "dedicated split generation is not supported";
     }
     for (var ability : resolved.abilitySpecs()) {
@@ -134,6 +144,7 @@ public final class PaimonSourceAdmission {
     if (!RowDataArrowConverter.supports(type)) {
       return "unsupported Arrow source type";
     }
+    if (capturedEnumerator) return null;
     for (int i = 0; i < type.getFieldCount(); i++) {
       int column = table.rowType().getFieldNames().indexOf(type.getFieldNames().get(i));
       if (column < 0

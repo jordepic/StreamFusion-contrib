@@ -13,6 +13,7 @@ import java.util.stream.IntStream;
 import org.apache.flink.odps.sink.common.AbstractWriteFunction;
 import org.apache.flink.odps.sink.common.AbstractWriteOperator;
 import org.apache.flink.odps.sink.common.AbstractWriteOperatorFactory;
+import org.apache.flink.odps.sink.common.OdpsWriteOperatorFactory;
 import org.apache.flink.odps.sink.common.OdpsWriteCoordinatorProvider;
 import org.apache.flink.odps.sink.common.OdpsWriteOperatorFactory.OdpsWriteOperatorFactoryBuilder;
 import org.apache.flink.odps.sink.insert.InsertFunction;
@@ -38,21 +39,26 @@ public final class MaxComputeTunnelArrowWriter {
   private MaxComputeTunnelArrowWriter() {}
 
   public static StreamOperatorFactory<Object> factory(OdpsWriteOperatorFactoryBuilder builder) {
-    return new Factory(builder, null);
+    return new Factory(builder, operation(builder, null));
   }
 
   public static StreamOperatorFactory<Object> checkpointFactory(
       OdpsWriteOperatorFactoryBuilder builder) {
-    return new Factory(builder, builder.getRowType());
+    return new Factory(builder, operation(builder, builder.getRowType()));
+  }
+
+  static StreamOperatorFactory<Object> checkpointRecordFactory(
+      OdpsWriteOperatorFactoryBuilder builder) {
+    var released = OdpsWriteOperatorFactory.createOperator(builder);
+    var function = (AbstractWriteFunction<RowData>) released.getUserFunction();
+    return new Factory(builder, new Operator(function, null, builder.getRowType()));
   }
 
   private static final class Factory extends AbstractWriteOperatorFactory<RowData> {
     private final OdpsWriteOperatorFactoryBuilder builder;
 
-    Factory(
-        OdpsWriteOperatorFactoryBuilder builder,
-        org.apache.flink.table.types.logical.RowType checkpointRows) {
-      super(builder.getConf(), operation(builder, checkpointRows));
+    Factory(OdpsWriteOperatorFactoryBuilder builder, Operator operator) {
+      super(builder.getConf(), operator);
       this.builder = builder;
     }
 
@@ -91,15 +97,15 @@ public final class MaxComputeTunnelArrowWriter {
   }
 
   @FunctionalInterface
-  interface RowConsumer {
-    void accept(RowData row) throws IOException;
+  interface RowConsumer<E extends Exception> {
+    void accept(RowData row) throws E;
   }
 
-  static void visitBatchRows(
+  static <E extends Exception> void visitBatchRows(
       org.apache.arrow.vector.VectorSchemaRoot root,
       org.apache.flink.table.types.logical.RowType type,
-      RowConsumer consumer)
-      throws IOException {
+      RowConsumer<E> consumer)
+      throws E {
     var reader = ArrowConversion.createArrowReader(root, type);
     var kinds =
         (org.apache.arrow.vector.TinyIntVector)
@@ -136,6 +142,21 @@ public final class MaxComputeTunnelArrowWriter {
     public void processElement(StreamRecord<RowData> element) throws Exception {
       StreamRecord<?> record = element;
       Object input = record.getValue();
+      if (writer == null) {
+        if (!(input instanceof ArrowBatch)) {
+          super.processElement(element);
+          return;
+        }
+        // Streaming Tunnel accepts ArrayRecord only. Preserve the released write function,
+        // including its partition bootstrap and checkpoint protocol, at the SDK boundary.
+        try (var root = ((ArrowBatch) input).root()) {
+          ColumnarRecordMetrics.countIngested(getMetricGroup(), root.getRowCount());
+          var projected = new StreamRecord<RowData>(null);
+          if (record.hasTimestamp()) projected.setTimestamp(record.getTimestamp());
+          visitBatchRows(root, checkpointRows, row -> super.processElement(projected.replace(row)));
+        }
+        return;
+      }
       var batch =
           input instanceof ArrowBatch
               ? (ArrowBatch) input

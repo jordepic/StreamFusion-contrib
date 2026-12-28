@@ -15,7 +15,9 @@ public final class PaimonCheckpointWriter {
   private PaimonCheckpointWriter() {}
 
   public static StreamOperatorFactory<?> adapt(
-      StreamOperatorFactory<?> released, java.util.function.Predicate<FileStoreTable> admitted) {
+      StreamOperatorFactory<?> released,
+      java.util.function.Function<FileStoreTable, String> tableFallback,
+      java.util.function.Consumer<String> fallback) {
     var maintenance = NativePaimonMaintenance.replacement(released, true);
     if (maintenance != released) return maintenance;
     var type = released.getClass();
@@ -35,10 +37,18 @@ public final class PaimonCheckpointWriter {
     var table = (FileStoreTable) field(released, "table");
     if (stateless
         && table.bucketMode() != BucketMode.BUCKET_UNAWARE
-        && !PaimonVersion.isPostpone(table)) return released;
-    if (!admitted.test(table)
-        || NativePaimonSource.unsupportedTypeReason(table) != null
-        || PaimonVersion.hasLogSink(released)) return released;
+        && !PaimonVersion.isPostpone(table)) {
+      fallback.accept("the released stateless Paimon writer has an unsupported bucket mode");
+      return released;
+    }
+    String reason = tableFallback.apply(table);
+    if (reason == null) reason = NativePaimonSource.unsupportedTypeReason(table);
+    if (reason == null && PaimonVersion.hasLogSink(released))
+      reason = "Paimon log sinks require the released writer";
+    if (reason != null) {
+      fallback.accept(reason);
+      return released;
+    }
     var original = (StoreSinkWrite.Provider) field(released, "storeSinkWriteProvider");
     var commitUser = (String) field(released, "initialCommitUser");
     StoreSinkWrite.Provider writer =

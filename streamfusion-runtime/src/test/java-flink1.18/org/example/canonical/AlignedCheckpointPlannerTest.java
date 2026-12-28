@@ -36,7 +36,10 @@ class AlignedCheckpointPlannerTest {
           + " ('connector'='canonical-fixture','output'='" + committed
           + "','witness'='" + directory.resolve("lookup") + "')");
     };
-    try (var fixture = new tech.streamfusion.CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+    // Keep periodic checkpoints from subsuming the explicitly selected async queue snapshot.
+    try (var fixture =
+        new tech.streamfusion.CheckpointHandoffFixture(
+            directory.resolve("checkpoints"), true, TimeUnit.MINUTES.toMillis(2))) {
       var stock = fixture.submit(query, table -> register.accept(table, "never"), null, false);
       var vertices = fixture.vertices(stock);
       var checkpoint = fixture.checkpoint(stock);
@@ -46,7 +49,7 @@ class AlignedCheckpointPlannerTest {
         Thread.sleep(100);
         checkpoint = fixture.checkpoint(stock);
       }
-      stock.cancel().get(20, TimeUnit.SECONDS);
+      fixture.cancelAndWait(stock);
       var resumed = fixture.submit(query, table -> {
         register.accept(table, "normal");
         String explain = table.explainSql(query);

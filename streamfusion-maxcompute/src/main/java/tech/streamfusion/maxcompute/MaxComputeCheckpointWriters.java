@@ -28,42 +28,69 @@ public final class MaxComputeCheckpointWriters {
   private MaxComputeCheckpointWriters() {}
 
   public static CheckpointWriter adapt(
-      StreamOperatorFactory<?> released, java.util.function.Predicate<RowType> admitted) {
+      StreamOperatorFactory<?> released,
+      boolean enabled,
+      java.util.function.Predicate<RowType> admitted,
+      java.util.function.Consumer<String> fallback) {
     if (released.getClass() == OdpsWriteOperatorFactory.class) {
+      if (!enabled) {
+        fallback.accept("native MaxCompute sink execution is disabled");
+        return null;
+      }
       var builder = (OdpsWriteOperatorFactoryBuilder) field(released, "builder");
-      if (!admitted.test(builder.getRowType()) || !supportsTunnelPartitions(builder)) return null;
-      if (builder.getWriteOperationType() == WriteOperationType.UPSERT
-          && RowDataArrowConverter.supports(builder.getRowType())) {
+      if (!admitted.test(builder.getRowType())
+          || !RowDataArrowConverter.supports(builder.getRowType())) {
+        fallback.accept("unsupported MaxCompute Tunnel writer schema");
+        return null;
+      }
+      if (builder.getWriteOperationType() == WriteOperationType.UPSERT) {
         return new CheckpointWriter(
-            MaxComputeTunnelArrowWriter.checkpointFactory(builder),
+            supportsTunnelPartitions(builder)
+                ? MaxComputeTunnelArrowWriter.checkpointFactory(builder)
+                : MaxComputeTunnelArrowWriter.checkpointRecordFactory(builder),
             "NativeMaxComputeTunnelUpsert",
             true);
       }
-      if (builder.getWriteOperationType() != WriteOperationType.INSERT
-          || builder.getConf().get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
-          || !builder
-              .getConf()
-              .getOptional(OdpsOptions.INSERT_ARROW_WRITER_ENABLE)
-              .orElseGet(
-                  () ->
-                      builder
-                          .getConf()
-                          .get(OdpsOptions.INSERT_WRITER_BUFFER_SIZE)
-                          .equals(OdpsOptions.INSERT_WRITER_BUFFER_SIZE.defaultValue()))
-          || !RowDataArrowConverter.supports(builder.getRowType())) {
+      if (builder.getWriteOperationType() != WriteOperationType.INSERT) {
+        fallback.accept(
+            "unsupported MaxCompute Tunnel operation " + builder.getWriteOperationType());
         return null;
       }
+      boolean recordWriter =
+          builder.getConf().get(OdpsOptions.INSERT_STREAMING_TUNNEL_ENABLE)
+              || !supportsTunnelPartitions(builder)
+              || !builder
+                  .getConf()
+                  .getOptional(OdpsOptions.INSERT_ARROW_WRITER_ENABLE)
+                  .orElseGet(
+                      () ->
+                          builder
+                              .getConf()
+                              .get(OdpsOptions.INSERT_WRITER_BUFFER_SIZE)
+                              .equals(OdpsOptions.INSERT_WRITER_BUFFER_SIZE.defaultValue()));
       return new CheckpointWriter(
-          MaxComputeTunnelArrowWriter.checkpointFactory(builder),
-          "NativeMaxComputeTunnelWriter",
+          recordWriter
+              ? MaxComputeTunnelArrowWriter.checkpointRecordFactory(builder)
+              : MaxComputeTunnelArrowWriter.checkpointFactory(builder),
+          recordWriter ? "NativeMaxComputeTunnelRecordWriter" : "NativeMaxComputeTunnelWriter",
           true);
     }
     if (!(released instanceof SinkWriterOperatorFactory)) return null;
     var sink = ((SinkWriterOperatorFactory<?, ?>) released).getSink();
-    if (sink.getClass() != MaxComputeSink.class
-        || !(field(sink, "arrowWriterFactory") instanceof RowDataArrowWriterFactory)) return null;
+    if (sink.getClass() != MaxComputeSink.class) return null;
+    if (!enabled) {
+      fallback.accept("native MaxCompute sink execution is disabled");
+      return null;
+    }
+    if (!(field(sink, "arrowWriterFactory") instanceof RowDataArrowWriterFactory)) {
+      fallback.accept("unsupported MaxCompute Storage writer");
+      return null;
+    }
     var type = (RowType) field(sink, "rowType");
-    if (type == null || !admitted.test(type) || !RowDataArrowConverter.supports(type)) return null;
+    if (type == null || !admitted.test(type) || !RowDataArrowConverter.supports(type)) {
+      fallback.accept("unsupported MaxCompute Storage writer schema");
+      return null;
+    }
     var writer =
         new MaxComputeArrowSink(
             (OdpsConf) field(sink, "odpsConf"),

@@ -1,7 +1,12 @@
 package tech.streamfusion.planner.stream;
 
 import java.util.List;
+import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.ReadableConfig;
+import org.apache.flink.streaming.api.transformations.OneInputTransformation;
+import org.apache.flink.streaming.api.transformations.SourceTransformation;
+import org.apache.flink.streaming.api.transformations.TimestampsAndWatermarksTransformation;
+import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.planner.calcite.FlinkTypeFactory$;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalSink;
 import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalTableSourceScan;
@@ -58,11 +63,16 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
 
   @Override
   public CheckpointWriter prepareCheckpointWriter(
-      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released) {
-    if (!NativeConfig.operatorEnabled("paimonSink")) return null;
+      org.apache.flink.streaming.api.operators.StreamOperatorFactory<?> released,
+      java.util.function.Consumer<String> fallback) {
+    if (!NativeConfig.operatorEnabled("paimonSink")) {
+      if (released.getClass().getName().startsWith("org.apache.paimon.flink.sink."))
+        fallback.accept("native Paimon sink execution is disabled");
+      return null;
+    }
     var writer =
         tech.streamfusion.paimon.PaimonCheckpointWriter.adapt(
-            released, table -> PaimonSinkMatcher.checkpointTableFallbackReason(table) == null);
+            released, PaimonSinkMatcher::checkpointTableFallbackReason, fallback);
     return writer == released
         ? null
         : new CheckpointWriter(
@@ -70,30 +80,67 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
   }
 
   @Override
+  @SuppressWarnings("unchecked")
   public NativePaimonSourceExecNode lowerCheckpointSource(
       StreamPhysicalTableSourceScan scan,
       ReadableConfig config,
-      org.apache.flink.api.connector.source.Source<?, ?, ?> released) {
-    if (!NativeConfig.operatorEnabled("paimonSource")
-        || !PaimonSourceMatcher.appliesTo(scan)
-        || PaimonSourceMatcher.fallback(scan) != null) return null;
+      Transformation<?> released,
+      java.util.function.Consumer<String> fallback) {
+    if (!PaimonSourceMatcher.appliesTo(scan)) return null;
     var resolved = scan.getTable().unwrap(TableSourceTable.class);
-    var table = (FileStoreTable) ((DataTableSource) resolved.tableSource()).getTable();
     var output = FlinkTypeFactory$.MODULE$.toLogicalRowType(scan.getRowType());
+    String reason =
+        NativeConfig.operatorEnabled("paimonSource")
+            ? PaimonSourceAdmission.fallback(resolved, output, true, true)
+            : "native Paimon source execution is disabled";
+    if (reason != null) {
+      fallback.accept(reason);
+      return null;
+    }
+    var table = (FileStoreTable) ((DataTableSource) resolved.tableSource()).getTable();
     var watermark = ScanWatermarkSpec.of(scan);
+    var node =
+        new NativePaimonSourceExecNode(
+            config, output, "NativePaimonSource", table, watermark, null);
+    var splitInput =
+        released instanceof TimestampsAndWatermarksTransformation
+            ? released.getInputs().get(0)
+            : released;
+    if (splitInput instanceof OneInputTransformation) {
+      var original = (OneInputTransformation<?, ?>) splitInput;
+      var splitReader =
+          tech.streamfusion.paimon.NativePaimonSplitReadOperator.fromCheckpoint(
+              original, table, output);
+      if (splitReader != null) {
+        node.withCheckpointSplitReader(original, splitReader);
+        if (splitInput != released) {
+          return node.withCheckpointWatermarks(
+              (TimestampsAndWatermarksTransformation<RowData>) released);
+        }
+        if (watermark == null) return node;
+      }
+    }
+    if (watermark == ScanWatermarkSpec.UNSUPPORTED) {
+      fallback.accept("unsupported source watermark");
+      return null;
+    }
+    if (!(released instanceof SourceTransformation)) {
+      fallback.accept("the released Paimon source transformation has no native reader binding");
+      return null;
+    }
     var source =
         tech.streamfusion.paimon.NativePaimonSource.fromCheckpoint(
             table,
-            released,
-            output.getFieldNames(),
+            ((SourceTransformation<?, ?, ?>) released).getSource(),
+            output,
             4096,
             watermark == null ? -1 : watermark.rowtimeIndex,
             watermark == null ? null : watermark.expression);
-    return source == null
-        ? null
-        : new NativePaimonSourceExecNode(
-                config, output, "NativePaimonSource", table, watermark, null)
-            .withCheckpointSource(source);
+    if (source == null) {
+      fallback.accept("the released Paimon source factory, projection or limit is unsupported");
+      return null;
+    }
+    return node.withCheckpointSource(source);
   }
 
   @Override

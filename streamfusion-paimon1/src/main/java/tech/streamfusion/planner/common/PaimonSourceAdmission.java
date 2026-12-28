@@ -1,6 +1,7 @@
 package tech.streamfusion.planner.common;
 
 import java.util.Set;
+import org.apache.flink.table.planner.plan.abilities.source.FilterPushDownSpec;
 import org.apache.flink.table.planner.plan.schema.TableSourceTable;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.paimon.CoreOptions;
@@ -16,6 +17,11 @@ public final class PaimonSourceAdmission {
   private PaimonSourceAdmission() {}
 
   public static String fallback(TableSourceTable resolved, RowType type, boolean streaming) {
+    return fallback(resolved, type, streaming, false);
+  }
+
+  public static String fallback(
+      TableSourceTable resolved, RowType type, boolean streaming, boolean capturedEnumerator) {
     if (resolved == null || !(resolved.tableSource() instanceof DataTableSource))
       return "not a Paimon data-table source";
     var source = (DataTableSource) resolved.tableSource();
@@ -35,7 +41,7 @@ public final class PaimonSourceAdmission {
         .anyMatch(k -> k.startsWith("fields.") && k.endsWith(".default-value"))) {
       return "Paimon 1.0 applies field defaults while reading; retain the stock source";
     }
-    if (streaming && table.options().containsKey("scan.bounded.watermark"))
+    if (streaming && !capturedEnumerator && table.options().containsKey("scan.bounded.watermark"))
       return "bounded reads retain the stock source";
     String typeReason = NativePaimonSource.unsupportedTypeReason(table);
     if (typeReason != null) {
@@ -50,12 +56,11 @@ public final class PaimonSourceAdmission {
       return "primary-key tailing requires a changelog producer";
     }
 
-    if (streaming && table.options().containsKey("consumer-id")) {
+    if (streaming && !capturedEnumerator && table.options().containsKey("consumer-id")) {
       return "consumer retention requires the stock source";
     }
     for (String option :
         Set.of(
-            "source.checkpoint-align.enabled",
             "chain-table.enabled",
             "postpone.merge-on-read",
             "data-file.thin-mode",
@@ -63,6 +68,11 @@ public final class PaimonSourceAdmission {
       if (Boolean.parseBoolean(table.options().getOrDefault(option, "false"))) {
         return option + " requires the stock source";
       }
+    }
+    if (!capturedEnumerator
+        && Boolean.parseBoolean(
+            table.options().getOrDefault("source.checkpoint-align.enabled", "false"))) {
+      return "source.checkpoint-align.enabled requires the stock source";
     }
 
     for (String key : table.options().keySet()) {
@@ -94,11 +104,17 @@ public final class PaimonSourceAdmission {
         return "source option " + key + " is not supported";
       }
     }
-    if (Boolean.parseBoolean(
-        table.options().getOrDefault("scan.dedicated-split-generation", "false"))) {
+    if (!capturedEnumerator
+        && Boolean.parseBoolean(
+            table.options().getOrDefault("scan.dedicated-split-generation", "false"))) {
       return "dedicated split generation is not supported";
     }
     for (var ability : resolved.abilitySpecs()) {
+      if (capturedEnumerator
+          && ability instanceof FilterPushDownSpec
+          && !((FilterPushDownSpec) ability).isAllPredicatesRetained()) {
+        return "consumed source filters require the stock source";
+      }
       String name = ability.getClass().getSimpleName();
       if (!Set.of("ProjectPushDownSpec", "FilterPushDownSpec", "WatermarkPushDownSpec")
           .contains(name)) {
@@ -117,6 +133,7 @@ public final class PaimonSourceAdmission {
     if (!RowDataArrowConverter.supports(type)) {
       return "unsupported Arrow source type";
     }
+    if (capturedEnumerator) return null;
     for (int i = 0; i < type.getFieldCount(); i++) {
       int column = table.rowType().getFieldNames().indexOf(type.getFieldNames().get(i));
       if (column < 0

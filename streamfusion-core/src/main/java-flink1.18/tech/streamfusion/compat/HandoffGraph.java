@@ -39,7 +39,11 @@ final class HandoffGraph {
   private HandoffGraph() {}
 
   static List<String> fuse(
-      StreamGraph stock, StreamGraph runtime, Map<Integer, Integer> bindings, ClassLoader loader) {
+      StreamGraph stock,
+      StreamGraph runtime,
+      Map<Integer, Integer> bindings,
+      ClassLoader loader,
+      java.util.function.Consumer<String> fallback) {
     var operatorResources = AlignedCheckpointJobGraph.operatorResources(stock);
     var extensions = tech.streamfusion.planner.NativePlannerExtensions.load(loader).extensions();
     var changes = new HashMap<Integer, NodeChange>();
@@ -49,10 +53,14 @@ final class HandoffGraph {
                 stockId,
                 new NodeChange(stock.getStreamNode(stockId), runtime.getStreamNode(nativeId))));
     for (var change : changes.values()) {
+      var declines = new ArrayList<String>();
       for (var extension : extensions) {
-        change.writer = extension.prepareCheckpointWriter(change.stock.getOperatorFactory());
+        change.writer =
+            extension.prepareCheckpointWriter(change.stock.getOperatorFactory(), declines::add);
         if (change.writer != null) break;
       }
+      if (change.writer == null)
+        declines.forEach(reason -> fallback.accept(change.stock.getOperatorName() + ": " + reason));
     }
     for (var target : changes.values()) {
       for (var edge : target.nativeNode.getInEdges()) {
@@ -273,6 +281,8 @@ final class HandoffGraph {
           java.util.Arrays.stream(adapters).anyMatch(java.util.Objects::nonNull);
       factory = stockFactory;
       if (nativeOperator) {
+        if (!type.getName().startsWith("tech.streamfusion.operator."))
+          connector = type.getSimpleName();
         require(!convertsInput, "native operator has a row input at " + stock.getOperatorName());
         var operation = operator(nativeNode);
         operation.fuseHandoffOutput(stages);

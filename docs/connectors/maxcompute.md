@@ -619,7 +619,10 @@ overlaps reader-triggered discovery.
 Storage API writers retain barrier flushing and at-least-once semantics. Coordinated Tunnel upserts
 retain the released coordinator and session protocol. The native writer buffers Arrow batches
 while it waits for a session and uses the Tunnel SDK's record interface when it uploads mutations.
+Record-mode Tunnel appends and streaming Tunnel appends accept Arrow batches at the existing writer
+and project them through the released record writer. The coordinator, write settings and delivery
+guarantees are the same as in the Flink job. The streaming Tunnel SDK accepts records.
 Emulator tests check native installation, append and CDC source progress, count-only scans,
-coordinated Tunnel inserts and upserts, file-cached Tunnel upserts, and Storage API appends across
-a stock checkpoint and a subsequent StreamFusion checkpoint.
+coordinated and streaming Tunnel inserts, coordinated and file-cached Tunnel upserts, and Storage
+API appends across a stock checkpoint and a subsequent StreamFusion checkpoint.
 A wire fixture checks Storage API real-time upserts through the same handoff.

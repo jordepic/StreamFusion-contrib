@@ -880,11 +880,13 @@ class MaxComputeSqlIT {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void stockStorageAppendSinkContinuesAcrossAlignedCheckpointHandoff(
-      boolean tunnel, @TempDir Path checkpoints) throws Exception {
+  @ValueSource(strings = {"storage", "tunnel", "tunnel-record", "streaming-tunnel"})
+  void stockAppendSinkContinuesAcrossAlignedCheckpointHandoff(
+      String mode, @TempDir Path checkpoints) throws Exception {
     String endpoint = endpoint();
     var odps = client(endpoint);
+    boolean tunnel = !mode.equals("storage");
+    boolean record = mode.equals("tunnel-record") || mode.equals("streaming-tunnel");
     String target = "sf_" + UUID.randomUUID().toString().replace("-", "");
     try (var fixture = new CheckpointHandoffFixture(checkpoints, false)) {
       sql(odps, "CREATE TABLE " + target + "(id BIGINT) PARTITIONED BY(ds STRING)");
@@ -902,17 +904,26 @@ class MaxComputeSqlIT {
                     + options(endpoint, target)
                     + ",'sink.coordinator.enable'='"
                     + tunnel
-                    + "')");
+                    + "'"
+                    + (record ? ",'insert.arrow-writer.enable'='false'" : "")
+                    + (mode.equals("streaming-tunnel")
+                        ? ",'insert.streaming-tunnel.enable'='true'"
+                        : "")
+                    + ")");
           };
+      boolean direct = mode.equals("tunnel");
       String query =
-          "INSERT INTO dst PARTITION(ds='out') SELECT " + (tunnel ? "id" : "id + 1") + " FROM src";
+          "INSERT INTO dst PARTITION(ds='out') SELECT " + (direct ? "id" : "id + 1") + " FROM src";
       var stock = fixture.submit(query, catalog, null, false);
       var vertices = fixture.vertices(stock);
       var stockCheckpoint = appendCheckpoint(fixture, odps, endpoint, target, stock, 2);
       stock.cancel().get(30, TimeUnit.SECONDS);
       int stockCount = readback(odps, endpoint, target, "out").size();
 
-      String writer = tunnel ? "NativeMaxComputeTunnelWriter" : "MaxComputeArrowSink";
+      String writer =
+          record
+              ? "NativeMaxComputeTunnelRecordWriter"
+              : tunnel ? "NativeMaxComputeTunnelWriter" : "MaxComputeArrowSink";
       var nativeJob = fixture.submit(query, catalog, stockCheckpoint, true, writer);
       assertEquals(vertices, fixture.vertices(nativeJob));
       var nativeCheckpoint =
@@ -933,7 +944,7 @@ class MaxComputeSqlIT {
       assertEquals(vertices, fixture.vertices(resumed));
       resumed.getJobExecutionResult().get(55, TimeUnit.SECONDS);
       var expected =
-          java.util.stream.LongStream.range(tunnel ? 0 : 1, tunnel ? 40 : 41)
+          java.util.stream.LongStream.range(direct ? 0 : 1, direct ? 40 : 41)
               .boxed()
               .collect(java.util.stream.Collectors.toList());
       assertTrue(nativeCount > stockCount);

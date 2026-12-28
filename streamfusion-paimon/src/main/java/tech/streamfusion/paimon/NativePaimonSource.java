@@ -7,11 +7,15 @@ import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.flink.table.types.logical.RowType;
+import org.apache.paimon.flink.LogicalTypeConversion;
+import org.apache.paimon.flink.NestedProjectedRowData;
 import org.apache.paimon.flink.source.ContinuousFileStoreSource;
 import org.apache.paimon.flink.source.FileStoreSourceSplit;
 import org.apache.paimon.flink.source.FlinkSource;
 import org.apache.paimon.flink.source.StaticFileStoreSource;
 import org.apache.paimon.flink.source.PendingSplitsCheckpoint;
+import org.apache.paimon.flink.source.align.AlignedContinuousFileStoreSource;
 import org.apache.paimon.flink.utils.TableScanUtils;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.FileStoreTable;
@@ -31,6 +35,8 @@ public final class NativePaimonSource
   private final int batchRows;
   private final int rowtimeIndex;
   private final WatermarkExpression watermarkExpression;
+  private int[][] projectionPaths;
+  private RowType projectedType;
 
   public NativePaimonSource(
       FileStoreTable table, int[] projection, int batchRows, int rowtimeIndex) {
@@ -69,7 +75,7 @@ public final class NativePaimonSource
   public static NativePaimonSource fromCheckpoint(
       FileStoreTable table,
       Source<?, ?, ?> released,
-      java.util.List<String> columns,
+      RowType output,
       int batchRows,
       int rowtimeIndex,
       WatermarkExpression watermarkExpression) {
@@ -83,22 +89,51 @@ public final class NativePaimonSource
         released = (Source<?, ?, ?>) sourceField.get(released);
       }
       if (released.getClass() != ContinuousFileStoreSource.class
-          && released.getClass() != StaticFileStoreSource.class) return null;
+          && released.getClass() != StaticFileStoreSource.class
+          && released.getClass() != AlignedContinuousFileStoreSource.class) return null;
       var readField = FlinkSource.class.getDeclaredField("readBuilder");
       var projectionField = FlinkSource.class.getDeclaredField("rowData");
       var limitField = FlinkSource.class.getDeclaredField("limit");
       readField.setAccessible(true);
       projectionField.setAccessible(true);
       limitField.setAccessible(true);
-      if (projectionField.get(released) != null || limitField.get(released) != null) return null;
+      if (limitField.get(released) != null) return null;
       var read = (ReadBuilder) readField.get(released);
-      if (!read.readType().getFieldNames().equals(columns)) return null;
-      return new NativePaimonSource(
-          table, read, batchRows, rowtimeIndex, watermarkExpression, (FlinkSource) released);
+      var readType = (RowType) LogicalTypeConversion.toLogicalType(read.readType());
+      var projection = (NestedProjectedRowData) projectionField.get(released);
+      var source =
+          new NativePaimonSource(
+              table, read, batchRows, rowtimeIndex, watermarkExpression, (FlinkSource) released);
+      if (projection == null) {
+        return readType.getFieldNames().equals(output.getFieldNames())
+                && matchesProjection(readType, output, null)
+            ? source
+            : null;
+      }
+      int[][] paths = projection.getProjectedFields();
+      if (!matchesProjection(readType, output, paths)) return null;
+      source.projectionPaths = paths;
+      source.projectedType = output;
+      return source;
     } catch (ReflectiveOperationException incompatible) {
       throw new IllegalStateException(
           "Cannot read the released Paimon source projection", incompatible);
     }
+  }
+
+  static boolean matchesProjection(RowType input, RowType output, int[][] paths) {
+    if ((paths == null ? input.getFieldCount() : paths.length) != output.getFieldCount())
+      return false;
+    for (int i = 0; i < output.getFieldCount(); i++) {
+      org.apache.flink.table.types.logical.LogicalType type = input;
+      for (int field : paths == null ? new int[] {i} : paths[i]) {
+        if (!(type instanceof RowType) || field < 0 || field >= ((RowType) type).getFieldCount())
+          return false;
+        type = ((RowType) type).getTypeAt(field);
+      }
+      if (!type.copy(true).equals(output.getTypeAt(i).copy(true))) return false;
+    }
+    return true;
   }
 
   private NativePaimonSource(
@@ -138,7 +173,10 @@ public final class NativePaimonSource
     }
     this.table = table;
     this.read = read;
-    this.boundedBatch = delegate != null && delegate.getBoundedness() == Boundedness.BOUNDED;
+    this.boundedBatch =
+        delegate != null
+            && delegate.getBoundedness() == Boundedness.BOUNDED
+            && !(delegate instanceof ContinuousFileStoreSource);
     this.delegate =
         delegate == null ? new ContinuousFileStoreSource(read, table.options(), null) : delegate;
     this.batchRows = batchRows;
@@ -163,8 +201,28 @@ public final class NativePaimonSource
   public SourceReader<ArrowBatch, FileStoreSourceSplit> createReader(SourceReaderContext context) {
     TaskOffHeapMemory.initialize(context.getConfiguration());
     TaskOffHeapMemory.registerMetrics(context.metricGroup());
+    if (delegate instanceof AlignedContinuousFileStoreSource) {
+      return new NativePaimonAlignedSourceReader(
+          table,
+          read,
+          context,
+          batchRows,
+          rowtimeIndex,
+          watermarkExpression,
+          !boundedBatch,
+          projectionPaths,
+          projectedType);
+    }
     return new NativePaimonSourceReader(
-        table, read, context, batchRows, rowtimeIndex, watermarkExpression, !boundedBatch);
+        table,
+        read,
+        context,
+        batchRows,
+        rowtimeIndex,
+        watermarkExpression,
+        !boundedBatch,
+        projectionPaths,
+        projectedType);
   }
 
   @Override

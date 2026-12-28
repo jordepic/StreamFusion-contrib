@@ -6,19 +6,20 @@ import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.configuration.ConfigurationUtils;
 import org.apache.flink.configuration.CoreOptions;
 import org.apache.flink.core.io.InputStatus;
+import org.apache.flink.table.types.logical.RowType;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.flink.metrics.FlinkMetricRegistry;
 import org.apache.paimon.flink.source.FileStoreSourceSplit;
 import org.apache.paimon.flink.source.ReaderConsumeProgressEvent;
 import org.apache.paimon.flink.source.metrics.FileStoreSourceReaderMetrics;
+import org.apache.paimon.flink.utils.TableScanUtils;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.WatermarkExpression;
 
 /** Mirrors released Paimon's split requests and consumer-progress events. */
-final class NativePaimonSourceReader extends PaimonSourceReaderCompat {
+class NativePaimonSourceReader extends PaimonSourceReaderCompat {
   private final IOManager io;
   private long lastSnapshot = Long.MIN_VALUE;
   private final boolean watermarked;
@@ -31,7 +32,9 @@ final class NativePaimonSourceReader extends PaimonSourceReaderCompat {
       int batchRows,
       int rowtimeIndex,
       WatermarkExpression watermarkExpression,
-      boolean carryRowKinds) {
+      boolean carryRowKinds,
+      int[][] projectionPaths,
+      RowType projectedType) {
     this(
         table,
         read,
@@ -40,6 +43,8 @@ final class NativePaimonSourceReader extends PaimonSourceReaderCompat {
         rowtimeIndex,
         watermarkExpression,
         carryRowKinds,
+        projectionPaths,
+        projectedType,
         IOManager.create(
             ConfigurationUtils.splitPaths(context.getConfiguration().get(CoreOptions.TMP_DIRS))),
         new FileStoreSourceReaderMetrics(context.metricGroup()),
@@ -55,6 +60,8 @@ final class NativePaimonSourceReader extends PaimonSourceReaderCompat {
       int rowtimeIndex,
       WatermarkExpression watermarkExpression,
       boolean carryRowKinds,
+      int[][] projectionPaths,
+      RowType projectedType,
       IOManager io,
       FileStoreSourceReaderMetrics metrics,
       org.apache.flink.metrics.Counter nativeRows,
@@ -72,6 +79,7 @@ final class NativePaimonSourceReader extends PaimonSourceReaderCompat {
                     watermarkExpression)
                 .withMetrics(metrics)
                 .withRowKinds(carryRowKinds)
+                .withProjection(projectionPaths, projectedType)
                 .withExecutionCounters(nativeRows, fallbackRows),
         (record, output, state) -> {
           context
@@ -112,8 +120,8 @@ final class NativePaimonSourceReader extends PaimonSourceReaderCompat {
     }
     long latest =
         finished.values().stream()
-            .filter(s -> s.split.split() instanceof DataSplit)
-            .mapToLong(s -> ((DataSplit) s.split.split()).snapshotId())
+            .flatMap(state -> TableScanUtils.getSnapshotId(state.split).stream())
+            .mapToLong(Long::longValue)
             .max()
             .orElse(Long.MIN_VALUE);
     if (latest > lastSnapshot) {

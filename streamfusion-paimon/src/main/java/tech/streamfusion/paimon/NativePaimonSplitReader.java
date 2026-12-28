@@ -60,6 +60,10 @@ public final class NativePaimonSplitReader
   private PaimonRustReader rust;
   private boolean nativeSnapshotsEnabled = true;
   private boolean carryRowKinds = true;
+  private int[][] projectionPaths;
+  private RowType projectedType;
+  private RowType nativeDecodeType;
+  private int[][] nativeProjectionPaths;
   private int nativeSnapshots;
   private volatile boolean wakeup;
   private int nativeFiles;
@@ -84,6 +88,37 @@ public final class NativePaimonSplitReader
     return this;
   }
 
+  NativePaimonSplitReader withProjection(int[][] paths, RowType type) {
+    projectionPaths = paths;
+    projectedType = type;
+    if (paths != null) {
+      var fullType = (RowType) LogicalTypeConversion.toLogicalType(table.rowType());
+      // File readers project top-level columns. They decode a full struct before the
+      // captured Paimon projection selects descendants from it.
+      nativeDecodeType =
+          new RowType(
+              outputType.getFieldNames().stream()
+                  .map(name -> fullType.getFields().get(fullType.getFieldIndex(name)))
+                  .collect(Collectors.toList()));
+      nativeProjectionPaths = new int[paths.length][];
+      for (int field = 0; field < paths.length; field++) {
+        var path = paths[field];
+        var mapped = new int[path.length];
+        RowType pruned = outputType;
+        RowType full = nativeDecodeType;
+        for (int depth = 0; depth < path.length; depth++) {
+          mapped[depth] = full.getFieldIndex(pruned.getFieldNames().get(path[depth]));
+          if (depth + 1 < path.length) {
+            pruned = (RowType) pruned.getTypeAt(path[depth]);
+            full = (RowType) full.getTypeAt(mapped[depth]);
+          }
+        }
+        nativeProjectionPaths[field] = mapped;
+      }
+    }
+    return this;
+  }
+
   public NativePaimonSplitReader(
       FileStoreTable table, ReadBuilder read, TableRead stock, int batchRows, int rowtimeIndex) {
     this(table, read, stock, batchRows, rowtimeIndex, WatermarkExpression.rowtime(rowtimeIndex));
@@ -96,9 +131,20 @@ public final class NativePaimonSplitReader
       int batchRows,
       int rowtimeIndex,
       WatermarkExpression watermarkExpression) {
+    this(table, read.readType(), stock, batchRows, rowtimeIndex, watermarkExpression);
+  }
+
+  NativePaimonSplitReader(
+      FileStoreTable table,
+      org.apache.paimon.types.RowType readType,
+      TableRead stock,
+      int batchRows,
+      int rowtimeIndex,
+      WatermarkExpression watermarkExpression) {
     this.table = table;
     this.stock = stock;
-    this.outputType = LogicalTypeConversion.toLogicalType(read.readType());
+    this.outputType = LogicalTypeConversion.toLogicalType(readType);
+    this.nativeDecodeType = outputType;
     this.primaryKey = !table.primaryKeys().isEmpty();
     this.batchRows = batchRows;
     this.rowtimeIndex = rowtimeIndex;
@@ -137,12 +183,13 @@ public final class NativePaimonSplitReader
       skip = position;
       if (canDecode(current)) {
         rust =
-            new PaimonRustReader(table, (DataSplit) current.split(), outputType, batchRows, true);
+            new PaimonRustReader(
+                table, (DataSplit) current.split(), nativeDecodeType, batchRows, true);
       } else {
         if (nativeSnapshotsEnabled && current.split() instanceof DataSplit) {
           snapshot =
               NativePaimonSnapshotReader.create(
-                  table, (DataSplit) current.split(), outputType, batchRows);
+                  table, (DataSplit) current.split(), nativeDecodeType, batchRows);
         }
         if (snapshot != null) {
           nativeSnapshots++;
@@ -194,11 +241,56 @@ public final class NativePaimonSplitReader
         root = root.removeVector(root.getFieldVectors().indexOf(kinds));
         kinds.close();
       }
+      if (projectionPaths != null)
+        root =
+            project(
+                root, rust != null || snapshot != null ? nativeProjectionPaths : projectionPaths);
       position += root.getRowCount();
       return new Records(
           current.splitId(),
           NativeSourceRecord.fromRoot(root, position, rowtimeIndex, watermarkExpression),
           false);
+    }
+  }
+
+  private VectorSchemaRoot project(VectorSchemaRoot input, int[][] paths) {
+    var output =
+        VectorSchemaRoot.create(
+            ArrowConversion.toArrowSchema(projectedType), NativeAllocator.SHARED);
+    FieldVector rowKinds = null;
+    try (input) {
+      for (int field = 0; field < paths.length; field++) {
+        var path = paths[field];
+        var parents = new FieldVector[path.length - 1];
+        var source = input.getVector(path[0]);
+        for (int depth = 1; depth < path.length; depth++) {
+          parents[depth - 1] = source;
+          source = source.getChildrenFromFields().get(path[depth]);
+        }
+        var target = output.getVector(field);
+        target.setInitialCapacity(input.getRowCount());
+        target.allocateNew();
+        for (int row = 0; row < input.getRowCount(); row++) {
+          boolean nullParent = false;
+          for (var parent : parents) nullParent |= parent.isNull(row);
+          if (nullParent) target.setNull(row);
+          else target.copyFromSafe(row, row, source);
+        }
+      }
+      output.setRowCount(input.getRowCount());
+      var kinds = input.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
+      if (kinds == null) return output;
+      var transfer = kinds.getTransferPair(NativeAllocator.SHARED);
+      rowKinds = (FieldVector) transfer.getTo();
+      transfer.transfer();
+      return output.addVector(output.getFieldVectors().size(), rowKinds);
+    } catch (RuntimeException | Error failure) {
+      try {
+        org.apache.flink.util.IOUtils.closeAll(output, rowKinds);
+      } catch (Exception | Error cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+      throw failure;
     }
   }
 
@@ -234,9 +326,10 @@ public final class NativePaimonSplitReader
   private NativePaimonFileReader openFile(DataFileMeta file, DataSplit split) throws IOException {
     List<Field> fields =
         new ArrayList<>(
-            tech.streamfusion.arrow.ArrowFileBatch.schema(ArrowConversion.toArrowSchema(outputType))
+            tech.streamfusion.arrow.ArrowFileBatch.schema(
+                    ArrowConversion.toArrowSchema(nativeDecodeType))
                 .getFields());
-    List<String> names = new ArrayList<>(outputType.getFieldNames());
+    List<String> names = new ArrayList<>(nativeDecodeType.getFieldNames());
     if (primaryKey && split.isStreaming()) {
       fields.add(Field.nullable(RowDataArrowConverter.ROW_KIND_COLUMN, new ArrowType.Int(8, true)));
       names.add("_VALUE_KIND");
