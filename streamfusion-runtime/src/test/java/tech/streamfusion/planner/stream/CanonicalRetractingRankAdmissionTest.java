@@ -66,8 +66,7 @@ class CanonicalRetractingRankAdmissionTest {
                 planner.loadPlan(PlanReference.fromJsonString(plan.asJsonString())))
             : CanonicalRegularJoinPlanTest.translate(planner, query);
     var graph = CanonicalRegularJoinPlanTest.graph(planner, table, transforms);
-    boolean admitted =
-        mode.equals("decimal") || mode.equals("three-sort") || mode.equals("nullable-bound");
+    boolean admitted = !mode.equals("unaligned");
     assertEquals(
         admitted,
         graph.getStreamNodes().stream()

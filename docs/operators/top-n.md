@@ -560,6 +560,10 @@ including positions shared by comparator-equivalent sort keys. Cache eviction an
 preserve the released expiration and write behavior. The graph and operator IDs stay stable
 when enabling the handoff.
 
+Wide floating-point UpdateFast recovery is tested from a released snapshot into native state
+and then through a StreamFusion checkpoint. The aligned SQL cases also exercise NaN and signed
+zero on plans that produce restorable Flink checkpoints.
+
 The floating append Fast Top-1 TTL path shares the update-fast winner codec. Older private
 native checkpoints from before that state format require a separate migration.
 

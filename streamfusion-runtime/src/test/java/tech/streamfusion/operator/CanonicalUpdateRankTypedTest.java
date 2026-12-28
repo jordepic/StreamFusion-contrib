@@ -184,23 +184,22 @@ class CanonicalUpdateRankTypedTest {
       output = new RowType(fields);
     }
     boolean floating = shape.equals("scalar-float") || shape.equals("scalar-double");
-    if (floating && !fast) {
-      assertThrows(IllegalArgumentException.class, () -> contract(layout, fast));
-      return;
-    }
     try (var stock = stock(layout, output, fast, rocks, before, rank, offset);
         var nativeHarness = nativeHarness(layout, fast, rocks, before, rank, offset)) {
       stock.open();
       var prefix =
           new ArrayList<>(
               List.of(
-                  layout.row(1, 20, 1),
+                  // Released UpdateFast can lose a row before any snapshot when +0 and -0
+                  // occur in the same sort group. The aligned SQL tests exercise signed zeros
+                  // with released plans that successfully take a checkpoint.
+                  layout.row(1, floating && !fast ? 19 : 20, 1),
                   layout.row(1, 10, 2),
                   layout.row(1, 10, 3),
                   layout.row(1, 30, 4),
                   layout.row(2, 30, 1),
                   layout.row(null, 40, 1)));
-      if (floating) prefix.add(layout.row(4, 50, 1));
+      if (floating && fast) prefix.add(layout.row(4, 50, 1));
       feed(stock, layout.type, prefix);
       nativeHarness.initializeState(snapshot(stock));
       nativeHarness.open();
@@ -220,16 +219,39 @@ class CanonicalUpdateRankTypedTest {
           new ArrayList<>(
               List.of(
                   layout.update(1, 5, 4),
-                  layout.update(1, 8, 3),
+                  layout.update(1, floating && !fast ? -8 : 8, 3),
                   layout.update(2, 25, 1),
                   layout.update(null, 35, 1),
                   layout.row(1, 8, 5)));
-      if (floating) suffix.add(layout.update(4, 5, 1));
+      if (floating && fast) suffix.add(layout.update(4, 5, 1));
       feed(stock, layout.type, suffix);
       push(nativeHarness, layout.type, suffix);
       var expected = bytes(output, stock.extractOutputValues());
       assertFalse(expected.isEmpty());
       assertEquals(expected, bytes(output, collect(nativeHarness, output)));
+      var future =
+          List.of(
+              layout.update(1, floating && !fast ? -4 : 4, 2),
+              layout.update(2, shape.equals("not-null") ? 0 : null, 1),
+              layout.update(null, 34, 1),
+              layout.row(1, 3, 6));
+      if (floating && !fast) {
+        // The wide floating handoff is qualified in the stock-to-native direction.
+        var checkpoint = nativeHarness.snapshot(3, 0);
+        snapshots.add(checkpoint);
+        try (var recovered = nativeHarness(layout, false, rocks, before, rank, offset)) {
+          recovered.initializeState(checkpoint);
+          recovered.open();
+          feed(stock, layout.type, future);
+          push(nativeHarness, layout.type, future);
+          push(recovered, layout.type, future);
+          expected = bytes(output, stock.extractOutputValues());
+          assertFalse(expected.isEmpty());
+          assertEquals(expected, bytes(output, collect(nativeHarness, output)));
+          assertEquals(expected, bytes(output, collect(recovered, output)));
+        }
+        return;
+      }
       OperatorSubtaskState returned;
       if (offset == 0 && !layout.variable) returned = snapshot(nativeHarness);
       else {
@@ -244,12 +266,6 @@ class CanonicalUpdateRankTypedTest {
       try (var restored = stock(layout, output, fast, rocks, before, rank, offset)) {
         restored.initializeState(returned);
         restored.open();
-        var future =
-            List.of(
-                layout.update(1, 4, 2),
-                layout.update(2, shape.equals("not-null") ? 0 : null, 1),
-                layout.update(null, 34, 1),
-                layout.row(1, 3, 6));
         feed(stock, layout.type, future);
         feed(restored, layout.type, future);
         push(nativeHarness, layout.type, future);
@@ -475,6 +491,11 @@ class CanonicalUpdateRankTypedTest {
       throws Exception {
     var contract = contract(layout, fast);
     var operator = new CanonicalRank(layout, fast, before, rank, offset);
+    var sortType = layout.type.getTypeAt(layout.sort).getTypeRoot();
+    boolean floatingWide =
+        !fast && (sortType == LogicalTypeRoot.FLOAT || sortType == LogicalTypeRoot.DOUBLE);
+    operator.setFloatingWide(floatingWide);
+    operator.setTiedRowKeyOrder(floatingWide);
     operator.setStockStateContract(contract);
     var harness =
         new KeyedOneInputStreamOperatorTestHarness<Integer, ArrowBatch, ArrowBatch>(
@@ -516,16 +537,30 @@ class CanonicalUpdateRankTypedTest {
       org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness<?, ?> harness)
       throws Exception {
     harness.prepareSnapshotPreBarrier(2);
-    var state =
+    var futures =
         harness
-            .snapshotWithLocalState(
+            .getOperator()
+            .snapshotState(
                 2,
                 0,
-                org.apache.flink.runtime.checkpoint.SavepointType.savepoint(
-                    org.apache.flink.core.execution.SavepointFormatType.CANONICAL))
-            .getJobManagerOwnedState();
-    snapshots.add(state);
-    return state;
+                new org.apache.flink.runtime.checkpoint.CheckpointOptions(
+                    org.apache.flink.runtime.checkpoint.SavepointType.savepoint(
+                        org.apache.flink.core.execution.SavepointFormatType.CANONICAL),
+                    org.apache.flink.runtime.state.CheckpointStorageLocationReference.getDefault()),
+                new org.apache.flink.runtime.state.memory.MemCheckpointStreamFactory(1 << 20));
+    try {
+      var state = tech.streamfusion.compat.CanonicalTestCompat.finishSnapshot(futures);
+      snapshots.add(state);
+      return state;
+    } catch (Exception | Error failure) {
+      // Match the task's failure cleanup before the harness closes the guarded backend.
+      try {
+        futures.cancel();
+      } catch (Exception cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+      throw failure;
+    }
   }
 
   private static int[] ascending(int length) {
