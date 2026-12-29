@@ -187,9 +187,11 @@ and checkpoint restore uses Flink's state owners.
 
 Restore uses the checkpoint's original operator IDs. It opens full and incremental RocksDB
 checkpoints through Flink with the original key serializer and reuses the canonical state
-contracts to load compatible native state. Operators that keep Flink-managed state restore it
-through Flink. JVM-backed OVER uses the original accumulators, frame state and timers, and an async
-lookup replays probes and watermarks from the released operator's queue before reading new input.
+contracts to load compatible native state. If the task is cancelled during import, it releases
+the temporary RocksDB backend after the last reader exits. Operators that keep Flink-managed
+state restore it through Flink. JVM-backed OVER uses the original accumulators, frame state and
+timers, and an async lookup replays probes and watermarks from the released operator's queue before
+reading new input.
 The async lookup SQL fixture takes a stock checkpoint with two outstanding probes and checks
 INNER and LEFT lookups, retry-on-miss, unchanged vertices and committed output after a second
 restore. The operator fixture also checks the relative order of replayed probes and watermarks.

@@ -5,6 +5,11 @@ import static tech.streamfusion.operator.FirstNCanonicalTestSupport.*;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.StateBackendOptions;
@@ -19,6 +24,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import tech.streamfusion.Native;
 import tech.streamfusion.planner.FlinkKeyGroupUtils;
+import tech.streamfusion.state.CanonicalKeyedStateBackend;
 import tech.streamfusion.state.CanonicalProjection;
 import tech.streamfusion.state.CanonicalStateBackend;
 import tech.streamfusion.state.CanonicalStateBackendFactory;
@@ -170,6 +176,66 @@ class CanonicalFirstNOperatorSnapshotTest {
     return harness;
   }
 
+  @org.junit.jupiter.api.Test
+  void backendCloseWaitsForTheStockStateImport() throws Exception {
+    var importStarted = new CountDownLatch(1);
+    var allowImport = new CountDownLatch(1);
+    var closeStarted = new CountDownLatch(1);
+    var readStockState = new AtomicBoolean();
+    var workers = Executors.newFixedThreadPool(2);
+    try (var stock = harness(true, false, true, 0);
+        var restored = nativeHarness(true)) {
+      stock.open();
+      stockPush(stock, List.of(GenericRowData.of(1L, 10L)));
+      var saved = snapshot(stock);
+      var operator = (NativeOperator) restored.getOperator();
+      operator.setStockStateContract(
+          new DeferredContract() {
+            @Override
+            public void importState(
+                org.apache.flink.runtime.state.CheckpointableKeyedStateBackend<RowData> backend,
+                long handle,
+                boolean persistent)
+                throws Exception {
+              importStarted.countDown();
+              assertTrue(allowImport.await(10, TimeUnit.SECONDS));
+              if (readStockState.get()) super.importState(backend, handle, persistent);
+            }
+          });
+      var importing =
+          workers.submit(
+              () -> {
+                restored.initializeState(saved);
+                return null;
+              });
+      try {
+        assertTrue(importStarted.await(10, TimeUnit.SECONDS));
+        var backendField =
+            AbstractNativeStatefulOperator.class.getDeclaredField("canonicalBackend");
+        backendField.setAccessible(true);
+        var backend = (CanonicalKeyedStateBackend<?>) backendField.get(operator);
+        var closing =
+            workers.submit(
+                () -> {
+                  closeStarted.countDown();
+                  backend.close();
+                  return null;
+                });
+        assertTrue(closeStarted.await(10, TimeUnit.SECONDS));
+        assertThrows(TimeoutException.class, () -> closing.get(100, TimeUnit.MILLISECONDS));
+        readStockState.set(true);
+        allowImport.countDown();
+        closing.get(10, TimeUnit.SECONDS);
+      } finally {
+        allowImport.countDown();
+        importing.get(10, TimeUnit.SECONDS);
+      }
+    } finally {
+      workers.shutdownNow();
+      assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+    }
+  }
+
   private static List<String> push(
       KeyedOneInputStreamOperatorTestHarness<Integer, ArrowBatch, ArrowBatch> harness,
       List<RowData> rows)
@@ -319,8 +385,7 @@ class CanonicalFirstNOperatorSnapshotTest {
             new org.apache.flink.runtime.state.memory.MemCheckpointStreamFactory(16 * 1024 * 1024));
   }
 
-  private static final class DeferredContract
-      implements tech.streamfusion.state.StockStateContract {
+  private static class DeferredContract implements tech.streamfusion.state.StockStateContract {
     private static final java.util.concurrent.atomic.AtomicInteger exports =
         new java.util.concurrent.atomic.AtomicInteger();
     private final tech.streamfusion.state.StockStateContract delegate = contract(false, 0);

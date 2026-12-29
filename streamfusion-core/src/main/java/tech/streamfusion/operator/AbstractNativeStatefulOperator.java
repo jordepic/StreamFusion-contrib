@@ -285,12 +285,14 @@ public abstract class AbstractNativeStatefulOperator<OUT>
     if (canonicalProjection != null && canonicalProjection.stockCheckpoint()) {
       var partitions = raw.iterator();
       if (partitions.hasNext()) {
-        tech.streamfusion.compat.FlinkStateBackendCompat.restoreStockCheckpointTimers(
-            canonicalProjection.backend(),
-            () -> partitions,
-            maxParallelism,
-            getUserCodeClassloader());
-        canonicalProjection.validate(stockStateContract);
+        try (var reader = canonicalBackend.retainCanonicalReader()) {
+          tech.streamfusion.compat.FlinkStateBackendCompat.restoreStockCheckpointTimers(
+              canonicalProjection.backend(),
+              () -> partitions,
+              maxParallelism,
+              getUserCodeClassloader());
+          canonicalProjection.validate(stockStateContract);
+        }
       }
       snapshots = new java.util.ArrayList<>();
       restoredProcessingTimeTimerDeadline = Long.MIN_VALUE;
@@ -423,8 +425,10 @@ public abstract class AbstractNativeStatefulOperator<OUT>
         throw new IllegalStateException(
             "stock savepoint has no native state contract for " + stateLabel);
       }
-      stockStateContract.importState(canonicalProjection.backend(), handle, directRocksDBState());
-      publishStateBytes();
+      try (var reader = canonicalBackend.retainCanonicalReader()) {
+        stockStateContract.importState(canonicalProjection.backend(), handle, directRocksDBState());
+        publishStateBytes();
+      }
     }
     String storage = rocksdbState ? directRocksDBState ? "rocksdb" : "rocksdb-snapshot" : "memory";
     getMetricGroup().gauge("nativeStateStorage", () -> storage);
