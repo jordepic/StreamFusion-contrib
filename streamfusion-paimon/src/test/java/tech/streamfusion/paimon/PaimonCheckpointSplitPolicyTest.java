@@ -22,10 +22,13 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.QueryAuthSplit;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import tech.streamfusion.operator.RowDataArrowConverter;
 
 class PaimonCheckpointSplitPolicyTest {
@@ -50,10 +53,11 @@ class PaimonCheckpointSplitPolicyTest {
     assertEquals(0, nativeFiles, "Read-time authorization must run before Arrow conversion");
   }
 
-  @Test
-  void partialColumnFilesRetainTheirRowIdsAfterRestore() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void partialColumnFilesRetainTheirRowIdsAfterRestore(boolean indexed) throws Exception {
     var table = table(Map.of("row-tracking.enabled", "true", "data-evolution.enabled", "true"));
-    seed(table);
+    seed(indexed ? table.copy(Map.of("file-index.bitmap.columns", "k")) : table);
     var builder = table.newBatchWriteBuilder();
     try (var writer = builder.newWrite().withWriteType(table.rowType().project(List.of("v")));
         var commit = builder.newCommit()) {
@@ -67,10 +71,23 @@ class PaimonCheckpointSplitPolicyTest {
     }
     var splits = table.newReadBuilder().newScan().plan().splits();
     assertEquals(1, splits.size());
-    var checkpoint = serialized(new FileStoreSourceSplit("evolved", splits.get(0), 1));
+    var split = splits.get(0);
+    var read = table.newReadBuilder();
+    if (indexed) read.withFilter(new PredicateBuilder(table.rowType()).in(0, List.of(1, 3)));
+    var stock = new ArrayList<String>();
+    try (var reader = read.newRead().createReader(split)) {
+      reader.forEachRemaining(row -> stock.add(row.getInt(0) + ":" + row.getString(1)));
+    }
+    // Paimon 2.0 tests the index for whole-group rejection. Paimon 2.1 also skips nonmatching rows.
+    assertEquals(
+        indexed && stock.size() == 2
+            ? List.of("1:new-1", "3:new-3")
+            : List.of("1:new-1", "2:new-2", "3:new-3"),
+        stock);
+    var checkpoint = serialized(new FileStoreSourceSplit("evolved", split, 1));
     var rows = new ArrayList<String>();
-    int nativeFiles = read(table, checkpoint, rows);
-    assertEquals(List.of("2:new-2", "3:new-3"), rows);
+    int nativeFiles = read(table, read, checkpoint, rows);
+    assertEquals(stock.subList(1, stock.size()), rows);
     assertTrue(nativeFiles >= 2, "Both Paimon column groups must be decoded");
   }
 
@@ -104,7 +121,12 @@ class PaimonCheckpointSplitPolicyTest {
 
   private static int read(FileStoreTable table, FileStoreSourceSplit split, List<String> rows)
       throws Exception {
-    var read = table.newReadBuilder();
+    return read(table, table.newReadBuilder(), split, rows);
+  }
+
+  private static int read(
+      FileStoreTable table, ReadBuilder read, FileStoreSourceSplit split, List<String> rows)
+      throws Exception {
     var type = LogicalTypeConversion.toLogicalType(read.readType());
     try (var reader = new NativePaimonSplitReader(table, read, read.newRead(), 2, -1)) {
       reader.handleSplitsChanges(new SplitsAddition<>(List.of(split)));

@@ -2259,8 +2259,9 @@ released row-write lifecycle with StreamFusion file encoding. Paimon checks priv
 builds the indexes. The recovery cases check native Parquet footers and denial of SELECT for
 an INSERT-only destination. Indexed append and primary-key cases check that Paimon preserves
 the file's embedded index or index sidecar. On Paimon 2.0, released compaction builds BTree,
-bitmap, full-text and vector indexes from files written across the handoff. The vector reader
-and writer preserve the elements when moving between Paimon vector storage and Arrow lists.
+bitmap, full-text and vector indexes from files written across the handoff. The native reader
+decodes inline Parquet vectors from append and primary-key tables into Arrow lists. The writer
+preserves the elements when it encodes them back into Paimon files.
 The recovery test checks all four index types and compares the committed values after compaction.
 Full-text and vector tables use Paimon's corresponding index modules.
 
@@ -2286,8 +2287,8 @@ predicates on merged groups when the released reader keeps all rows. For splits 
 StreamFusion applies the released format and bitmap-index selection before counting restored rows.
 BLOB views can forward serialized references or resolve upstream values using the released
 catalog lookup. StreamFusion decodes the split natively and pins the catalog lookup for that split.
-For merged groups with external BLOB files, the native reader also uses Paimon's whole-group
-index decision. Other merged groups that require per-row index selection use the released decoder.
+For merged groups, the native reader uses Paimon's whole-group index decision. It also applies
+the common bitmap to merged column files that share a row-ID range on Paimon 2.1.
 Paimon writes external payloads while StreamFusion encodes the ordinary Parquet and ORC columns.
 Recovery tests verify the saved cursor, payload bytes, and committed output across both restores.
 

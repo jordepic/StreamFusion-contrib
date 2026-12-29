@@ -196,6 +196,13 @@ final class PaimonFileSelection {
     for (var group : groups) {
       var anchor = group.get(0);
       if (!supportedFormat(anchor.fileFormat())) return null;
+      long first = PaimonVersion.firstRowId(anchor);
+      long end = first + anchor.rowCount();
+      if (end == first) continue;
+      for (var file : group) {
+        long start = PaimonVersion.firstRowId(file);
+        if (start < first || start + file.rowCount() > end) return null;
+      }
       boolean onlyFile = group.size() == 1;
       boolean hasIndex =
           table.coreOptions().fileIndexReadEnabled()
@@ -218,20 +225,30 @@ final class PaimonFileSelection {
           if (!appendEvolutionRanges(stock, groupSplit, anchor, selection)) return null;
           continue;
         }
-        // A merged group containing BLOB pieces can be skipped as a whole by a stock file
-        // index. The released reader cannot use a partial bitmap across those pieces.
-        if (group.stream().noneMatch(file -> file.fileFormat().equals("blob"))) return null;
         try (var reader = PaimonVersion.evolutionMetadataReader(stock, groupSplit)) {
           if (reader instanceof EmptyFileRecordReader) continue;
+          // BLOB pieces can only be skipped as a group. Ordinary column files with the same
+          // row-ID span use the common group bitmap on each released file reader.
+          if (group.stream().noneMatch(file -> file.fileFormat().equals("blob"))) {
+            var index = PaimonVersion.evolutionGroupIndex(reader);
+            if (index != null) {
+              int previous = selection.ranges.size();
+              appendIndexRanges(
+                  index, first, List.of(new long[] {first, end - 1}), selection.ranges);
+              if (group.stream().anyMatch(file -> file.fileFormat().equals("orc"))) {
+                for (int i = previous; i < selection.ranges.size(); i++) {
+                  var range = selection.ranges.get(i);
+                  if (!requireOrcBatch(selection, range[1] - range[0] + 1)) return null;
+                }
+              }
+              continue;
+            }
+          }
+        } catch (ReflectiveOperationException incompatible) {
+          return null;
         }
       }
-      long first = PaimonVersion.firstRowId(anchor);
-      long end = first + anchor.rowCount();
-      for (var file : group) {
-        long start = PaimonVersion.firstRowId(file);
-        if (start < first || start + file.rowCount() > end) return null;
-      }
-      if (end > first) selection.ranges.add(new long[] {first, end - 1});
+      selection.ranges.add(new long[] {first, end - 1});
     }
     return selection;
   }
@@ -245,10 +262,7 @@ final class PaimonFileSelection {
       Object fileReader = reader;
       RoaringBitmap32 bitmap = null;
       if (reader instanceof ApplyBitmapIndexRecordReader) {
-        var result =
-            (BitmapIndexResult)
-                field(ApplyBitmapIndexRecordReader.class, reader, "fileIndexResult");
-        bitmap = result.get();
+        bitmap = indexBitmap((ApplyBitmapIndexRecordReader) reader);
         fileReader = field(ApplyBitmapIndexRecordReader.class, reader, "reader");
       }
       if (!(fileReader instanceof DataFileRecordReader)) return false;
@@ -259,6 +273,13 @@ final class PaimonFileSelection {
     } catch (ReflectiveOperationException incompatible) {
       return false;
     }
+  }
+
+  static RoaringBitmap32 indexBitmap(ApplyBitmapIndexRecordReader reader)
+      throws ReflectiveOperationException {
+    return ((BitmapIndexResult)
+            field(ApplyBitmapIndexRecordReader.class, reader, "fileIndexResult"))
+        .get();
   }
 
   private static boolean hasReaderSelection(ReadBuilder read) throws IllegalAccessException {

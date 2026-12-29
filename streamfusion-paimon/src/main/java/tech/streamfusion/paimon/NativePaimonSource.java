@@ -146,7 +146,7 @@ public final class NativePaimonSource
 
   public String checkpointPredicateFallback() {
     if (PaimonVersion.hasBlobColumns(table) && !PaimonVersion.readsBlobFilesNatively(table)) {
-      return "Paimon uses the released split decoder for unsupported BLOB layouts or BLOB views";
+      return "Paimon uses the released BLOB decoder outside append Data Evolution tables";
     }
     var partitions =
         readMode == ReadMode.DATA ? table.partitionKeys() : java.util.List.<String>of();

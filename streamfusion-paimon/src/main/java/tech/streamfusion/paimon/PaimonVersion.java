@@ -1,18 +1,23 @@
 package tech.streamfusion.paimon;
 
+import java.io.IOException;
 import java.util.Comparator;
 import java.util.List;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.runtime.io.disk.iomanager.IOManager;
 import org.apache.flink.streaming.api.operators.StreamOperatorFactory;
 import org.apache.flink.table.data.ArrayData;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.append.ForceSingleBatchReader;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fileindex.FileIndexResult;
+import org.apache.paimon.fileindex.bitmap.ApplyBitmapIndexRecordReader;
 import org.apache.paimon.fileindex.bitmap.BitmapIndexResult;
 import org.apache.paimon.flink.FlinkRowData;
 import org.apache.paimon.flink.sink.StoreCompactOperator;
@@ -26,6 +31,7 @@ import org.apache.paimon.format.OrcOptions;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
+import org.apache.paimon.io.DataFileRecordReader;
 import org.apache.paimon.io.FileIndexEvaluator;
 import org.apache.paimon.io.RollingFileWriter;
 import org.apache.paimon.io.RollingFileWriterImpl;
@@ -41,6 +47,9 @@ import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.reader.DataEvolutionFileReader;
+import org.apache.paimon.reader.EmptyFileRecordReader;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.shade.org.apache.orc.StripeInformation;
 import org.apache.paimon.shade.org.apache.orc.impl.OrcIndex;
@@ -465,7 +474,6 @@ final class PaimonVersion {
     var options = table.coreOptions();
     return options.queryAuthEnabled()
         || (hasBlobColumns(table) && !readsBlobFilesNatively(table))
-        || hasVectorColumns(table)
         || PaimonCheckpointWriter.isPrivilegeProtected(table);
   }
 
@@ -485,14 +493,43 @@ final class PaimonVersion {
         && hasBlobColumns(table);
   }
 
-  static java.util.function.UnaryOperator<org.apache.arrow.vector.VectorSchemaRoot> blobViewProjection(
-      FileStoreTable table, TableRead read, Split split, RowType projection) throws java.io.IOException {
+  static UnaryOperator<VectorSchemaRoot> blobViewProjection(
+      FileStoreTable table, TableRead read, Split split, RowType projection) throws IOException {
     return PaimonBlobViews.capture(table, read, split, projection);
   }
 
-  static org.apache.paimon.reader.RecordReader<InternalRow> evolutionMetadataReader(
-      TableRead read, DataSplit split) throws java.io.IOException {
+  static RecordReader<InternalRow> evolutionMetadataReader(TableRead read, DataSplit split)
+      throws IOException {
     return ((DataEvolutionTableRead) read).reader(split);
+  }
+
+  static RoaringBitmap32 evolutionGroupIndex(RecordReader<?> reader)
+      throws ReflectiveOperationException {
+    Object fileReader = reader;
+    if (reader instanceof DataEvolutionFileReader) {
+      var readers =
+          (RecordReader<?>[])
+              PaimonFileSelection.field(DataEvolutionFileReader.class, reader, "readers");
+      fileReader =
+          java.util.Arrays.stream(readers)
+              .filter(java.util.Objects::nonNull)
+              .findFirst()
+              .orElse(null);
+      if (fileReader instanceof ForceSingleBatchReader) {
+        fileReader =
+            PaimonFileSelection.field(ForceSingleBatchReader.class, fileReader, "multiBatchReader");
+      }
+    }
+    if (fileReader instanceof ApplyBitmapIndexRecordReader) {
+      return PaimonFileSelection.indexBitmap((ApplyBitmapIndexRecordReader) fileReader);
+    }
+    if (fileReader instanceof EmptyFileRecordReader) return new RoaringBitmap32();
+    if (!(fileReader instanceof DataFileRecordReader)) {
+      throw new ReflectiveOperationException("Unknown Paimon Data Evolution file reader");
+    }
+    return PaimonFileSelection.field(DataFileRecordReader.class, fileReader, "reader") == null
+        ? new RoaringBitmap32()
+        : null;
   }
 
   static boolean isDataEvolutionRead(TableRead read) {

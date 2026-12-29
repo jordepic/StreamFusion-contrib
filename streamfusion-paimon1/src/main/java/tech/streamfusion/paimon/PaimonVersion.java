@@ -2,9 +2,12 @@ package tech.streamfusion.paimon;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.io.IOException;
 import java.util.Comparator;
 import java.util.List;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.runtime.io.disk.iomanager.IOManager;
 import org.apache.flink.streaming.api.operators.StreamOperatorFactory;
@@ -38,6 +41,7 @@ import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.AppendOnlyFileStoreWrite;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.shade.org.apache.orc.StripeInformation;
 import org.apache.paimon.shade.org.apache.orc.impl.OrcIndex;
@@ -54,6 +58,7 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FormatReaderMapping;
 import org.apache.paimon.utils.LongCounter;
+import org.apache.paimon.utils.RoaringBitmap32;
 import org.apache.paimon.utils.StatsCollectorFactories;
 
 /** Released API differences used by the shared columnar reader and writer. */
@@ -385,14 +390,19 @@ final class PaimonVersion {
     return false;
   }
 
-  static java.util.function.UnaryOperator<org.apache.arrow.vector.VectorSchemaRoot> blobViewProjection(
-      FileStoreTable table, TableRead read, Split split, RowType projection) throws java.io.IOException {
+  static UnaryOperator<VectorSchemaRoot> blobViewProjection(
+      FileStoreTable table, TableRead read, Split split, RowType projection) throws IOException {
     return null;
   }
 
-  static org.apache.paimon.reader.RecordReader<InternalRow> evolutionMetadataReader(
-      TableRead read, DataSplit split) throws java.io.IOException {
+  static RecordReader<InternalRow> evolutionMetadataReader(TableRead read, DataSplit split)
+      throws IOException {
     return read.createReader(split);
+  }
+
+  static RoaringBitmap32 evolutionGroupIndex(RecordReader<?> reader)
+      throws ReflectiveOperationException {
+    throw new ReflectiveOperationException("Data Evolution is unavailable in Paimon 1.0");
   }
 
   static boolean isDataEvolutionRead(TableRead read) {

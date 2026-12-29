@@ -1215,14 +1215,16 @@ class PaimonAlignedCheckpointHandoffTest {
         "buffered",
         "level-orc",
         "changelog-orc",
-        "pk-indexes"
+        "pk-indexes",
+        "pk-indexes-keyed-source"
       })
   @Timeout(150)
   void releasedWriterLayoutsSurviveCheckpointHandoff(String mode) throws Exception {
     boolean thin = mode.equals("thin");
     boolean leveled = mode.equals("level-orc");
     boolean changelogOrc = mode.equals("changelog-orc");
-    boolean primaryIndexes = mode.equals("pk-indexes");
+    boolean primaryIndexes = mode.startsWith("pk-indexes");
+    boolean keyedInput = mode.endsWith("-keyed-source");
     org.junit.jupiter.api.Assumptions.assumeTrue(
         (!changelogOrc || paimonOptionExists("CHANGELOG_FILE_FORMAT"))
             && (!primaryIndexes || paimonOptionExists("PK_BTREE_INDEX_COLUMNS")));
@@ -1240,6 +1242,7 @@ class PaimonAlignedCheckpointHandoffTest {
         settings = "'changelog-producer'='input','changelog-file.format'='orc'";
         break;
       case "pk-indexes":
+      case "pk-indexes-keyed-source":
         settings =
             "'deletion-vectors.enabled'='true','pk-btree.index.columns'='v',"
                 + "'pk-bitmap.index.columns'='k','pk-full-text.index.columns'='note',"
@@ -1263,9 +1266,13 @@ class PaimonAlignedCheckpointHandoffTest {
         thin
             ? "CREATE TABLE input_rows(k BIGINT NOT NULL,v BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
                 + " WITH ('bucket'='1','data-file.thin-mode'='true','changelog-producer'='input')"
-            : "CREATE TABLE input_rows(k BIGINT,v BIGINT"
+            : "CREATE TABLE input_rows(k BIGINT" + (keyedInput ? " NOT NULL" : "") + ",v BIGINT"
                 + indexColumns
-                + ") WITH ('bucket'='-1'"
+                + (keyedInput ? ",PRIMARY KEY(k) NOT ENFORCED" : "")
+                + ") WITH ("
+                + (keyedInput
+                    ? "'bucket'='1','write-only'='true','changelog-producer'='input'"
+                    : "'bucket'='-1'")
                 + vectorOptions
                 + ")");
     batch.executeSql(
@@ -1288,7 +1295,9 @@ class PaimonAlignedCheckpointHandoffTest {
         "INSERT INTO output_rows SELECT k,v+1"
             + (primaryIndexes ? ",note,embedding" : "")
             + " FROM input_rows";
-    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    try (var fixture =
+            new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
       var stock = fixture.submit(query, this::openCatalog, null, false);
       await(stock, output, List.of("1:11"));
       var graph = fixture.vertices(stock);
@@ -1311,6 +1320,8 @@ class PaimonAlignedCheckpointHandoffTest {
       assertEquals(graph, fixture.vertices(handoff));
       await(handoff, output, List.of("1:11", "2:21"));
       if (primaryIndexes) {
+        assertTrue(sourceMetric(metrics, handoff, "nativePaimonSourceRows") > 0);
+        assertEquals(0, sourceMetric(metrics, handoff, "paimonSourceFallbackRows"));
         assertEquals(List.of("1:11:item 1:1.0", "2:21:item 2:2.0"), indexedRows(output));
       }
       var resumedCheckpoint = fixture.checkpoint(handoff);
@@ -1327,7 +1338,13 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(resumed));
       await(resumed, output, List.of("1:11", "2:21", "3:31"));
+      if (primaryIndexes) {
+        assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
+        assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
+      }
       fixture.cancelAndWait(resumed);
+    } finally {
+      metrics.close();
     }
     long nativeFiles = leveled ? nativeOrcFiles(output) : nativeParquetFiles(output);
     if (primaryIndexes) assertTrue(nativeFiles > 0);

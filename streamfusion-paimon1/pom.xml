@@ -172,6 +172,7 @@
                                     </includes>
                                     <excludes>
                                         <exclude>tech/streamfusion/paimon/PaimonVersion.java</exclude>
+                                        <exclude>tech/streamfusion/paimon/PaimonBlobViews.java</exclude>
                                         <exclude>tech/streamfusion/paimon/PaimonAppendCompactWrite.java</exclude>
                                         <exclude>tech/streamfusion/paimon/PaimonAppendTask.java</exclude>
                                         <exclude>tech/streamfusion/paimon/PaimonAppendWorkerCompat.java</exclude>
