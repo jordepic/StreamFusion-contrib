@@ -1,6 +1,7 @@
 package tech.streamfusion.planner.stream;
 
 import java.util.List;
+import org.apache.calcite.plan.RelOptUtil;
 import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.streaming.api.transformations.OneInputTransformation;
@@ -14,6 +15,8 @@ import org.apache.flink.table.planner.plan.nodes.physical.batch.BatchPhysicalTab
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalSink;
 import org.apache.flink.table.planner.plan.nodes.physical.stream.StreamPhysicalTableSourceScan;
 import org.apache.flink.table.planner.plan.schema.TableSourceTable;
+import org.apache.flink.table.types.logical.RowType;
+import org.apache.paimon.flink.LogicalTypeConversion;
 import org.apache.paimon.flink.sink.FlinkTableSink;
 import org.apache.paimon.flink.source.DataTableSource;
 import org.apache.paimon.flink.source.FlinkTableSource;
@@ -21,6 +24,7 @@ import org.apache.paimon.flink.source.SystemTableSource;
 import org.apache.paimon.table.FileStoreTable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import tech.streamfusion.paimon.NativePaimonSource;
 import tech.streamfusion.paimon.NativePaimonSource.ReadMode;
 import tech.streamfusion.planner.NativeConfig;
 import tech.streamfusion.planner.NativePlannerExtension;
@@ -31,6 +35,8 @@ import tech.streamfusion.planner.common.StreamRule;
 /** Bounded and streaming Paimon rewrites contributed by the optional Paimon module. */
 public class PaimonPlannerExtension implements NativePlannerExtension {
   private static final Logger LOG = LoggerFactory.getLogger(PaimonPlannerExtension.class);
+  private static final String RELEASED_PREDICATE_DECODER =
+      "Paimon uses the released split decoder for predicate-pruned checkpoint offsets";
 
   @Override
   public BatchSource planBatchSource(BatchPhysicalTableSourceScan scan, ReadableConfig config) {
@@ -106,7 +112,7 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
       fallback.accept(reason);
       return null;
     }
-    var table = tech.streamfusion.paimon.NativePaimonSource.checkpointFileTable(sourceTable);
+    var table = NativePaimonSource.checkpointFileTable(sourceTable);
     var watermark = ScanWatermarkSpec.of(scan);
     var node =
         new NativePaimonSourceExecNode(
@@ -117,21 +123,22 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
             : released;
     if (splitInput instanceof OneInputTransformation) {
       var original = (OneInputTransformation<?, ?>) splitInput;
+      boolean nativePredicateRead =
+          partitionFiltersOnly(
+              resolved,
+              (RowType) LogicalTypeConversion.toLogicalType(sourceTable.rowType()),
+              readMode == ReadMode.DATA ? table.partitionKeys() : List.of());
       var splitReader =
           tech.streamfusion.paimon.NativePaimonSplitReadOperator.fromCheckpoint(
-              original,
-              table,
-              output,
-              readMode,
-              java.util.Arrays.stream(resolved.abilitySpecs())
-                  .noneMatch(FilterPushDownSpec.class::isInstance));
-      if (splitReader != null) {
+              original, table, output, readMode, nativePredicateRead);
+      if (splitReader != null && (splitInput != released || watermark == null)) {
+        if (!nativePredicateRead) fallback.accept(RELEASED_PREDICATE_DECODER);
         node.withCheckpointSplitReader(original, splitReader);
         if (splitInput != released) {
           return node.withCheckpointWatermarks(
               (TimestampsAndWatermarksTransformation<RowData>) released);
         }
-        if (watermark == null) return node;
+        return node;
       }
     }
     if (watermark == ScanWatermarkSpec.UNSUPPORTED) {
@@ -143,7 +150,7 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
       return null;
     }
     var source =
-        tech.streamfusion.paimon.NativePaimonSource.capture(
+        NativePaimonSource.capture(
             table,
             ((SourceTransformation<?, ?, ?>) released).getSource(),
             output,
@@ -155,7 +162,28 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
       fallback.accept("the released Paimon source factory, projection or limit is unsupported");
       return null;
     }
+    if (source instanceof NativePaimonSource
+        && ((NativePaimonSource) source).checkpointUsesReleasedPredicate()) {
+      fallback.accept(RELEASED_PREDICATE_DECODER);
+    }
     return node.withCheckpointSource(source);
+  }
+
+  private static boolean partitionFiltersOnly(
+      TableSourceTable source, RowType input, List<String> partitions) {
+    for (var ability : source.abilitySpecs()) {
+      if (ability instanceof FilterPushDownSpec) {
+        var names = input.getFieldNames();
+        for (var predicate : ((FilterPushDownSpec) ability).getPredicates()) {
+          if (RelOptUtil.InputFinder.bits(predicate).asList().stream()
+              .anyMatch(index -> index >= names.size() || !partitions.contains(names.get(index)))) {
+            return false;
+          }
+        }
+      }
+      if (ability.getProducedType().isPresent()) input = ability.getProducedType().get();
+    }
+    return true;
   }
 
   @Override

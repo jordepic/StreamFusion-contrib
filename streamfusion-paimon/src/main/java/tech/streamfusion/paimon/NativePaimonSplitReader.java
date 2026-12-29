@@ -69,7 +69,7 @@ public final class NativePaimonSplitReader
   private boolean nativeSnapshotsEnabled = true;
   private boolean carryRowKinds = true;
   private NativePaimonSource.ReadMode readMode = NativePaimonSource.ReadMode.DATA;
-  private boolean systemReadUnfiltered;
+  private boolean nativePredicateRead = true;
   private int[][] projectionPaths;
   private RowType projectedType;
   private RowType nativeDecodeType;
@@ -98,9 +98,10 @@ public final class NativePaimonSplitReader
     return this;
   }
 
-  NativePaimonSplitReader withSystemRead(NativePaimonSource.ReadMode mode, boolean unfiltered) {
+  NativePaimonSplitReader withSystemRead(
+      NativePaimonSource.ReadMode mode, boolean keepsStockOffsets) {
     readMode = mode;
-    systemReadUnfiltered = unfiltered;
+    nativePredicateRead &= keepsStockOffsets;
     return this;
   }
 
@@ -153,6 +154,8 @@ public final class NativePaimonSplitReader
       int rowtimeIndex,
       WatermarkExpression watermarkExpression) {
     this(table, read.readType(), stock, batchRows, rowtimeIndex, watermarkExpression);
+    nativePredicateRead =
+        NativePaimonOverwriteReader.keepsStockOffsets(read, table.partitionKeys());
     nativeOverwrites =
         primaryKey
             && table.coreOptions().streamingReadOverwrite()
@@ -226,9 +229,9 @@ public final class NativePaimonSplitReader
       // starting a split which already emitted rows.
       if (remainingRows != Long.MAX_VALUE) remainingRows = Math.max(0, remainingRows - skip);
       if (remainingRows == 0 && skip == 0) return finishSplit();
-      if (releasedSplitRead
-          || (readMode != NativePaimonSource.ReadMode.DATA && !systemReadUnfiltered)) {
-        // The captured TableRead owns authorization, schema resolution and wide timestamp decoding.
+      if (releasedSplitRead || !nativePredicateRead) {
+        // The captured TableRead owns the physical row selection as well as authorization and
+        // release-specific value decoding.
         rows = stock.createReader(current.split());
       } else if (nativeSnapshotsEnabled
           && readMode == NativePaimonSource.ReadMode.DATA

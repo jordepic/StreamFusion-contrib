@@ -34,7 +34,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
   private final int[][] paths;
   private final Long limit;
   private final NativePaimonSource.ReadMode readMode;
-  private final boolean systemReadUnfiltered;
+  private final boolean nativePredicateRead;
   private transient IOManager io;
   private transient NativePaimonSplitReader reader;
 
@@ -46,7 +46,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
       int[][] paths,
       Long limit,
       NativePaimonSource.ReadMode readMode,
-      boolean systemReadUnfiltered) {
+      boolean nativePredicateRead) {
     this.table = table;
     this.read = read;
     this.physicalType = physicalType;
@@ -54,7 +54,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
     this.paths = paths;
     this.limit = limit;
     this.readMode = readMode;
-    this.systemReadUnfiltered = systemReadUnfiltered;
+    this.nativePredicateRead = nativePredicateRead;
   }
 
   @SuppressWarnings("unchecked")
@@ -63,7 +63,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
       FileStoreTable table,
       RowType output,
       NativePaimonSource.ReadMode readMode,
-      boolean systemReadUnfiltered) {
+      boolean nativePredicateRead) {
     if (!(released.getOperatorFactory() instanceof SimpleOperatorFactory)) return null;
     var stock = ((SimpleOperatorFactory<?>) released.getOperatorFactory()).getOperator();
     if (stock.getClass() != ReadOperator.class) return null;
@@ -89,7 +89,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
       var physical = (RowType) LogicalTypeConversion.toLogicalType(readType);
       if (!NativePaimonSource.matchesProjection(physical, output, paths)) return null;
       return new NativePaimonSplitReadOperator(
-          table, supplier, readType, output, paths, limit, readMode, systemReadUnfiltered);
+          table, supplier, readType, output, paths, limit, readMode, nativePredicateRead);
     } catch (ReflectiveOperationException incompatible) {
       throw new IllegalArgumentException(
           "Cannot bind the released Paimon split reader", incompatible);
@@ -112,7 +112,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
     reader =
         new NativePaimonSplitReader(
                 table, physicalType, read.get().withIOManager(io), 4096, -1, null)
-            .withSystemRead(readMode, systemReadUnfiltered)
+            .withSystemRead(readMode, nativePredicateRead)
             .withProjection(paths, outputType)
             .withLimit(limit)
             .withMetrics(new FileStoreSourceReaderMetrics(getMetricGroup()))

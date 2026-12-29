@@ -4490,11 +4490,15 @@ final class StockCompiledPlanLowering {
     var declines = new ArrayList<String>();
     for (var extension :
         NativePlannerExtensions.load(planner.getFlinkContext().getClassLoader()).extensions()) {
+      int reasonsBefore = declines.size();
       var source =
           released == null
               ? extension.lowerCompiledSource(scan, config)
               : extension.lowerCheckpointSource(scan, config, released, declines::add);
       if (source == null) continue;
+      declines
+          .subList(reasonsBefore, declines.size())
+          .forEach(reason -> recordFallback(stock.getDescription() + ": " + reason));
       source.setInputEdges(List.of());
       bindings.put(source, new StockBinding(stock.getId(), stockUids.get(stock.getId()), null));
       columnar.add(source);

@@ -85,7 +85,10 @@ class NativePaimonSourceReader extends PaimonSourceReaderCompat {
                     watermarkExpression)
                 .withMetrics(metrics)
                 .withRowKinds(carryRowKinds)
-                .withSystemRead(readMode, NativePaimonOverwriteReader.unfiltered(read))
+                .withSystemRead(
+                    readMode,
+                    readMode == NativePaimonSource.ReadMode.DATA
+                        || NativePaimonOverwriteReader.unfiltered(read))
                 .withProjection(projectionPaths, projectedType)
                 .withLimit(limit)
                 .withExecutionCounters(nativeRows, fallbackRows),

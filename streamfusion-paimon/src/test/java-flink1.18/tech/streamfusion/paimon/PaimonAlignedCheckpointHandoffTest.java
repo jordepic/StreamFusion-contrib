@@ -21,6 +21,7 @@ import org.apache.flink.runtime.testutils.InMemoryReporter;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.util.function.FunctionWithException;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.Timestamp;
@@ -28,6 +29,7 @@ import org.apache.paimon.flink.source.FileStoreSourceSplit;
 import org.apache.paimon.flink.source.FileStoreSourceSplitSerializer;
 import org.apache.paimon.flink.source.align.AlignedContinuousFileSplitEnumerator;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
@@ -480,6 +482,91 @@ class PaimonAlignedCheckpointHandoffTest {
       checked += actual.size();
     }
     assertTrue(checked > 0, "audit snapshot must resume inside a native split");
+  }
+
+  @Test
+  @Timeout(100)
+  void sourceRestoresTheCheckpointOffsetAfterParquetPrunesRowGroups() throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(id BIGINT NOT NULL,payload STRING)"
+            + " WITH ('bucket'='-1','write-only'='true','file.format'='parquet')");
+    var table = table("input_rows");
+    var data = new GenericRow[4096];
+    for (int index = 0; index < data.length; index++) {
+      data[index] =
+          GenericRow.of(
+              (long) index, BinaryString.fromString("payload-" + index + "-".repeat(200)));
+    }
+    // Only the fixture writer needs small row groups. The captured scan uses the catalog options.
+    commit(
+        table.copy(java.util.Map.of("parquet.block.size", "4096", "parquet.page.size", "1024")),
+        1,
+        data);
+    var read =
+        table
+            .newReadBuilder()
+            .withProjection(new int[] {0})
+            .withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 2048L));
+    var splits = read.newScan().plan().splits();
+    assertEquals(1, splits.size());
+    var stock = new ArrayList<Long>();
+    try (var rows = read.newRead().createReader(splits.get(0))) {
+      rows.forEachRemaining(row -> stock.add(row.getLong(0)));
+    }
+    assertTrue(stock.size() < data.length, "the released decoder must prune rows");
+    int offset = 7;
+    assertTrue(stock.size() > offset);
+    var serializer = new FileStoreSourceSplitSerializer();
+    var split = new FileStoreSourceSplit("pruned", splits.get(0), offset);
+    var restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(split));
+    var actual = new ArrayList<Long>();
+    try (var reader = new NativePaimonSplitReader(table, read, read.newRead(), 256, -1)) {
+      reader.handleSplitsChanges(new SplitsAddition<>(List.of(restored)));
+      while (true) {
+        var records = reader.fetch();
+        try {
+          if (!records.finishedSplits().isEmpty()) break;
+          assertEquals("pruned", records.nextSplit());
+          var record = records.nextRecordFromSplit();
+          try (var root = record.batch().root()) {
+            for (int index = 0; index < root.getRowCount(); index++) {
+              actual.add((Long) root.getVector(0).getObject(index));
+            }
+          }
+          assertEquals(offset + actual.size(), record.nextOffset());
+        } finally {
+          records.recycle();
+        }
+      }
+    }
+    assertEquals(stock.size() - offset, actual.size());
+    assertEquals(stock.subList(offset, stock.size()), actual);
+
+    batch.executeSql(
+        "CREATE TABLE output_rows(id BIGINT,v BIGINT) WITH ('bucket'='-1','write-only'='true')");
+    var query = "INSERT INTO output_rows SELECT id,id FROM input_rows WHERE id >= 2048";
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var job =
+          fixture.submit(
+              query,
+              tables -> {
+                openCatalog(tables);
+                var explain = tables.explainSql(query);
+                assertTrue(
+                    explain.contains(
+                        "Paimon uses the released split decoder for predicate-pruned checkpoint"
+                            + " offsets"),
+                    explain);
+              },
+              null,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      fixture.checkpoint(job);
+      fixture.cancelAndWait(job);
+    }
   }
 
   @ParameterizedTest

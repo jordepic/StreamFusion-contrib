@@ -144,6 +144,12 @@ public final class NativePaimonSource
     return null;
   }
 
+  public boolean checkpointUsesReleasedPredicate() {
+    var partitions =
+        readMode == ReadMode.DATA ? table.partitionKeys() : java.util.List.<String>of();
+    return !NativePaimonOverwriteReader.keepsStockOffsets(read, partitions);
+  }
+
   public static NativePaimonSource fromCheckpoint(
       FileStoreTable table,
       Source<?, ?, ?> released,

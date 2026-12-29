@@ -9,6 +9,8 @@ import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.RowKind;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.predicate.PartitionPredicateVisitor;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -28,10 +30,16 @@ final class NativePaimonOverwriteReader implements Closeable {
   }
 
   static boolean unfiltered(ReadBuilder read) {
+    return keepsStockOffsets(read, List.of());
+  }
+
+  static boolean keepsStockOffsets(ReadBuilder read, List<String> partitions) {
     if (read.getClass() != ReadBuilderImpl.class) return false;
     try {
       var filter = ReadBuilderImpl.class.getDeclaredField("filter");
-      return filter.trySetAccessible() && filter.get(read) == null;
+      if (!filter.trySetAccessible()) return false;
+      var predicate = (Predicate) filter.get(read);
+      return predicate == null || predicate.visit(new PartitionPredicateVisitor(partitions));
     } catch (ReflectiveOperationException incompatible) {
       return false;
     }
