@@ -223,18 +223,33 @@ class PaimonAlignedCheckpointHandoffTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"parquet,min,true,7", "orc,last_non_null_value,false,9"})
+  @CsvSource({
+    "parquet,min,true,7",
+    "orc,last_non_null_value,false,9",
+    "parquet,deletion-vector,true,9",
+    "orc,deletion-vector,false,9"
+  })
   @Timeout(150)
-  void aggregationMergeResumesFromAnEmptyStockCheckpoint(
+  void primaryKeySnapshotResumesFromAnEmptyStockCheckpoint(
       String format, String function, boolean incremental, long merged) throws Exception {
+    boolean deletionVectors = function.equals("deletion-vector");
+    String bitmapOption =
+        format.equals("orc") && paimonOptionExists("DELETION_VECTOR_BITMAP64")
+            ? "'deletion-vectors.bitmap64'='true',"
+            : "";
+    String options =
+        deletionVectors
+            ? "'deletion-vectors.enabled'='true','num-levels'='5','compaction.size-ratio'='0',"
+                + bitmapOption
+            : "'write-only'='true','merge-engine'='aggregation','fields.v.aggregate-function'='"
+                + function
+                + "',";
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     batch.executeSql(
         "CREATE TABLE input_rows(id BIGINT NOT NULL,v BIGINT,PRIMARY KEY(id) NOT ENFORCED)"
-            + " WITH ('bucket'='1','write-only'='true','merge-engine'='aggregation',"
-            + "'changelog-producer'='input','fields.v.aggregate-function'='"
-            + function
-            + "',"
+            + " WITH ('bucket'='1','changelog-producer'='input',"
+            + options
             + "'continuous.discovery-interval'='100 ms','file.format'='"
             + format
             + "')");
@@ -253,11 +268,35 @@ class PaimonAlignedCheckpointHandoffTest {
       var checkpoint = fixture.checkpoint(stock);
       fixture.cancelAndWait(stock);
 
-      commit(input, 1, GenericRow.of(1L, 7L), GenericRow.of(2L, 20L));
-      commit(input, 2, GenericRow.of(1L, 9L));
+      var snapshotRows = new ArrayList<>(List.of("1:" + merged, "2:20"));
+      if (deletionVectors) {
+        // The small update run must be compacted independently of the larger base file.
+        var values = new StringBuilder("(1,7),(2,20)");
+        for (int key = 3; key <= 64; key++) {
+          values.append(",(").append(key).append(',').append(key * 10).append(')');
+          snapshotRows.add(key + ":" + key * 10);
+        }
+        batch.executeSql("INSERT INTO input_rows VALUES " + values).await();
+        batch.executeSql("INSERT INTO input_rows VALUES (1,9)").await();
+      } else {
+        commit(input, 1, GenericRow.of(1L, 7L), GenericRow.of(2L, 20L));
+        commit(input, 2, GenericRow.of(1L, 9L));
+      }
       var splits = input.newReadBuilder().newStreamScan().plan().splits();
-      assertTrue(splits.stream().anyMatch(split -> !((DataSplit) split).rawConvertible()));
-      assertEquals(List.of("1:" + merged, "2:20"), rows(input));
+      if (deletionVectors) {
+        assertTrue(
+            splits.stream()
+                .map(DataSplit.class::cast)
+                .flatMap(split -> split.deletionFiles().stream())
+                .flatMap(List::stream)
+                .anyMatch(
+                    file -> file != null && file.cardinality() != null && file.cardinality() > 0),
+            "Stock Paimon must publish a deletion vector in the restored snapshot");
+      } else {
+        assertTrue(splits.stream().anyMatch(split -> !((DataSplit) split).rawConvertible()));
+      }
+      Collections.sort(snapshotRows);
+      assertEquals(snapshotRows, rows(input));
       var nativeJob =
           fixture.submit(
               query,
@@ -267,13 +306,17 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonSource",
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(nativeJob));
-      await(nativeJob, output, List.of("1:" + merged, "2:20"));
+      await(nativeJob, output, snapshotRows);
       assertTrue(sourceMetric(metrics, nativeJob, "nativePaimonSourceRows") > 0);
       assertEquals(0, sourceMetric(metrics, nativeJob, "paimonSourceFallbackRows"));
       var next = fixture.checkpoint(nativeJob);
       fixture.cancelAndWait(nativeJob);
 
-      commit(input, 3, GenericRow.of(1L, 3L), GenericRow.of(3L, 30L));
+      if (deletionVectors) {
+        batch.executeSql("INSERT INTO input_rows VALUES (1,3),(65,30)").await();
+      } else {
+        commit(input, 3, GenericRow.of(1L, 3L), GenericRow.of(65L, 30L));
+      }
       var resumed =
           fixture.submit(
               query,
@@ -283,7 +326,10 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonSource",
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(resumed));
-      await(resumed, output, List.of("1:3", "2:20", "3:30"));
+      snapshotRows.remove("1:" + merged);
+      snapshotRows.addAll(List.of("1:3", "65:30"));
+      Collections.sort(snapshotRows);
+      await(resumed, output, snapshotRows);
       assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
       assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
       fixture.checkpoint(resumed);

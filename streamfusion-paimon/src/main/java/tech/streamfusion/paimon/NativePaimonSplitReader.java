@@ -361,7 +361,7 @@ public final class NativePaimonSplitReader
       return false;
     }
     DataSplit data = (DataSplit) split.split();
-    // Historical schemas and deletion-vector selections retain Java's mapping and filtering.
+    // Historical schemas retain Java's mapping and filtering.
     boolean eligible =
         (!primaryKey
                 || data.isStreaming()
@@ -370,7 +370,6 @@ public final class NativePaimonSplitReader
                     && data.rawConvertible()
                     && data.dataFiles().stream().allMatch(f -> f.deleteRowCount().isPresent())))
             && !PaimonVersion.hasBeforeFiles(data)
-            && data.deletionFiles().isEmpty()
             && data.dataFiles().stream()
                 .allMatch(
                     f ->

@@ -29,6 +29,7 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.system.AuditLogTable;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.SerializationUtils;
@@ -221,7 +222,26 @@ final class PaimonRustReader implements AutoCloseable {
     value.put(
         "files",
         split.dataFiles().stream().map(file -> file(file, split)).collect(Collectors.toList()));
+    split
+        .deletionFiles()
+        .ifPresent(
+            files ->
+                value.put(
+                    "deletionFiles",
+                    files.stream()
+                        .map(PaimonRustReader::deletionFile)
+                        .collect(Collectors.toList())));
     return JsonSerdeUtil.toJson(value);
+  }
+
+  private static Map<String, Object> deletionFile(DeletionFile file) {
+    if (file == null) return null;
+    Map<String, Object> value = new LinkedHashMap<>();
+    value.put("path", file.path());
+    value.put("offset", file.offset());
+    value.put("length", file.length());
+    value.put("cardinality", file.cardinality());
+    return value;
   }
 
   private static Map<String, Object> file(DataFileMeta file, DataSplit split) {

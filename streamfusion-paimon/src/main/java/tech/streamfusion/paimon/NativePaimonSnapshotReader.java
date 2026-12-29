@@ -80,7 +80,6 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
             && !partial
             && !aggregate)
         || options.sortEngine() != CoreOptions.SortEngine.LOSER_TREE
-        || split.deletionFiles().isPresent()
         || split.dataFiles().stream()
             .anyMatch(
                 f ->
@@ -132,7 +131,6 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
     }
     return reader;
   }
-
 
   private static boolean comparable(org.apache.paimon.types.DataType type) {
     return PaimonKeyValueLayout.comparableNatively(type)

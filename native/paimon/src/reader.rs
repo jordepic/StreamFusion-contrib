@@ -11,7 +11,7 @@ use paimon::spec::{
     BigIntType, BinaryRow, DataField, DataFileMeta, DataType, TableSchema, VarCharType,
     ROW_KIND_FIELD_ID, ROW_KIND_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID, SEQUENCE_NUMBER_FIELD_NAME,
 };
-use paimon::table::{ArrowRecordBatchStream, AuditLogRead, DataSplit, Table};
+use paimon::table::{ArrowRecordBatchStream, AuditLogRead, DataSplit, DeletionFile, Table};
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -29,6 +29,7 @@ pub(crate) struct Task {
     streaming: bool,
     raw: bool,
     files: Vec<File>,
+    deletion_files: Option<Vec<Option<DeletionFile>>>,
     physical: Option<Physical>,
     #[serde(default)]
     audit_log: bool,
@@ -251,7 +252,7 @@ impl Reader {
                 "main",
             )
             .expect("Resolved Paimon table");
-            let split = DataSplit::builder()
+            let mut split = DataSplit::builder()
                 .with_snapshot(task.snapshot)
                 .with_partition(
                     BinaryRow::from_serialized_bytes(&task.partition).expect("Paimon partition"),
@@ -261,9 +262,11 @@ impl Reader {
                 .with_bucket_path(task.bucket_path)
                 .with_data_files(task.files.into_iter().map(File::metadata).collect())
                 .with_streaming(task.streaming)
-                .with_raw_convertible(task.raw)
-                .build()
-                .expect("Paimon data split");
+                .with_raw_convertible(task.raw);
+            if let Some(files) = task.deletion_files {
+                split = split.with_data_deletion_files(files);
+            }
+            let split = split.build().expect("Paimon data split");
             let mut builder = table.new_read_builder();
             let mut projection = task.projection;
             if task.binlog

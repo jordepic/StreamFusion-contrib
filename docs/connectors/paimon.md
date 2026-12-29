@@ -2194,6 +2194,8 @@ Eligible primary-key snapshots using Paimon's aggregation merge engine also deco
 The reader uses the same function and overflow compatibility checks as native compaction.
 The handoff tests cover Parquet `min` and ORC `last_non_null_value` with overlapping data files
 and verify the change stream after a subsequent StreamFusion checkpoint.
+Native Parquet and ORC readers also apply the deletion vectors carried by released Paimon splits
+before counting rows against the restored cursor.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this
