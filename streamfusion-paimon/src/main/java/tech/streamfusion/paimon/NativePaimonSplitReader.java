@@ -70,6 +70,7 @@ public final class NativePaimonSplitReader
   private boolean carryRowKinds = true;
   private NativePaimonSource.ReadMode readMode = NativePaimonSource.ReadMode.DATA;
   private boolean nativePredicateRead = true;
+  private PaimonParquetSelection parquetSelection;
   private int[][] projectionPaths;
   private RowType projectedType;
   private RowType nativeDecodeType;
@@ -156,6 +157,7 @@ public final class NativePaimonSplitReader
     this(table, read.readType(), stock, batchRows, rowtimeIndex, watermarkExpression);
     nativePredicateRead =
         NativePaimonOverwriteReader.keepsStockOffsets(read, table.partitionKeys());
+    if (!nativePredicateRead) parquetSelection = PaimonParquetSelection.capture(table, read);
     nativeOverwrites =
         primaryKey
             && table.coreOptions().streamingReadOverwrite()
@@ -230,9 +232,21 @@ public final class NativePaimonSplitReader
       if (remainingRows != Long.MAX_VALUE) remainingRows = Math.max(0, remainingRows - skip);
       if (remainingRows == 0 && skip == 0) return finishSplit();
       if (releasedSplitRead || !nativePredicateRead) {
-        // The captured TableRead owns the physical row selection as well as authorization and
-        // release-specific value decoding.
-        rows = stock.createReader(current.split());
+        // Apply the released Parquet selection before counting rows against the saved cursor.
+        List<long[]> ranges = null;
+        if (!releasedSplitRead
+            && readMode == NativePaimonSource.ReadMode.DATA
+            && parquetSelection != null
+            && canDecode(current)) {
+          ranges = parquetSelection.ranges((DataSplit) current.split());
+        }
+        if (ranges == null) {
+          rows = stock.createReader(current.split());
+        } else {
+          rust =
+              new PaimonRustReader(
+                  table, (DataSplit) current.split(), nativeDecodeType, batchRows, ranges);
+        }
       } else if (nativeSnapshotsEnabled
           && readMode == NativePaimonSource.ReadMode.DATA
           && nativeOverwrites

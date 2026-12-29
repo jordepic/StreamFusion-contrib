@@ -2199,9 +2199,11 @@ before counting rows against the restored cursor.
 For append-only Parquet tables, native reads can resume files written before nullable columns
 were added without defaults. The reader matches the stored fields by ID and supplies nulls
 for the new columns.
-When data predicates can prune rows inside a split, the source keeps the released decoder and
-EXPLAIN reports that choice. Flink's saved cursor counts the rows emitted after that pruning.
-Partition-only filters can keep native decoding because they select whole splits.
+For eligible append-only Parquet scans with data predicates, the released reader selects row
+groups and pages from metadata. The native decoder reads those physical positions into Arrow.
+The checkpoint cursor is applied after selection, exactly as it is in Flink. Filtered scans with
+other formats, incompatible schema changes, deletion vectors, or file indexes keep the
+released decoder. Partition-only predicates still select whole splits.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this

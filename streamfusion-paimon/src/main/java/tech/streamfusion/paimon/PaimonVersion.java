@@ -17,6 +17,8 @@ import org.apache.paimon.flink.sink.StoreCompactOperator;
 import org.apache.paimon.flink.sink.StoreSinkWrite;
 import org.apache.paimon.flink.sink.StoreSinkWriteState;
 import org.apache.paimon.format.FileFormat;
+import org.apache.paimon.format.FileFormatDiscover;
+import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.OrcOptions;
 import org.apache.paimon.fs.Path;
@@ -34,6 +36,9 @@ import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFact
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.reader.FileRecordReader;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.statistics.NoneSimpleColStatsCollector;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.stats.SimpleStats;
@@ -50,11 +55,61 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.types.VectorType;
+import org.apache.paimon.utils.FormatReaderMapping;
 import org.apache.paimon.utils.LongCounter;
+import org.apache.paimon.utils.RoaringBitmap32;
 import org.apache.paimon.utils.StatsCollectorFactories;
 
 /** Released API differences used by the shared columnar reader and writer. */
 final class PaimonVersion {
+  static FileRecordReader<InternalRow> parquetMetadataReader(
+      FileStoreTable table,
+      DataSplit split,
+      DataFileMeta file,
+      RowType projection,
+      List<Predicate> filters)
+      throws java.io.IOException {
+    var path = new Path(file.externalPath().orElse(split.bucketPath() + "/" + file.fileName()));
+    var options = table.coreOptions().toConfiguration();
+    options.set(CoreOptions.READ_BATCH_SIZE, 1);
+    var schema = table.schema();
+    var fileSchema =
+        file.schemaId() == schema.id() ? schema : table.schemaManager().schema(file.schemaId());
+    var mapping =
+        new FormatReaderMapping.Builder(
+                FileFormatDiscover.of(new CoreOptions(options)),
+                projection.getFields(),
+                TableSchema::fields,
+                filters,
+                null,
+                null)
+            .build("parquet", schema, fileSchema);
+    return mapping
+        .getReaderFactory()
+        .createReader(
+            new FormatReaderFactory.Context() {
+              @Override
+              public org.apache.paimon.fs.FileIO fileIO() {
+                return table.fileIO();
+              }
+
+              @Override
+              public Path filePath() {
+                return path;
+              }
+
+              @Override
+              public long fileSize() {
+                return file.fileSize();
+              }
+
+              @Override
+              public RoaringBitmap32 selection() {
+                return null;
+              }
+            });
+  }
+
   private PaimonVersion() {}
 
   static StoreSinkWrite checkpointKeyValueWrite(

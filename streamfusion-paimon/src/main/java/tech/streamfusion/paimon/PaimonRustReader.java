@@ -96,14 +96,20 @@ final class PaimonRustReader implements AutoCloseable {
   PaimonRustReader(
       FileStoreTable table, DataSplit split, RowType output, int rows, boolean raw, ReadMode mode)
       throws IOException {
-    this(table, split, output, output, rows, raw, mode, null, false, null);
+    this(table, split, output, output, rows, raw, mode, null, false, null, null);
+  }
+
+  PaimonRustReader(
+      FileStoreTable table, DataSplit split, RowType output, int rows, List<long[]> ranges)
+      throws IOException {
+    this(table, split, output, output, rows, true, ReadMode.DATA, null, false, null, ranges);
   }
 
   static PaimonRustReader appendCompaction(
       FileStoreTable table, DataSplit split, RowType output, int rows, PaimonCompactMemory memory)
       throws IOException {
     return new PaimonRustReader(
-        table, split, output, output, rows, true, ReadMode.DATA, null, false, memory);
+        table, split, output, output, rows, true, ReadMode.DATA, null, false, memory, null);
   }
 
   static PaimonRustReader compaction(
@@ -123,6 +129,7 @@ final class PaimonRustReader implements AutoCloseable {
         ReadMode.DATA,
         layout.keyColumns,
         dropDelete,
+        null,
         null);
   }
 
@@ -136,7 +143,8 @@ final class PaimonRustReader implements AutoCloseable {
       ReadMode mode,
       int[] physicalKeys,
       boolean dropDelete,
-      PaimonCompactMemory memory)
+      PaimonCompactMemory memory,
+      List<long[]> ranges)
       throws IOException {
     io = new Input(table.fileIO(), memory);
     boolean kinds = mode == ReadMode.DATA && !table.primaryKeys().isEmpty();
@@ -150,7 +158,7 @@ final class PaimonRustReader implements AutoCloseable {
       handle =
           NativePaimon.createReader(
               io,
-              descriptor(table, split, projection, raw, mode, physicalKeys, dropDelete),
+              descriptor(table, split, projection, raw, mode, physicalKeys, dropDelete, ranges),
               schema.memoryAddress(),
               rows,
               memory == null ? table.coreOptions().sortSpillBufferSize() : memory.readerBytes,
@@ -190,7 +198,8 @@ final class PaimonRustReader implements AutoCloseable {
       boolean raw,
       ReadMode mode,
       int[] physicalKeys,
-      boolean dropDelete) {
+      boolean dropDelete,
+      List<long[]> ranges) {
     Map<String, Object> value = new LinkedHashMap<>();
     Map<String, Object> schema = JsonSerdeUtil.fromJson(table.schema().toString(), Map.class);
     schema.putIfAbsent("timeMillis", 0L);
@@ -215,6 +224,7 @@ final class PaimonRustReader implements AutoCloseable {
     value.put("bucketPath", split.bucketPath());
     value.put("streaming", split.isStreaming());
     value.put("raw", raw);
+    if (ranges != null) value.put("rowRanges", ranges);
     if (mode == ReadMode.AUDIT_LOG) value.put("auditLog", true);
     if (mode == ReadMode.BINLOG) value.put("binlog", true);
     if (physicalKeys != null)

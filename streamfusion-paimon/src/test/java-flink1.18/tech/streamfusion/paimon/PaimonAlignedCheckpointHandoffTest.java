@@ -341,9 +341,10 @@ class PaimonAlignedCheckpointHandoffTest {
     }
   }
 
-  @Test
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   @Timeout(150)
-  void appendSnapshotResumesAcrossAnAddedNullableColumn() throws Exception {
+  void appendSnapshotResumesAcrossAnAddedNullableColumn(boolean filtered) throws Exception {
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     batch.executeSql(
@@ -357,7 +358,8 @@ class PaimonAlignedCheckpointHandoffTest {
         "CREATE TABLE output_rows(id BIGINT,v BIGINT) WITH ('bucket'='-1','write-only'='true')");
     var output = table("output_rows");
     var query =
-        "INSERT INTO output_rows SELECT id,COALESCE(extra,CAST(-1 AS BIGINT)) FROM input_rows";
+        "INSERT INTO output_rows SELECT id,COALESCE(extra,CAST(-1 AS BIGINT)) FROM input_rows"
+            + (filtered ? " WHERE extra IS NULL OR extra >= 200" : "");
     var metrics = InMemoryReporter.createWithRetainedMetrics();
     try (var fixture =
         new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
@@ -484,14 +486,16 @@ class PaimonAlignedCheckpointHandoffTest {
     assertTrue(checked > 0, "audit snapshot must resume inside a native split");
   }
 
-  @Test
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   @Timeout(100)
-  void sourceRestoresTheCheckpointOffsetAfterParquetPrunesRowGroups() throws Exception {
+  void sourceRestoresTheCheckpointOffsetAfterParquetPrunesRowGroups(boolean multipleFiles)
+      throws Exception {
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     batch.executeSql(
         "CREATE TABLE input_rows(id BIGINT NOT NULL,payload STRING)"
-            + " WITH ('bucket'='-1','write-only'='true','file.format'='parquet')");
+            + " WITH ('bucket'='1','bucket-key'='id','write-only'='true','file.format'='parquet')");
     var table = table("input_rows");
     var data = new GenericRow[4096];
     for (int index = 0; index < data.length; index++) {
@@ -500,10 +504,14 @@ class PaimonAlignedCheckpointHandoffTest {
               (long) index, BinaryString.fromString("payload-" + index + "-".repeat(200)));
     }
     // Only the fixture writer needs small row groups. The captured scan uses the catalog options.
-    commit(
-        table.copy(java.util.Map.of("parquet.block.size", "4096", "parquet.page.size", "1024")),
-        1,
-        data);
+    var writerTable =
+        table.copy(java.util.Map.of("parquet.block.size", "4096", "parquet.page.size", "1024"));
+    if (multipleFiles) {
+      commit(writerTable, 1, java.util.Arrays.copyOfRange(data, 0, 3072));
+      commit(writerTable, 2, java.util.Arrays.copyOfRange(data, 3072, data.length));
+    } else {
+      commit(writerTable, 1, data);
+    }
     var read =
         table
             .newReadBuilder()
@@ -511,6 +519,7 @@ class PaimonAlignedCheckpointHandoffTest {
             .withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 2048L));
     var splits = read.newScan().plan().splits();
     assertEquals(1, splits.size());
+    assertEquals(multipleFiles ? 2 : 1, ((DataSplit) splits.get(0)).dataFiles().size());
     var stock = new ArrayList<Long>();
     try (var rows = read.newRead().createReader(splits.get(0))) {
       rows.forEachRemaining(row -> stock.add(row.getLong(0)));
@@ -522,7 +531,10 @@ class PaimonAlignedCheckpointHandoffTest {
     var split = new FileStoreSourceSplit("pruned", splits.get(0), offset);
     var restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(split));
     var actual = new ArrayList<Long>();
+    var nativeRows = new SimpleCounter();
+    var releasedRows = new SimpleCounter();
     try (var reader = new NativePaimonSplitReader(table, read, read.newRead(), 256, -1)) {
+      reader.withExecutionCounters(nativeRows, releasedRows);
       reader.handleSplitsChanges(new SplitsAddition<>(List.of(restored)));
       while (true) {
         var records = reader.fetch();
@@ -543,29 +555,58 @@ class PaimonAlignedCheckpointHandoffTest {
     }
     assertEquals(stock.size() - offset, actual.size());
     assertEquals(stock.subList(offset, stock.size()), actual);
+    assertEquals(actual.size(), nativeRows.getCount());
+    assertEquals(0, releasedRows.getCount());
 
     batch.executeSql(
         "CREATE TABLE output_rows(id BIGINT,v BIGINT) WITH ('bucket'='-1','write-only'='true')");
     var query = "INSERT INTO output_rows SELECT id,id FROM input_rows WHERE id >= 2048";
-    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+    var output = table("output_rows");
+    var expected =
+        java.util.stream.LongStream.range(2048, data.length)
+            .mapToObj(id -> id + ":" + id)
+            .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+    Collections.sort(expected);
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    try (var fixture =
+        new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
+      var released = fixture.submit(query, this::openCatalog, null, false);
+      var graph = fixture.vertices(released);
+      await(released, output, expected);
+      var checkpoint = fixture.checkpoint(released);
+      fixture.cancelAndWait(released);
+
+      commit(
+          writerTable,
+          multipleFiles ? 3 : 2,
+          GenericRow.of(42L, BinaryString.fromString("filtered")),
+          GenericRow.of(5000L, BinaryString.fromString("kept")));
+      expected.add("5000:5000");
+      Collections.sort(expected);
       var job =
           fixture.submit(
               query,
               tables -> {
                 openCatalog(tables);
                 var explain = tables.explainSql(query);
-                assertTrue(
+                assertFalse(
                     explain.contains(
                         "Paimon uses the released split decoder for predicate-pruned checkpoint"
                             + " offsets"),
                     explain);
               },
-              null,
+              checkpoint,
               true,
               "NativePaimonSource",
               "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(job));
+      await(job, output, expected);
+      assertTrue(sourceMetric(metrics, job, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, job, "paimonSourceFallbackRows"));
       fixture.checkpoint(job);
       fixture.cancelAndWait(job);
+    } finally {
+      metrics.close();
     }
   }
 

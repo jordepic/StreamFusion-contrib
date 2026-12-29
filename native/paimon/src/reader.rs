@@ -11,7 +11,9 @@ use paimon::spec::{
     BigIntType, BinaryRow, DataField, DataFileMeta, DataType, TableSchema, VarCharType,
     ROW_KIND_FIELD_ID, ROW_KIND_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID, SEQUENCE_NUMBER_FIELD_NAME,
 };
-use paimon::table::{ArrowRecordBatchStream, AuditLogRead, DataSplit, DeletionFile, Table};
+use paimon::table::{
+    ArrowRecordBatchStream, AuditLogRead, DataSplit, DeletionFile, RowRange, Table,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -30,6 +32,7 @@ pub(crate) struct Task {
     raw: bool,
     files: Vec<File>,
     deletion_files: Option<Vec<Option<DeletionFile>>>,
+    row_ranges: Option<Vec<[i64; 2]>>,
     physical: Option<Physical>,
     #[serde(default)]
     audit_log: bool,
@@ -265,6 +268,14 @@ impl Reader {
                 .with_raw_convertible(task.raw);
             if let Some(files) = task.deletion_files {
                 split = split.with_data_deletion_files(files);
+            }
+            if let Some(ranges) = task.row_ranges {
+                split = split.with_row_ranges(
+                    ranges
+                        .into_iter()
+                        .map(|[first, last]| RowRange::new(first, last))
+                        .collect(),
+                );
             }
             let split = split.build().expect("Paimon data split");
             let mut builder = table.new_read_builder();
