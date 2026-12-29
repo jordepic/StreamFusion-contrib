@@ -365,7 +365,11 @@ final class PaimonVersion {
   }
 
   static NativePaimonSplitReader.ChainInput resolveChainSplit(
-      FileStoreTable table, Split split, boolean keyFiltersOnly) {
+      FileStoreTable table,
+      Split split,
+      boolean unfiltered,
+      PaimonFileSelection selection,
+      int batchRows) {
     return null;
   }
 

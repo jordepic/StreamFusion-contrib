@@ -8,6 +8,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -47,6 +48,7 @@ import org.apache.paimon.io.SimpleStatsProducer;
 import org.apache.paimon.io.SingleFileWriter;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.memory.MemoryPoolFactory;
+import org.apache.paimon.mergetree.SortedRun;
 import org.apache.paimon.mergetree.compact.IntervalPartition;
 import org.apache.paimon.mergetree.compact.aggregate.FieldAggregator;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
@@ -413,7 +415,12 @@ final class PaimonVersion {
   }
 
   static NativePaimonSplitReader.ChainInput resolveChainSplit(
-      FileStoreTable table, Split split, boolean keyFiltersOnly) {
+      FileStoreTable table,
+      Split split,
+      boolean unfiltered,
+      PaimonFileSelection selection,
+      int batchRows)
+      throws IOException {
     var chainTable = (ChainTableFileStoreTable) table;
     var branches = (ChainGroupReadTable) chainTable.other();
     var delta = branches.other();
@@ -498,53 +505,124 @@ final class PaimonVersion {
               ? file
               : file.newExternalPath(new Path(bucket, file.fileName()).toString()));
     }
-    var decoderSchemas = colliding ? new HashMap<>(storedSchemas) : storedSchemas;
-    if (colliding && !bindChainFormatCache(delta, files, decoderSchemas, keyFiltersOnly))
-      return null;
-
-    var fileSerializer = new DataFileMetaSerializer();
-    var layouts = new HashMap<Long, TableSchema>();
-    var aliases = new HashMap<TableSchema, Long>();
-    for (int index = 0; index < files.size(); index++) {
-      var image = files.get(index);
-      var physicalSchema = decoderSchemas.get(image.fileName());
-      // Reuse the delta ID only when the physical layout is identical. Otherwise
-      // reserve an ID in the decoder image and keep the resolved branch schema.
-      long schemaId = delta.schema().id();
-      if (!sameChainSchema(physicalSchema, delta.schema())) {
-        schemaId =
-            aliases.computeIfAbsent(
-                physicalSchema,
-                physical -> registerChainSchema(layouts, delta.schema().id(), physical));
-      }
-      if (image.schemaId() != schemaId) {
-        var meta = (GenericRow) fileSerializer.toRow(image);
-        meta.setField(DataFileMeta.SCHEMA.getFieldIndex(DataFileMeta.SCHEMA_ID), schemaId);
-        files.set(index, fileSerializer.fromRow(meta));
-      }
+    if (colliding && supplemental != null) {
+      // Open the released supplemental reader before probing files for a cache seed.
+      return new NativePaimonSplitReader.ChainInput(
+          supplemental,
+          retryMain,
+          () ->
+              bindChainInput(
+                  delta,
+                  chain,
+                  files,
+                  storedSchemas,
+                  true,
+                  unfiltered,
+                  selection,
+                  batchRows,
+                  null,
+                  null));
     }
+    return bindChainInput(
+        delta,
+        chain,
+        files,
+        storedSchemas,
+        colliding,
+        unfiltered,
+        selection,
+        batchRows,
+        supplemental,
+        retryMain);
+  }
+
+  private static NativePaimonSplitReader.ChainInput bindChainInput(
+      FileStoreTable delta,
+      ChainSplit chain,
+      List<DataFileMeta> files,
+      Map<String, TableSchema> storedSchemas,
+      boolean colliding,
+      boolean unfiltered,
+      PaimonFileSelection selection,
+      int batchRows,
+      Split supplemental,
+      Split retryMain)
+      throws IOException {
+    var deletionFiles = chain.deletionFiles().orElse(null);
+    var decoderSchemas = colliding ? new HashMap<>(storedSchemas) : storedSchemas;
+    if (colliding
+        && !bindChainFormatCache(
+            delta,
+            chain.logicalPartition(),
+            files,
+            deletionFiles,
+            decoderSchemas,
+            unfiltered,
+            selection,
+            batchRows)) return null;
+
     boolean selectWinners = !chainDeletionRangesAreDisjoint(delta, files, deletionFiles);
     if (!selectWinners
         && delta.coreOptions().mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE) {
       var sections = new IntervalPartition(files, keyComparator(delta)).partition();
       selectWinners = sections.stream().anyMatch(PaimonReadPreflight::overlappingSequences);
     }
+    var image =
+        chainSplitImage(
+            delta,
+            chain.logicalPartition(),
+            files,
+            deletionFiles,
+            decoderSchemas,
+            colliding ? storedSchemas : Map.of());
+    return new NativePaimonSplitReader.ChainInput(
+        delta, image, true, selectWinners, supplemental, retryMain);
+  }
+
+  private static DataSplit chainSplitImage(
+      FileStoreTable table,
+      BinaryRow partition,
+      List<DataFileMeta> files,
+      List<DeletionFile> deletionFiles,
+      Map<String, TableSchema> decoderSchemas,
+      Map<String, TableSchema> storedSchemas) {
+    var fileSerializer = new DataFileMetaSerializer();
+    var layouts = new HashMap<Long, TableSchema>();
+    var aliases = new HashMap<TableSchema, Long>();
+    var images = new ArrayList<DataFileMeta>(files.size());
+    for (var image : files) {
+      var physicalSchema = decoderSchemas.get(image.fileName());
+      // Reuse the delta ID only when the physical layout is identical. Otherwise
+      // reserve an ID in the decoder image and keep the resolved branch schema.
+      long schemaId = table.schema().id();
+      if (!sameChainSchema(physicalSchema, table.schema())) {
+        schemaId =
+            aliases.computeIfAbsent(
+                physicalSchema,
+                physical -> registerChainSchema(layouts, table.schema().id(), physical));
+      }
+      if (image.schemaId() != schemaId) {
+        var meta = (GenericRow) fileSerializer.toRow(image);
+        meta.setField(DataFileMeta.SCHEMA.getFieldIndex(DataFileMeta.SCHEMA_ID), schemaId);
+        image = fileSerializer.fromRow(meta);
+      }
+      images.add(image);
+    }
     // This image is local to decoding. Serialized split offsets still refer to the ChainSplit.
     var splitImage =
         DataSplit.builder()
             .withSnapshot(1)
-            .withPartition(chain.logicalPartition())
+            .withPartition(partition)
             .withBucket(0)
-            .withBucketPath(delta.location().toString())
-            .withDataFiles(files)
+            .withBucketPath(table.location().toString())
+            .withDataFiles(images)
             .isStreaming(false)
             .rawConvertible(false);
     if (deletionFiles != null) splitImage.withDataDeletionFiles(deletionFiles);
     var image = splitImage.build();
-    if (colliding || !layouts.isEmpty())
-      image = new SchemaDataSplit(image, layouts, colliding ? storedSchemas : Map.of());
-    return new NativePaimonSplitReader.ChainInput(
-        delta, image, true, selectWinners, supplemental, retryMain);
+    return layouts.isEmpty() && storedSchemas.isEmpty()
+        ? image
+        : new SchemaDataSplit(image, layouts, storedSchemas);
   }
 
   private static String chainFormatKey(DataFileMeta file) {
@@ -553,13 +631,19 @@ final class PaimonVersion {
 
   private static boolean bindChainFormatCache(
       FileStoreTable table,
+      BinaryRow partition,
       List<DataFileMeta> files,
+      List<DeletionFile> deletionFiles,
       Map<String, TableSchema> schemas,
-      boolean keyFiltersOnly) {
+      boolean unfiltered,
+      PaimonFileSelection selection,
+      int batchRows)
+      throws IOException {
     var options = table.coreOptions();
     if (options.sortEngine() != CoreOptions.SortEngine.LOSER_TREE) return false;
     var overlappedCache = new HashMap<String, TableSchema>();
     var disjointCache = new HashMap<String, TableSchema>();
+    boolean keyFiltersOnly = unfiltered || selection != null && selection.hasOnlyKeyFilters();
     long asyncThreshold = options.fileReaderAsyncThreshold().getBytes();
     for (var section : new IntervalPartition(files, keyComparator(table)).partition()) {
       if (section.size() > options.sortSpillThreshold()) return false;
@@ -573,20 +657,34 @@ final class PaimonVersion {
           cache.putIfAbsent(chainFormatKey(file), schemas.get(file.fileName()));
       }
       var seeds = new HashMap<String, TableSchema>();
+      var ambiguous = new HashSet<String>();
       for (var run : section) {
         var seen = new HashSet<String>();
         for (var file : run.files()) {
           if (!cachesChainFormat(file, asyncThreshold)) continue;
           var key = chainFormatKey(file);
           if (cache.containsKey(key) || !seen.add(key)) continue;
-          // Lazy runs may advance in data-dependent order. Proceed when each
-          // possible first open would seed the same mapping.
           var stored = schemas.get(file.fileName());
           var previous = seeds.putIfAbsent(key, stored);
-          if (previous != null && !sameChainSchema(previous, stored)) return false;
+          if (previous != null && !sameChainSchema(previous, stored)) ambiguous.add(key);
         }
       }
+      for (String key : ambiguous) seeds.remove(key);
       cache.putAll(seeds);
+      if (!ambiguous.isEmpty()
+          && !traceChainFormatCache(
+              table,
+              partition,
+              files,
+              deletionFiles,
+              section,
+              schemas,
+              cache,
+              ambiguous,
+              unfiltered,
+              selection,
+              batchRows,
+              asyncThreshold)) return false;
       for (var run : section) {
         for (var file : run.files()) {
           if (!cachesChainFormat(file, asyncThreshold)) continue;
@@ -607,6 +705,65 @@ final class PaimonVersion {
       }
     }
     return true;
+  }
+
+  private static boolean traceChainFormatCache(
+      FileStoreTable table,
+      BinaryRow partition,
+      List<DataFileMeta> files,
+      List<DeletionFile> deletionFiles,
+      List<SortedRun> section,
+      Map<String, TableSchema> physicalSchemas,
+      Map<String, TableSchema> cache,
+      Set<String> ambiguous,
+      boolean unfiltered,
+      PaimonFileSelection selection,
+      int batchRows,
+      long asyncThreshold)
+      throws IOException {
+    var sectionFiles =
+        section.stream()
+            .flatMap(run -> run.files().stream())
+            .collect(java.util.stream.Collectors.toList());
+    var sectionDeletes =
+        deletionFiles == null
+            ? null
+            : sectionFiles.stream()
+                .map(file -> deletionFiles.get(files.indexOf(file)))
+                .collect(java.util.stream.Collectors.toList());
+    var formatKeys = new HashMap<String, String>();
+    for (var file : sectionFiles)
+      if (cachesChainFormat(file, asyncThreshold))
+        formatKeys.put(file.fileName(), chainFormatKey(file));
+    try {
+      // All opened mappings project the same keys and sequence columns in an overlapping section.
+      var image =
+          chainSplitImage(
+              table, partition, sectionFiles, sectionDeletes, physicalSchemas, Map.of());
+      PaimonFileSelection.Selection ranges = null;
+      if (!unfiltered) {
+        var filters = selection == null ? null : selection.withTable(table);
+        if (filters == null) return false;
+        ranges = filters.mergedRanges(image, List.of(section), true);
+        if (ranges == null) return false;
+      }
+      return PaimonSnapshotSelection.traceChainFileOpens(
+          table,
+          image,
+          section,
+          ranges,
+          batchRows,
+          file -> {
+            var key = formatKeys.get(file.fileName());
+            if (ambiguous.remove(key)) cache.put(key, physicalSchemas.get(file.fileName()));
+          },
+          ambiguous::isEmpty);
+    } catch (IOException | RuntimeException failure) {
+      // The captured reader owns branch retry and file errors.
+      if (failure instanceof java.io.InterruptedIOException
+          || Thread.currentThread().isInterrupted()) throw failure;
+      return false;
+    }
   }
 
   private static boolean cachesChainFormat(DataFileMeta file, long asyncThreshold) {

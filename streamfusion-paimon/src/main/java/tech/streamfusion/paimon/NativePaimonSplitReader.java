@@ -254,10 +254,7 @@ public final class NativePaimonSplitReader
           var chain =
               readMode == NativePaimonSource.ReadMode.DATA
                   ? PaimonVersion.resolveChainSplit(
-                      table,
-                      split,
-                      nativePredicateRead
-                          || fileSelection != null && fileSelection.hasOnlyKeyFilters())
+                      table, split, nativePredicateRead, fileSelection, batchRows)
                   : null;
           if (chain != null) openChain(chain);
         } else {
@@ -449,6 +446,8 @@ public final class NativePaimonSplitReader
     final boolean selectWinners;
     final Split supplemental;
     final Split retryMain;
+    private final org.apache.flink.util.function.SupplierWithException<ChainInput, IOException>
+        bind;
 
     ChainInput(FileStoreTable table, DataSplit split) {
       this(table, split, false, false, null, null);
@@ -461,12 +460,31 @@ public final class NativePaimonSplitReader
         boolean selectWinners,
         Split supplemental,
         Split retryMain) {
+      this(table, split, useLogicalPartition, selectWinners, supplemental, retryMain, null);
+    }
+
+    ChainInput(
+        Split supplemental,
+        Split retryMain,
+        org.apache.flink.util.function.SupplierWithException<ChainInput, IOException> bind) {
+      this(null, null, false, false, supplemental, retryMain, bind);
+    }
+
+    private ChainInput(
+        FileStoreTable table,
+        DataSplit split,
+        boolean useLogicalPartition,
+        boolean selectWinners,
+        Split supplemental,
+        Split retryMain,
+        org.apache.flink.util.function.SupplierWithException<ChainInput, IOException> bind) {
       this.table = table;
       this.split = split;
       this.useLogicalPartition = useLogicalPartition;
       this.selectWinners = selectWinners;
       this.supplemental = supplemental;
       this.retryMain = retryMain;
+      this.bind = bind;
     }
   }
 
@@ -482,6 +500,10 @@ public final class NativePaimonSplitReader
       }
     }
     try {
+      if (chain.bind != null) {
+        chain = chain.bind.get();
+        if (chain == null) return;
+      }
       openNative(chain.table, chain.split, false, chain.selectWinners);
     } catch (IOException | RuntimeException failure) {
       if (rows == null

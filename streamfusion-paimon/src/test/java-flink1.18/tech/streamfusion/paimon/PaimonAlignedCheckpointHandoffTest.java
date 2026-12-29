@@ -1293,17 +1293,15 @@ class PaimonAlignedCheckpointHandoffTest {
     var fallbackSplit =
         Class.forName("org.apache.paimon.table.FallbackReadFileStoreTable$FallbackSplit");
     var isFallback = fallbackSplit.getMethod("isFallback");
-    var split =
-        read.newScan().plan().splits().stream()
-            .filter(
-                candidate -> {
-                  var input = PaimonVersion.resolveChainSplit(table, candidate, true);
-                  return input != null
-                      && input.supplemental != null
-                      && input.split.dataFiles().size() == 2;
-                })
-            .findFirst()
-            .orElseThrow();
+    Split split = null;
+    for (var candidate : read.newScan().plan().splits()) {
+      var input = PaimonVersion.resolveChainSplit(table, candidate, true, null, 1);
+      if (input != null && input.supplemental != null && input.split.dataFiles().size() == 2) {
+        split = candidate;
+        break;
+      }
+    }
+    assertNotNull(split);
     assertTrue((Boolean) isFallback.invoke(split));
     var stock = read.newRead();
     var stockRows = new ArrayList<String>();
@@ -1463,6 +1461,111 @@ class PaimonAlignedCheckpointHandoffTest {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource({"parquet,true", "parquet,false", "orc,true", "orc,false"})
+  void resumesChainAfterTheFirstLazyFileDeterminesTheSchema(String format, boolean snapshotFirst)
+      throws Exception {
+    var batch = createChainTable("none", format, "BIGINT");
+    for (String branch : List.of("snapshot", "delta")) {
+      batch.executeSql("ALTER TABLE `input_rows$branch_" + branch + "` SET ('write-only'='true')");
+    }
+    String a = snapshotFirst ? "snapshot" : "delta";
+    String b = snapshotFirst ? "delta" : "snapshot";
+    String partitionA = snapshotFirst ? "20261001" : "20261002";
+    String partitionB = snapshotFirst ? "20261002" : "20261001";
+    insertChainRange(batch, a, partitionA, 1, 4);
+    insertChainRange(batch, b, partitionB, 2, 6);
+    batch.executeSql(
+        "ALTER TABLE `input_rows$branch_snapshot` SET ('snapshot.num-retained.min'='3')");
+    batch.executeSql("ALTER TABLE `input_rows$branch_delta` RENAME v TO score");
+    batch.executeSql("ALTER TABLE input_rows RENAME v TO score");
+    insertChainRange(batch, a, partitionA, 5, 10);
+    insertChainRange(batch, b, partitionB, 8, 12);
+
+    var table =
+        table("input_rows").copy(java.util.Map.of("chain-table.streaming.merge-snapshot", "true"));
+    var splits = table.newReadBuilder().newStreamScan().plan().splits();
+    assertEquals(1, splits.size());
+    var split = splits.get(0);
+    @SuppressWarnings("unchecked")
+    var files =
+        (List<org.apache.paimon.io.DataFileMeta>)
+            split.getClass().getMethod("dataFiles").invoke(split);
+    var fileTable = PaimonVersion.fileSelectionTable(table);
+    var sections =
+        new org.apache.paimon.mergetree.compact.IntervalPartition(
+                files, PaimonVersion.keyComparator(fileTable))
+            .partition();
+    assertEquals(1, sections.size());
+    var runs = sections.get(0);
+    assertEquals(2, runs.size());
+    assertTrue(runs.stream().allMatch(run -> run.files().size() == 2));
+    var seedCandidates =
+        runs.stream().map(run -> run.files().get(1)).collect(java.util.stream.Collectors.toList());
+    assertEquals(seedCandidates.get(0).schemaId(), seedCandidates.get(1).schemaId());
+    assertTrue(
+        runs.stream()
+            .allMatch(run -> run.files().get(0).schemaId() != run.files().get(1).schemaId()));
+    for (boolean filtered : List.of(false, true)) {
+      var read = table.newReadBuilder().withProjection(new int[] {0, 2});
+      if (filtered) read.withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 7L));
+      var stockRows = new ArrayList<String>();
+      try (var reader = read.newRead().createReader(split)) {
+        reader.forEachRemaining(
+            row ->
+                stockRows.add(row.getLong(0) + ":" + (row.isNullAt(1) ? "null" : row.getLong(1))));
+      }
+      assertTrue(stockRows.contains(filtered ? "12:120" : "12:null"), stockRows.toString());
+      if (!filtered) {
+        assertTrue(stockRows.contains("5:50"), stockRows.toString());
+      }
+      assertNativeSplitSuffix(table, read, split, 1, stockRows);
+    }
+    if (snapshotFirst) {
+      var retryTable = table.copy(java.util.Map.of("scan.fallback-branch.read-fail-fast", "false"));
+      var boundedRead = retryTable.newReadBuilder().withProjection(new int[] {0, 2});
+      boolean checked = false;
+      for (var candidate : boundedRead.newScan().plan().splits()) {
+        var input = PaimonVersion.resolveChainSplit(retryTable, candidate, true, null, 256);
+        if (input != null && input.supplemental != null && input.split == null) {
+          var stockRows = new ArrayList<String>();
+          try (var reader = boundedRead.newRead().createReader(candidate)) {
+            reader.forEachRemaining(
+                row ->
+                    stockRows.add(
+                        row.getLong(0) + ":" + (row.isNullAt(1) ? "null" : row.getLong(1))));
+          }
+          assertNativeSplitSuffix(retryTable, boundedRead, candidate, 1, stockRows);
+          checked = true;
+        }
+      }
+      assertTrue(checked, "the released branch open must precede cache resolution");
+    }
+  }
+
+  private static void insertChainRange(
+      TableEnvironment batch, String branch, String partition, long first, long last)
+      throws Exception {
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_"
+                + branch
+                + "` VALUES ("
+                + first
+                + ",1,"
+                + first * 10
+                + ",'"
+                + partition
+                + "'),("
+                + last
+                + ",1,"
+                + last * 10
+                + ",'"
+                + partition
+                + "')")
+        .await();
+  }
+
   @Test
   void chainCacheKeepsPhysicalOrcStatisticsWhenTheDecoderMatchesTheCurrentSchema()
       throws Exception {
@@ -1494,7 +1597,7 @@ class PaimonAlignedCheckpointHandoffTest {
     var splits = read.newStreamScan().plan().splits();
     assertEquals(1, splits.size());
     var split = splits.get(0);
-    var resolved = PaimonVersion.resolveChainSplit(table, split, true);
+    var resolved = PaimonVersion.resolveChainSplit(table, split, true, null, 1);
     assertNotNull(resolved);
     assertTrue(PaimonVersion.historicalKeyedSchemas(resolved.split).isEmpty());
     assertTrue(

@@ -196,7 +196,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
         || type.getTypeRoot() == org.apache.paimon.types.DataTypeRoot.DOUBLE;
   }
 
-  private static boolean orcTimestampOrderingRisk(DataFileMeta file, RowType keys) {
+  static boolean orcTimestampOrderingRisk(DataFileMeta file, RowType keys) {
     if (!file.fileFormat().equals("orc")) return false;
     for (int i = 0; i < keys.getFieldCount(); i++) {
       var type = keys.getTypeAt(i);

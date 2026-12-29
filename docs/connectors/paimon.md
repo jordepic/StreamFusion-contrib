@@ -2258,8 +2258,8 @@ Aligned handoff also binds Paimon 2.0 chain-table scans. Eligible starting split
 from the released snapshot and delta branches and preserve the logical partition of a chain
 merge. The native reader continues consuming filtered delta splits from the saved offset.
 Bounded scans can also decode eligible branch splits natively. When Paimon allows retrying the
-main branch, the native reader first opens the released supplemental reader. A failed open
-retries the main branch through Paimon. A successful open allows native decoding without
+main branch, the native reader opens the released supplemental reader before probing file order.
+A failed open retries the main branch through Paimon. A successful open allows native decoding without
 changing the split cursor or retrying during row reads. The native reader applies deletion vectors directly when primary key ranges are
 disjoint. For eligible deduplicate merges with overlapping tombstones or sequence ranges, it
 reads the key, row kind and sequence columns natively. Paimon's loser tree selects the winning positions, including
@@ -2271,9 +2271,12 @@ the stored field IDs to decode renamed payload columns, widen signed integer pay
 new nullable columns with NULL. Primary keys, partitions, and sequence fields must keep their
 layout. Shared layouts can also differ in schema ID. When different branches reuse an ID
 and format, the native reader follows Paimon's separate caches for overlapping and disjoint
-runs if the first cached layout can be determined from the file order. It preserves NULLs for
-payload fields missing from the cached projection. Asynchronous ORC reads resolve each file
-independently. Ambiguous cache order and incompatible physical mappings use the released reader.
+runs. If the first open depends on the rows, the reader replays Paimon's loser tree with
+native key and sequence reads and the captured file predicates. It establishes the cache
+before decoding payloads or advancing the saved split offset. It preserves NULLs for payload
+fields missing from the cached projection. Asynchronous ORC reads resolve each file
+independently. Incompatible physical mappings and replays outside the native read budget
+use the released reader.
 On Paimon 1.0 and 2.0, ordinary deduplicate tables also resume from historical full or thin
 Parquet and ORC files after these payload changes. Incremental reads use the historical
 file's row kinds and the original split offset. Snapshot reads still select the latest value

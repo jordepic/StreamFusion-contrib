@@ -5,6 +5,8 @@ import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
@@ -29,6 +31,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.LongArrayList;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
 import tech.streamfusion.arrow.ArrowConversion;
+import tech.streamfusion.arrow.ArrowFileBatch;
 import tech.streamfusion.arrow.ArrowReader;
 
 /** Selects snapshot merge winners using native reads of the keys and sequence columns. */
@@ -45,6 +48,57 @@ final class PaimonSnapshotSelection {
       boolean keepDeletes,
       boolean projectSequence,
       long selectionBudget)
+      throws IOException {
+    return select(
+        table,
+        split,
+        sections,
+        stock,
+        batchRows,
+        chainTombstones,
+        keepDeletes,
+        projectSequence,
+        selectionBudget,
+        null,
+        null);
+  }
+
+  static boolean traceChainFileOpens(
+      FileStoreTable table,
+      DataSplit split,
+      List<SortedRun> section,
+      PaimonFileSelection.Selection stock,
+      int batchRows,
+      Consumer<DataFileMeta> fileOpened,
+      BooleanSupplier resolved)
+      throws IOException {
+    select(
+        table,
+        split,
+        List.of(section),
+        stock,
+        batchRows,
+        true,
+        false,
+        false,
+        0,
+        fileOpened,
+        resolved);
+    return resolved.getAsBoolean();
+  }
+
+  private static PaimonFileSelection.Selection select(
+      FileStoreTable table,
+      DataSplit split,
+      List<List<SortedRun>> sections,
+      PaimonFileSelection.Selection stock,
+      int batchRows,
+      boolean chainTombstones,
+      boolean keepDeletes,
+      boolean projectSequence,
+      long selectionBudget,
+      Consumer<DataFileMeta> fileOpened,
+      BooleanSupplier resolved)
       throws IOException {
     var options = table.coreOptions();
     if (options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE) return null;
@@ -63,6 +117,21 @@ final class PaimonSnapshotSelection {
     var type = new RowType(fields);
     var flinkType =
         (org.apache.flink.table.types.logical.RowType) LogicalTypeConversion.toLogicalType(type);
+    if (fileOpened != null) {
+      if (split.dataFiles().stream()
+          .anyMatch(
+              file -> NativePaimonSnapshotReader.orcTimestampOrderingRisk(file, new RowType(keys))))
+        return null;
+      if (!PaimonReadPreflight.withinBudget(
+          table,
+          sections,
+          ArrowFileBatch.schema(ArrowConversion.toArrowSchema(flinkType)),
+          flinkType.getFieldNames().toArray(String[]::new),
+          split.bucketPath(),
+          batchRows)) {
+        return null;
+      }
+    }
     // The projected key fields lead the row in the table's original key order.
     var keyOrder = PaimonVersion.keyComparator(table);
     var sequenceOrder =
@@ -96,7 +165,8 @@ final class PaimonSnapshotSelection {
                 stock,
                 batchRows,
                 split.bucketPath(),
-                chainTombstones));
+                chainTombstones,
+                fileOpened));
       }
       // Reuse the released comparator, including differences between versions on ties.
       try (var merge =
@@ -111,6 +181,10 @@ final class PaimonSnapshotSelection {
         for (var batch = merge.readBatch(); batch != null; batch = merge.readBatch()) {
           try {
             for (var value = batch.next(); value != null; value = batch.next()) {
+              if (resolved != null) {
+                if (resolved.getAsBoolean()) return null;
+                continue;
+              }
               if (previous != null && keyOrder.compare(previous, value.key()) >= 0) return null;
               previous = copy.toBinaryRow(value.key());
               var winner = (Cursor) value;
@@ -167,6 +241,7 @@ final class PaimonSnapshotSelection {
     private final String bucketPath;
     private final boolean chainTombstones;
     private final boolean snapshotOrdering;
+    private final Consumer<DataFileMeta> fileOpened;
     private NativePaimonFileReader fileReader;
     private VectorSchemaRoot batch;
     private ArrowReader arrow;
@@ -186,7 +261,8 @@ final class PaimonSnapshotSelection {
         PaimonFileSelection.Selection stock,
         int batchRows,
         String bucketPath,
-        boolean chainTombstones) {
+        boolean chainTombstones,
+        Consumer<DataFileMeta> fileOpened) {
       this.table = table;
       this.type = type;
       this.files = files;
@@ -195,6 +271,7 @@ final class PaimonSnapshotSelection {
       this.bucketPath = bucketPath;
       this.chainTombstones = chainTombstones;
       this.snapshotOrdering = PaimonVersion.snapshotSequenceOrdering(table.coreOptions());
+      this.fileOpened = fileOpened;
     }
 
     @Override
@@ -255,6 +332,7 @@ final class PaimonSnapshotSelection {
         position = file.offset - 1;
         range = firstRange();
         var data = file.metadata;
+        if (fileOpened != null) fileOpened.accept(data);
         // Append commits stamp the snapshot ID in the file metadata.
         appendSnapshotId =
             snapshotOrdering && data.fileSource().orElseThrow() == FileSource.APPEND
