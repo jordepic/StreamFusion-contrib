@@ -128,7 +128,9 @@ public final class NativePaimonFileWriter implements BundleFormatWriter {
   private void openEncoder(VectorSchemaRoot root) throws IOException {
     encoder =
         codec.createEncoder(
-            PaimonArrowFields.annotate(root.getSchema(), writeType),
+            PaimonArrowFields.annotate(
+                root.getSchema(),
+                rowEncoding ? PaimonVersion.checkpointEncodingType(writeType) : writeType),
             new int[0],
             keys,
             values,

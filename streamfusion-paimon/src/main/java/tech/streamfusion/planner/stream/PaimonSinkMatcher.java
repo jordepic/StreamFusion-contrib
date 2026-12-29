@@ -199,13 +199,6 @@ final class PaimonSinkMatcher {
   }
 
   static String checkpointTableFallbackReason(FileStoreTable table) {
-    if (!table.primaryKeys().isEmpty()
-        && table
-            .store()
-            .getClass()
-            .getName()
-            .equals("org.apache.paimon.privilege.PrivilegedFileStore"))
-      return "privilege-protected primary-key writes retain the stock writer";
     return tableFallbackReason(table, true);
   }
 
@@ -221,18 +214,20 @@ final class PaimonSinkMatcher {
     if (bucketMode != BucketMode.HASH_FIXED
         && bucketMode != BucketMode.BUCKET_UNAWARE
         && bucketMode != BucketMode.HASH_DYNAMIC
-        && bucketMode != BucketMode.POSTPONE_MODE) {
+        && bucketMode != BucketMode.POSTPONE_MODE
+        && !(capturedWriter && bucketMode == BucketMode.KEY_DYNAMIC)) {
       return "bucket mode " + bucketMode + " is not supported";
     }
     if (primaryKey) {
       if (!PaimonWriterLifecycle.supported()) {
         return "the released writer-cleanup lifecycle hook is unavailable";
       }
-      if (bucketMode == BucketMode.POSTPONE_MODE
+      if (!capturedWriter
+          && bucketMode == BucketMode.POSTPONE_MODE
           && !table.primaryKeys().containsAll(table.partitionKeys())) {
         return "cross-partition postpone updates are not supported";
       }
-      String reason = primaryKeyFallbackReason(table, coreOptions, options);
+      String reason = primaryKeyFallbackReason(table, coreOptions, capturedWriter);
       if (reason != null) {
         return reason;
       }
@@ -240,10 +235,10 @@ final class PaimonSinkMatcher {
     if (!PaimonCodecs.available(coreOptions.fileFormatString())) {
       return "file.format " + coreOptions.fileFormatString() + " is not supported";
     }
-    if (!options.get(CoreOptions.FILE_FORMAT_PER_LEVEL).isEmpty()) {
+    if (!capturedWriter && !options.get(CoreOptions.FILE_FORMAT_PER_LEVEL).isEmpty()) {
       return "file.format.per.level is not supported";
     }
-    if (options.get(CoreOptions.WRITE_BUFFER_FOR_APPEND)) {
+    if (!capturedWriter && options.get(CoreOptions.WRITE_BUFFER_FOR_APPEND)) {
       return "write-buffer-for-append is not supported";
     }
     if (!primaryKey
@@ -252,7 +247,7 @@ final class PaimonSinkMatcher {
                 coreOptions.spillCompressOptions().compress().toLowerCase(java.util.Locale.ROOT))) {
       return "spill-compression is not supported by the native Arrow buffer";
     }
-    if (!new FileIndexOptions(coreOptions).isEmpty()) {
+    if (!capturedWriter && !new FileIndexOptions(coreOptions).isEmpty()) {
       return "file indexes are not supported";
     }
     if (!capturedWriter && coreOptions.rowTrackingEnabled()) {
@@ -261,7 +256,7 @@ final class PaimonSinkMatcher {
     if (!capturedWriter && coreOptions.dataEvolutionEnabled()) {
       return "data evolution is not supported";
     }
-    if (!CoreOptions.blobField(table.options()).isEmpty()) {
+    if (!capturedWriter && !CoreOptions.blobField(table.options()).isEmpty()) {
       return "BLOB columns are not supported";
     }
     return null;
@@ -275,7 +270,7 @@ final class PaimonSinkMatcher {
    * deletion vectors retain Paimon's writer lifecycle.
    */
   private static String primaryKeyFallbackReason(
-      FileStoreTable table, CoreOptions coreOptions, Options options) {
+      FileStoreTable table, CoreOptions coreOptions, boolean capturedWriter) {
     String mergeFallback = PaimonMergeOptions.unsupportedReason(table);
     if (mergeFallback != null) {
       return mergeFallback;
@@ -286,15 +281,17 @@ final class PaimonSinkMatcher {
         && coreOptions.changelogProducer() != ChangelogProducer.FULL_COMPACTION) {
       return "changelog-producer " + coreOptions.changelogProducer() + " is not supported";
     }
-    if (coreOptions.changelogProducer() == ChangelogProducer.INPUT
+    if (!capturedWriter
+        && coreOptions.changelogProducer() == ChangelogProducer.INPUT
         && coreOptions.changelogFileFormat() != null
         && !coreOptions.fileFormatString().equalsIgnoreCase(coreOptions.changelogFileFormat())) {
       return "changelog-file.format " + coreOptions.changelogFileFormat() + " is not supported";
     }
-    if (coreOptions.primaryKeyVectorIndexEnabled()
-        || coreOptions.primaryKeyFullTextIndexEnabled()
-        || !coreOptions.primaryKeyBTreeIndexColumns().isEmpty()
-        || !coreOptions.primaryKeyBitmapIndexColumns().isEmpty()) {
+    if (!capturedWriter
+        && (coreOptions.primaryKeyVectorIndexEnabled()
+            || coreOptions.primaryKeyFullTextIndexEnabled()
+            || !coreOptions.primaryKeyBTreeIndexColumns().isEmpty()
+            || !coreOptions.primaryKeyBitmapIndexColumns().isEmpty())) {
       return "primary-key indexes are not supported";
     }
     return PaimonKeyValueLayout.unsupportedKeyReason(table);

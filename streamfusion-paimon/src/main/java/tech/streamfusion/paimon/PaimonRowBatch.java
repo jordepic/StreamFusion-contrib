@@ -15,12 +15,13 @@ final class PaimonRowBatch implements AutoCloseable {
   private final org.apache.arrow.memory.BufferAllocator allocator;
   private final VectorSchemaRoot root;
   private final ArrowWriter<RowData> writer;
-  private final FlinkRowData view = new FlinkRowData(null);
+  private final FlinkRowData view;
   private InternalRow currentRow;
   private int count;
 
   PaimonRowBatch(RowType type) {
     var logical = LogicalTypeConversion.toLogicalType(type);
+    view = PaimonVersion.fileRowView(type);
     allocator = NativeAllocator.SHARED.newChildAllocator("paimon-file-rows", 0, Long.MAX_VALUE);
     try {
       root = VectorSchemaRoot.create(ArrowConversion.toArrowSchema(logical), allocator);

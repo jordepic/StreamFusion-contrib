@@ -29,12 +29,14 @@ public final class NativePaimonOrcFormat extends FileFormat
   private final Map<String, String> properties = new LinkedHashMap<>();
   private final String compression;
   private final boolean legacyTimestamp;
+  private final boolean checkpointRowEncoding;
 
   public NativePaimonOrcFormat(FormatContext context) {
     super("orc");
     delegate = new OrcFileFormat(context);
     delegate.orcProperties().forEach((k, v) -> properties.put(k.toString(), v.toString()));
     compression = context.options().get(CoreOptions.FILE_COMPRESSION);
+    checkpointRowEncoding = Boolean.parseBoolean(context.options().get(CHECKPOINT_ROW_ENCODING));
     legacyTimestamp =
         context.options().get(org.apache.paimon.format.OrcOptions.ORC_TIMESTAMP_LTZ_LEGACY_TYPE);
   }
@@ -66,7 +68,9 @@ public final class NativePaimonOrcFormat extends FileFormat
 
   public String nativeWriterFallbackReason(RowType type, String compression) {
     if (!PaimonCodecs.available("orc")) return "streamfusion-orc is not installed";
-    String reason = PaimonArrowFields.unsupportedWriterTypeReason(type);
+    String reason =
+        PaimonArrowFields.unsupportedWriterTypeReason(
+            checkpointRowEncoding ? PaimonVersion.checkpointEncodingType(type) : type);
     if (reason != null) return reason;
     reason =
         OrcWriterSettings.timestampFallback(
@@ -89,13 +93,14 @@ public final class NativePaimonOrcFormat extends FileFormat
       OrcWriterSettings settings = settings(type, compression);
       if (settings.fallbackReason() != null) return stock.create(out, compression);
       return new NativePaimonFileWriter(
-          type,
-          new OrcCodec(description, legacyTimestamp, new PaimonOrcWriter()),
-          settings.keys(),
-          settings.values(),
-          out,
-          compression,
-          stock);
+              type,
+              new OrcCodec(description, legacyTimestamp, new PaimonOrcWriter()),
+              settings.keys(),
+              settings.values(),
+              out,
+              compression,
+              stock)
+          .withRowEncoding(checkpointRowEncoding);
     };
   }
 

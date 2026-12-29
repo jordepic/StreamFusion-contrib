@@ -42,18 +42,40 @@ public final class PaimonCheckpointWriter {
       return released;
     }
     String reason = tableFallback.apply(table);
-    if (reason == null) reason = NativePaimonSource.unsupportedTypeReason(table);
-    if (reason == null && PaimonVersion.hasLogSink(released)) {
-      var options = table.coreOptions();
-      var format =
-          org.apache.paimon.format.FileFormat.fromIdentifier(
-              options.fileFormatString(), options.toConfiguration());
-      if (!(format instanceof NativePaimonFileFormat)) {
-        reason = "the released log writer did not resolve the native file encoder";
-      } else {
-        reason = ((NativePaimonFileFormat) format).nativeWriterFallbackReason(table.rowType());
+    if (reason == null) reason = NativePaimonSource.checkpointUnsupportedTypeReason(table);
+    var options = table.coreOptions();
+    boolean releasedRowWriter =
+        (!table.primaryKeys().isEmpty() && isPrivilegeProtected(table))
+            || (options.bucket() == -1 && table.schema().crossPartitionUpdate())
+            || !new org.apache.paimon.fileindex.FileIndexOptions(options).isEmpty()
+            || PaimonVersion.hasPrimaryKeyIndexes(options)
+            || PaimonVersion.hasBlobColumns(table)
+            || PaimonVersion.hasVectorColumns(table)
+            || lookupDeletes(options)
+            || options.dataFileThinMode()
+            || options.toConfiguration().get(org.apache.paimon.CoreOptions.WRITE_BUFFER_FOR_APPEND)
+            || !options.fileFormatPerLevel().isEmpty();
+    boolean log = PaimonVersion.hasLogSink(released);
+    String changelogFormat = PaimonVersion.changelogFormat(options);
+    if (reason == null && (log || releasedRowWriter || changelogFormat != null)) {
+      reason = encodingFallback(table, options.fileFormatString(), options.fileCompression());
+      for (var entry : options.fileFormatPerLevel().entrySet()) {
+        if (reason != null) break;
+        String compression =
+            options
+                .fileCompressionPerLevel()
+                .getOrDefault(entry.getKey(), options.fileCompression());
+        reason = encodingFallback(table, entry.getValue(), compression);
       }
-      if (reason == null) return PaimonVersion.checkpointLogWriter(table, released);
+      if (reason == null && changelogFormat != null) {
+        String compression = PaimonVersion.changelogCompression(options);
+        if (compression == null) {
+          compression =
+              options.fileCompressionPerLevel().getOrDefault(0, options.fileCompression());
+        }
+        reason = encodingFallback(table, changelogFormat, compression);
+      }
+      if (reason == null && log) return PaimonVersion.checkpointLogWriter(table, released);
     }
     if (reason != null) {
       fallback.accept(reason);
@@ -61,6 +83,20 @@ public final class PaimonCheckpointWriter {
     }
     var original = (StoreSinkWrite.Provider) field(released, "storeSinkWriteProvider");
     var commitUser = (String) field(released, "initialCommitUser");
+    if (releasedRowWriter) {
+      // Paimon still checks permissions, builds per-file indexes and owns the checkpoint protocol.
+      var encoding =
+          table.copy(java.util.Map.of(NativePaimonFileFormat.CHECKPOINT_ROW_ENCODING, "true"));
+      if (coordinatorCommit) {
+        return PaimonVersion.checkpointCoordinatorWriter(encoding, original, commitUser, released);
+      }
+      return NativePaimonWriteOperator.checkpointFactory(
+          encoding,
+          original,
+          commitUser,
+          stateless,
+          released instanceof CoordinatedOperatorFactory);
+    }
     StoreSinkWrite.Provider writer =
         table.primaryKeys().isEmpty()
             ? NativeAppendSinkWrite.provider(original)
@@ -74,6 +110,37 @@ public final class PaimonCheckpointWriter {
       return PaimonVersion.checkpointCoordinatorWriter(table, writer, commitUser, released);
     return NativePaimonWriteOperator.checkpointFactory(
         table, writer, commitUser, stateless, released instanceof CoordinatedOperatorFactory);
+  }
+
+  private static String encodingFallback(
+      FileStoreTable table, String identifier, String compression) {
+    if (!PaimonCodecs.available(identifier)) {
+      return "the released writer uses an unsupported native file format " + identifier;
+    }
+    var format =
+        org.apache.paimon.format.FileFormat.fromIdentifier(
+            identifier, table.coreOptions().toConfiguration());
+    if (!(format instanceof NativePaimonFileFormat)) {
+      return "the released writer did not resolve the native " + identifier + " file encoder";
+    }
+    return ((NativePaimonFileFormat) format)
+        .nativeWriterFallbackReason(PaimonVersion.checkpointFileType(table), compression);
+  }
+
+  static boolean isPrivilegeProtected(FileStoreTable table) {
+    return table
+        .store()
+        .getClass()
+        .getName()
+        .equals("org.apache.paimon.privilege.PrivilegedFileStore");
+  }
+
+  static boolean lookupDeletes(org.apache.paimon.CoreOptions options) {
+    return options.mergeEngine() == org.apache.paimon.CoreOptions.MergeEngine.PARTIAL_UPDATE
+        && options.changelogProducer() == org.apache.paimon.CoreOptions.ChangelogProducer.LOOKUP
+        && options
+            .toConfiguration()
+            .get(org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE);
   }
 
   static Object field(StreamOperatorFactory<?> factory, String name) {

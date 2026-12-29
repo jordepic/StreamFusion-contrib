@@ -2185,10 +2185,14 @@ its assigned splits, and the released watermark operator supplies event-time pro
 configured. The checkpoint-aligned source uses the released enumerator's checkpoint events.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this
 includes bucket-unaware append with either a downstream committer or a JobManager coordinator.
+For primary keys that move across partitions, the handoff preserves Paimon's global bucket
+index and uses native file encoding in the released writer. Tests on Paimon 1.0 and 2.0 move
+keys between partitions after each restore and check that the old rows are removed.
 `PaimonAlignedCheckpointHandoffTest` compares the deployed graph and committed rows across a
 stock checkpoint and a subsequent StreamFusion checkpoint. It covers fixed and dynamic primary-key
 buckets, append and CDC sources, and bucket-unaware append sinks. It also checks Paimon 2.0
-postponed-bucket staging and reads the final rows after released compaction. Its watermark cases
+postponed-bucket staging, including partitioned tables whose keys omit the partition field,
+and compares the final rows after released compaction. Its watermark cases
 check a retained event-time window and CDC row kinds from a watermark-bounded tail.
 `PaimonCoordinatorCommitRecoveryTest` restores a released writer's pending committables into the
 native writer and checks recovery both before and after the checkpoint's data was committed.
@@ -2207,3 +2211,43 @@ which still owns Kafka transactions, offset committables and file commits. The K
 checks both log-only and snapshot-plus-log jobs with and without an input changelog producer.
 It compares committed upserts against stock Flink across a Flink checkpoint and a subsequent
 StreamFusion checkpoint.
+
+Aligned handoff also binds Paimon 2.0 chain-table scans. The released TableRead resolves
+branch-specific splits and schemas before Arrow batches are emitted. Checkpoint coverage seeds
+both the snapshot and delta branches, then checks the deployed vertices and committed results
+after stock and StreamFusion checkpoints.
+
+For privilege-protected primary-key tables and indexed files, the writer uses Paimon's
+released row-write lifecycle with StreamFusion file encoding. Paimon checks privileges and
+builds the indexes. The recovery cases check native Parquet footers and denial of SELECT for
+an INSERT-only destination. Indexed append and primary-key cases check that Paimon preserves
+the file's embedded index or index sidecar. On Paimon 2.0, released compaction builds BTree,
+bitmap, full-text and vector indexes from files written across the handoff. The vector reader
+and writer preserve the elements when moving between Paimon vector storage and Arrow lists.
+The recovery test checks all four index types and compares the committed values after compaction.
+Full-text and vector tables use Paimon's corresponding index modules.
+
+Thin primary-key files, buffered append writes and per-level file formats use the same
+released writer lifecycle. The source uses Paimon's reader to resolve the omitted key
+columns in thin files. Paimon 2.0 can write Parquet data files and separate ORC input
+changelogs in the same job. Recovery tests verify the committed rows and native format
+markers after both restores.
+The partial-update lookup writer uses the released merge to remove records on delete. The ORC
+fixture observes deletes and reinserts across both restores on Paimon 1.0 and 2.0.
+On Paimon 1.0, the captured reader applies sequence groups and field defaults before producing
+Arrow. A continuation test checks default values and out-of-order updates through both restores.
+
+Append BLOB tables retain Paimon's BLOB storage and resolution. The handoff emits bytes
+as Arrow. Paimon writes external BLOB payload files while StreamFusion encodes the regular
+Parquet data files. Descriptors stored inline use native Parquet or ORC encoding and the
+same serialized representation as Paimon. Recovery tests verify the exact payload bytes,
+data-file footers and the presence of the expected BLOB files.
+
+A bounded Paimon scan in a streaming job retains its consumed partition predicates.
+For a union with a continuous scan, each stock producer fuses the Arrow adapters along
+its existing edges and the downstream aggregate restores under the stock operator ID.
+
+The released bounded postpone merge-on-read operator buffers its merge input in a
+transient sorter and writes no buffer state to Flink checkpoints. A checkpoint taken
+while that buffer contains rows lacks the input needed to resume the merge. EXPLAIN
+reports this boundary. Compacted-full scans use the ordinary split reader.

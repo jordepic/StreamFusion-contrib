@@ -25,24 +25,29 @@ public final class PaimonSourceAdmission {
     if (resolved == null || !(resolved.tableSource() instanceof DataTableSource))
       return "not a Paimon data-table source";
     var source = (DataTableSource) resolved.tableSource();
-    if (resolved.isStreamingMode() != streaming || source.isUnbounded() != streaming)
+    if (resolved.isStreamingMode() != streaming
+        || (!capturedEnumerator && source.isUnbounded() != streaming))
       return "source execution mode does not match the planner";
     if (!(source.getTable() instanceof FileStoreTable)) return "not a Paimon file-store table";
     var table = (FileStoreTable) source.getTable();
     CoreOptions options = table.coreOptions();
-    String typeReason = NativePaimonSource.unsupportedTypeReason(table);
+    String typeReason =
+        capturedEnumerator
+            ? NativePaimonSource.checkpointUnsupportedTypeReason(table)
+            : NativePaimonSource.unsupportedTypeReason(table);
     if (typeReason != null) {
       return typeReason;
     }
     if (!PaimonCodecs.available(options.fileFormatString())) {
       return "file.format requires an installed native Parquet or ORC module";
     }
-    if (streaming
+    if (source.isUnbounded()
+        && !(capturedEnumerator && options.isChainTable())
         && !table.primaryKeys().isEmpty()
         && options.changelogProducer() == CoreOptions.ChangelogProducer.NONE) {
       return "primary-key tailing requires a changelog producer";
     }
-    if (streaming
+    if (source.isUnbounded()
         && !table.primaryKeys().isEmpty()
         && options.changelogFileFormat() != null
         && !PaimonCodecs.available(options.changelogFileFormat())) {
@@ -65,15 +70,21 @@ public final class PaimonSourceAdmission {
         }
       }
     }
-    for (String option :
-        Set.of(
-            "chain-table.enabled",
-            "postpone.merge-on-read",
-            "data-file.thin-mode",
-            "key-value-sequence-number.enabled")) {
-      if (Boolean.parseBoolean(table.options().getOrDefault(option, "false"))) {
-        return option + " requires the stock source";
-      }
+    if (!capturedEnumerator && options.isChainTable()) {
+      return "chain-table.enabled requires the stock source";
+    }
+    if (options.postponeMergeOnRead()
+        && table.bucketMode() == org.apache.paimon.table.BucketMode.POSTPONE_MODE
+        && options.startupMode() != CoreOptions.StartupMode.COMPACTED_FULL) {
+      return capturedEnumerator
+          ? "Paimon postpone merge-on-read does not checkpoint its bounded merge buffer"
+          : "postpone.merge-on-read requires the stock source";
+    }
+    if (!capturedEnumerator && options.dataFileThinMode()) {
+      return "data-file.thin-mode requires the stock source";
+    }
+    if (Boolean.parseBoolean(table.options().get("key-value-sequence-number.enabled"))) {
+      return "key-value-sequence-number.enabled requires the stock source";
     }
     if (!capturedEnumerator
         && Boolean.parseBoolean(
@@ -102,6 +113,11 @@ public final class PaimonSourceAdmission {
           .contains(key)) {
         continue;
       }
+      if (capturedEnumerator && key.equals("scan.bounded")) continue;
+      if (capturedEnumerator
+          && options.isChainTable()
+          && (key.equals("scan.fallback-snapshot-branch")
+              || key.equals("scan.fallback-delta-branch"))) continue;
       if (key.equals("orc.timestamp-ltz.legacy.type")
           && java.util.Set.of("true", "false").contains(table.options().get(key))) continue;
       if (key.startsWith("scan.")
@@ -118,7 +134,9 @@ public final class PaimonSourceAdmission {
       return "dedicated split generation is not supported";
     }
     for (var ability : resolved.abilitySpecs()) {
+      // The captured bounded enumerator retains Paimon's consumed partition predicates.
       if (streaming
+          && !capturedEnumerator
           && ability instanceof FilterPushDownSpec
           && !((FilterPushDownSpec) ability).isAllPredicatesRetained()) {
         return "consumed source filters require the stock source";

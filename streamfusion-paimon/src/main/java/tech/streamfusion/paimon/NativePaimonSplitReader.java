@@ -52,6 +52,7 @@ public final class NativePaimonSplitReader
   private final WatermarkExpression.Evaluator watermarkExpression;
   private final Queue<FileStoreSourceSplit> splits = new ArrayDeque<>();
   private final RowDataSerializer copy;
+  private final FlinkRowData releasedRow;
   private FileStoreSourceSplit current;
   private long position;
   private long skip;
@@ -148,6 +149,7 @@ public final class NativePaimonSplitReader
     this.nativeDecodeType = outputType;
     this.primaryKey = !table.primaryKeys().isEmpty();
     this.releasedSplitRead = PaimonVersion.requiresReleasedSplitRead(table);
+    this.releasedRow = PaimonVersion.releasedRowView(table, readType);
     this.batchRows = batchRows;
     this.rowtimeIndex = rowtimeIndex;
     this.copy = new RowDataSerializer(outputType);
@@ -184,7 +186,7 @@ public final class NativePaimonSplitReader
       position = current.recordsToSkip();
       skip = position;
       if (releasedSplitRead) {
-        // The captured Paimon TableRead applies authorization filters and masks.
+        // The captured TableRead owns authorization and chain-table branch/schema resolution.
         rows = stock.createReader(current.split());
       } else if (canDecode(current)) {
         rust =
@@ -365,7 +367,7 @@ public final class NativePaimonSplitReader
         rowBatch.releaseBatch();
         rowBatch = null;
       } else {
-        batch.add(tech.streamfusion.compat.RuntimeCompat.copyRow(copy, new FlinkRowData(row)));
+        batch.add(tech.streamfusion.compat.RuntimeCompat.copyRow(copy, releasedRow.replace(row)));
       }
     }
     return batch.isEmpty()

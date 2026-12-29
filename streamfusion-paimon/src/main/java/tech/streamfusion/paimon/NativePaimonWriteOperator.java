@@ -34,6 +34,7 @@ public final class NativePaimonWriteOperator<IN> extends TableWriteOperator<IN> 
   private final boolean stateless;
   private final boolean postpone;
   private final RowType rowType;
+  private final boolean checkpointRowEncoding;
 
   private transient org.apache.paimon.table.sink.RowKeyExtractor checkpointKeys;
 
@@ -48,6 +49,8 @@ public final class NativePaimonWriteOperator<IN> extends TableWriteOperator<IN> 
     this.stateless = stateless;
     this.postpone = table.bucketMode() == BucketMode.POSTPONE_MODE;
     this.rowType = LogicalTypeConversion.toLogicalType(table.rowType());
+    this.checkpointRowEncoding =
+        Boolean.parseBoolean(table.options().get(NativePaimonFileFormat.CHECKPOINT_ROW_ENCODING));
   }
 
   @Override
@@ -95,7 +98,6 @@ public final class NativePaimonWriteOperator<IN> extends TableWriteOperator<IN> 
           batch.root());
       return;
     }
-    if (checkpointKeys == null) checkpointKeys = table.createRowKeyExtractor();
     org.apache.paimon.data.InternalRow row;
     Integer assigned = null;
     if (input instanceof org.apache.flink.api.java.tuple.Tuple2) {
@@ -105,9 +107,15 @@ public final class NativePaimonWriteOperator<IN> extends TableWriteOperator<IN> 
     } else {
       row = (org.apache.paimon.data.InternalRow) input;
     }
+    if (checkpointRowEncoding) {
+      if (assigned == null) write.write(row);
+      else write.write(row, assigned);
+      return;
+    }
+    if (checkpointKeys == null) checkpointKeys = table.createRowKeyExtractor();
     checkpointKeys.setRecord(row);
     try {
-      var partition = checkpointKeys.partition();
+      var partition = checkpointKeys.partition().copy();
       int bucket = assigned == null ? checkpointKeys.bucket() : assigned;
       var root =
           tech.streamfusion.operator.RowDataArrowConverter.write(

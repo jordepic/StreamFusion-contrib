@@ -32,15 +32,16 @@ public final class PaimonSourceAdmission {
     CoreOptions options = table.coreOptions();
     boolean checkpointKafka =
         capturedEnumerator && "kafka".equals(table.options().get("log.system"));
-    if (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+    if (!capturedEnumerator && options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
       if (table.options().keySet().stream().anyMatch(k -> k.endsWith("sequence-group")))
         return "Paimon 1.0 partial-update sequence groups retain the stock source";
       if (options.changelogProducer() == CoreOptions.ChangelogProducer.LOOKUP
           && options.toConfiguration().get(CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE))
         return "Paimon 1.0 lookup delete-removal reads retain the stock source";
     }
-    if (table.options().keySet().stream()
-        .anyMatch(k -> k.startsWith("fields.") && k.endsWith(".default-value"))) {
+    if (!capturedEnumerator
+        && table.options().keySet().stream()
+            .anyMatch(k -> k.startsWith("fields.") && k.endsWith(".default-value"))) {
       return "Paimon 1.0 applies field defaults while reading; retain the stock source";
     }
     if (streaming && !capturedEnumerator && table.options().containsKey("scan.bounded.watermark"))
@@ -62,12 +63,12 @@ public final class PaimonSourceAdmission {
     if (streaming && !capturedEnumerator && table.options().containsKey("consumer-id")) {
       return "consumer retention requires the stock source";
     }
+    if (!capturedEnumerator && options.dataFileThinMode()) {
+      return "data-file.thin-mode requires the stock source";
+    }
     for (String option :
         Set.of(
-            "chain-table.enabled",
-            "postpone.merge-on-read",
-            "data-file.thin-mode",
-            "key-value-sequence-number.enabled")) {
+            "chain-table.enabled", "postpone.merge-on-read", "key-value-sequence-number.enabled")) {
       if (Boolean.parseBoolean(table.options().getOrDefault(option, "false"))) {
         return option + " requires the stock source";
       }

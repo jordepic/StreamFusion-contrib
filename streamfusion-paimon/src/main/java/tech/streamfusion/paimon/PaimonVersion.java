@@ -6,10 +6,13 @@ import java.util.function.Supplier;
 import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.runtime.io.disk.iomanager.IOManager;
 import org.apache.flink.streaming.api.operators.StreamOperatorFactory;
+import org.apache.flink.table.data.ArrayData;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.flink.FlinkRowData;
 import org.apache.paimon.flink.sink.StoreCompactOperator;
 import org.apache.paimon.flink.sink.StoreSinkWrite;
 import org.apache.paimon.flink.sink.StoreSinkWriteState;
@@ -38,8 +41,12 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.TableRead;
+import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarBinaryType;
+import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.LongCounter;
 import org.apache.paimon.utils.StatsCollectorFactories;
 
@@ -243,7 +250,97 @@ final class PaimonVersion {
   }
 
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
-    return table.coreOptions().queryAuthEnabled();
+    var options = table.coreOptions();
+    return options.queryAuthEnabled()
+        || options.isChainTable()
+        || options.dataFileThinMode()
+        || hasBlobColumns(table)
+        || hasVectorColumns(table)
+        || PaimonCheckpointWriter.isPrivilegeProtected(table);
+  }
+
+  static boolean hasBlobColumns(FileStoreTable table) {
+    return table.rowType().getFieldTypes().stream()
+        .anyMatch(org.apache.paimon.types.BlobType::isBlobFileField);
+  }
+
+  static boolean hasVectorColumns(FileStoreTable table) {
+    return table.rowType().getFieldTypes().stream().anyMatch(VectorType.class::isInstance);
+  }
+
+  static boolean hasPrimaryKeyIndexes(CoreOptions options) {
+    return options.primaryKeyVectorIndexEnabled()
+        || options.primaryKeyFullTextIndexEnabled()
+        || !options.primaryKeyBTreeIndexColumns().isEmpty()
+        || !options.primaryKeyBitmapIndexColumns().isEmpty();
+  }
+
+  static org.apache.paimon.types.RowType checkpointFileType(FileStoreTable table) {
+    return checkpointEncodingType(
+        new RowType(
+            BlobType.fieldsNotInBlobFile(
+                table.rowType(), table.coreOptions().blobDescriptorField())));
+  }
+
+  static RowType checkpointEncodingType(RowType file) {
+    return new RowType(
+        file.getFields().stream()
+            .map(
+                field -> {
+                  if (field.type() instanceof BlobType) {
+                    return field.newType(
+                        new VarBinaryType(field.type().isNullable(), VarBinaryType.MAX_LENGTH));
+                  }
+                  if (field.type() instanceof VectorType) {
+                    var vector = (VectorType) field.type();
+                    return field.newType(
+                        new ArrayType(vector.isNullable(), vector.getElementType()));
+                  }
+                  return field;
+                })
+            .collect(java.util.stream.Collectors.toList()));
+  }
+
+  static FlinkRowData fileRowView(RowType file) {
+    return rowView(file, java.util.Set.of(), false, true);
+  }
+
+  static org.apache.paimon.flink.FlinkRowData releasedRowView(
+      FileStoreTable table, org.apache.paimon.types.RowType readType) {
+    var fields = new java.util.HashSet<Integer>();
+    for (int index = 0; index < readType.getFieldCount(); index++) {
+      if (org.apache.paimon.types.BlobType.isBlobFileField(readType.getTypeAt(index))) {
+        fields.add(index);
+      }
+    }
+    return rowView(readType, fields, table.coreOptions().blobAsDescriptor(), false);
+  }
+
+  private static FlinkRowData rowView(
+      RowType type, java.util.Set<Integer> blobs, boolean asDescriptor, boolean fileEncoding) {
+    if (blobs.isEmpty()
+        && type.getFieldTypes().stream()
+            .noneMatch(field -> field instanceof BlobType || field instanceof VectorType)) {
+      return new FlinkRowData(null);
+    }
+    return new org.apache.paimon.flink.FlinkRowDataWithBlob(null, blobs, asDescriptor) {
+      @Override
+      public byte[] getBinary(int position) {
+        if (fileEncoding && type.getTypeAt(position) instanceof BlobType) {
+          return Blob.serializeBlob(row.getBlob(position));
+        }
+        return super.getBinary(position);
+      }
+
+      @Override
+      public ArrayData getArray(int position) {
+        if (type.getTypeAt(position) instanceof VectorType) {
+          // Paimon packs vectors differently from arrays in binary rows.
+          return new FlinkArrayData(row.getVector(position)) {};
+        }
+        return super.getArray(position);
+      }
+    };
   }
 
   static void addReadFileMetadata(DataFileMeta file, java.util.Map<String, Object> descriptor) {

@@ -32,13 +32,17 @@ public final class NativePaimonParquetFormat extends FileFormat
   public static final String BATCH_ROW_ENCODING = "streamfusion.parquet.batch-row-encoding";
 
   private final boolean batchRowEncoding;
+  private final boolean checkpointRowEncoding;
   private final ParquetFileFormat delegate;
   private final Options parquetOptions;
   private final String fileCompression;
 
   public NativePaimonParquetFormat(FormatContext context) {
     super(NativePaimonParquetFormatFactory.IDENTIFIER);
-    this.batchRowEncoding = Boolean.parseBoolean(context.options().get(BATCH_ROW_ENCODING));
+    this.checkpointRowEncoding =
+        Boolean.parseBoolean(context.options().get(CHECKPOINT_ROW_ENCODING));
+    this.batchRowEncoding =
+        Boolean.parseBoolean(context.options().get(BATCH_ROW_ENCODING)) || checkpointRowEncoding;
     this.delegate = new ParquetFileFormat(context);
     this.parquetOptions = parquetOptions(context);
     this.fileCompression = context.options().get(CoreOptions.FILE_COMPRESSION);
@@ -72,18 +76,22 @@ public final class NativePaimonParquetFormat extends FileFormat
   @Nullable
   public String nativeWriterFallbackReason(RowType type, String compression) {
     if (!PaimonCodecs.available("parquet")) return "streamfusion-parquet is not installed";
-    String unsupportedType = PaimonArrowFields.unsupportedWriterTypeReason(type);
+    String unsupportedType = typeFallback(type);
     if (unsupportedType != null) {
       return unsupportedType;
     }
     return PaimonParquetSettings.translate(parquetOptions, compression).fallbackReason();
   }
 
+  private String typeFallback(RowType type) {
+    return PaimonArrowFields.unsupportedWriterTypeReason(
+        checkpointRowEncoding ? PaimonVersion.checkpointEncodingType(type) : type);
+  }
+
   @Override
   public FormatWriterFactory createWriterFactory(RowType type) {
     FormatWriterFactory stock = delegate.createWriterFactory(type);
-    if (!(stock instanceof ParquetWriterFactory)
-        || PaimonArrowFields.unsupportedWriterTypeReason(type) != null) {
+    if (!(stock instanceof ParquetWriterFactory) || typeFallback(type) != null) {
       return stock;
     }
     return new NativePaimonParquetWriterFactory(type, parquetOptions, stock, batchRowEncoding);

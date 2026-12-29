@@ -203,33 +203,33 @@ final class PaimonSinkMatcher {
   }
 
   static String checkpointTableFallbackReason(FileStoreTable table) {
-    if (!table.primaryKeys().isEmpty()
-        && table
-            .store()
-            .getClass()
-            .getName()
-            .equals("org.apache.paimon.privilege.PrivilegedFileStore"))
-      return "privilege-protected primary-key writes retain the stock writer";
-    if (table.primaryKeys().isEmpty() && !PaimonAppendSequence.supported())
+    if (table.primaryKeys().isEmpty()
+        && new FileIndexOptions(table.coreOptions()).isEmpty()
+        && !PaimonAppendSequence.supported())
       return "the released append bundle sequence contract is unavailable";
-    return tableFallbackReason(table);
+    return tableFallbackReason(table, true);
   }
 
   private static String tableFallbackReason(FileStoreTable table) {
+    return tableFallbackReason(table, false);
+  }
+
+  private static String tableFallbackReason(FileStoreTable table, boolean capturedWriter) {
     boolean primaryKey = !table.primaryKeys().isEmpty();
     CoreOptions coreOptions = table.coreOptions();
     Options options = coreOptions.toConfiguration();
     BucketMode bucketMode = table.bucketMode();
     if (bucketMode != BucketMode.HASH_FIXED
         && bucketMode != BucketMode.BUCKET_UNAWARE
-        && bucketMode != BucketMode.HASH_DYNAMIC) {
+        && bucketMode != BucketMode.HASH_DYNAMIC
+        && !(capturedWriter && bucketMode == BucketMode.CROSS_PARTITION)) {
       return "bucket mode " + bucketMode + " is not supported";
     }
     if (primaryKey) {
       if (!PaimonWriterLifecycle.supported()) {
         return "the released writer-cleanup lifecycle hook is unavailable";
       }
-      String reason = primaryKeyFallbackReason(table, coreOptions, options);
+      String reason = primaryKeyFallbackReason(table, coreOptions, options, capturedWriter);
       if (reason != null) {
         return reason;
       }
@@ -237,10 +237,10 @@ final class PaimonSinkMatcher {
     if (!PaimonCodecs.available(coreOptions.fileFormatString())) {
       return "file.format " + coreOptions.fileFormatString() + " is not supported";
     }
-    if (!options.get(CoreOptions.FILE_FORMAT_PER_LEVEL).isEmpty()) {
+    if (!capturedWriter && !options.get(CoreOptions.FILE_FORMAT_PER_LEVEL).isEmpty()) {
       return "file.format.per.level is not supported";
     }
-    if (options.get(CoreOptions.WRITE_BUFFER_FOR_APPEND)) {
+    if (!capturedWriter && options.get(CoreOptions.WRITE_BUFFER_FOR_APPEND)) {
       return "write-buffer-for-append is not supported";
     }
     if (!primaryKey
@@ -249,7 +249,7 @@ final class PaimonSinkMatcher {
                 coreOptions.spillCompressOptions().compress().toLowerCase(java.util.Locale.ROOT))) {
       return "spill-compression is not supported by the native Arrow buffer";
     }
-    if (!new FileIndexOptions(coreOptions).isEmpty()) {
+    if (!capturedWriter && !new FileIndexOptions(coreOptions).isEmpty()) {
       return "file indexes are not supported";
     }
     return null;
@@ -263,8 +263,9 @@ final class PaimonSinkMatcher {
    * deletion vectors retain Paimon's writer lifecycle.
    */
   private static String primaryKeyFallbackReason(
-      FileStoreTable table, CoreOptions coreOptions, Options options) {
-    if (coreOptions.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
+      FileStoreTable table, CoreOptions coreOptions, Options options, boolean capturedWriter) {
+    if (!capturedWriter
+        && coreOptions.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
         && coreOptions.changelogProducer() == ChangelogProducer.LOOKUP
         && options.get(CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE))
       return "Paimon 1.0 lookup delete-removal writes retain the stock writer";

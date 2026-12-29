@@ -248,7 +248,47 @@ final class PaimonVersion {
   }
 
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
+    var options = table.coreOptions();
+    return options.dataFileThinMode()
+        || PaimonCheckpointWriter.lookupDeletes(options)
+        || table.options().keySet().stream()
+            .anyMatch(
+                k ->
+                    k.startsWith("fields.")
+                        && (k.endsWith(".default-value")
+                            || (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
+                                && k.endsWith(".sequence-group"))))
+        || PaimonCheckpointWriter.isPrivilegeProtected(table);
+  }
+
+  static boolean hasBlobColumns(FileStoreTable table) {
     return false;
+  }
+
+  static boolean hasVectorColumns(FileStoreTable table) {
+    return false;
+  }
+
+  static org.apache.paimon.types.RowType checkpointFileType(FileStoreTable table) {
+    return table.rowType();
+  }
+
+  static boolean hasPrimaryKeyIndexes(CoreOptions options) {
+    return false;
+  }
+
+  static org.apache.paimon.types.RowType checkpointEncodingType(
+      org.apache.paimon.types.RowType file) {
+    return file;
+  }
+
+  static org.apache.paimon.flink.FlinkRowData fileRowView(org.apache.paimon.types.RowType file) {
+    return new org.apache.paimon.flink.FlinkRowData(null);
+  }
+
+  static org.apache.paimon.flink.FlinkRowData releasedRowView(
+      FileStoreTable table, org.apache.paimon.types.RowType readType) {
+    return new org.apache.paimon.flink.FlinkRowData(null);
   }
 
   static void addReadFileMetadata(DataFileMeta file, java.util.Map<String, Object> descriptor) {}

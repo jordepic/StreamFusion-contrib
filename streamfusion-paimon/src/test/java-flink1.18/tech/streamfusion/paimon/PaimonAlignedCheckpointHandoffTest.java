@@ -27,6 +27,711 @@ import tech.streamfusion.CheckpointHandoffFixture;
 class PaimonAlignedCheckpointHandoffTest {
   @TempDir Path directory;
 
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"input", "none"})
+  @Timeout(150)
+  void chainTableContinuesFromSnapshotToDeltaAcrossHandoffs(String changelog) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
+            .anyMatch(field -> field.getName().equals("CHAIN_TABLE_ENABLED")));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,seq BIGINT,v BIGINT,ds STRING NOT NULL,"
+            + "PRIMARY KEY(ds,k) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+            + "'chain-table.enabled'='true','sequence.field'='seq','bucket-key'='k','bucket'='1',"
+            + "'partition.timestamp-pattern'='$ds','partition.timestamp-formatter'='yyyyMMdd',"
+            + "'continuous.discovery-interval'='100 ms','changelog-producer'='"
+            + changelog
+            + "')");
+    batch.executeSql("CALL sys.create_branch('default.input_rows','snapshot')").await();
+    batch.executeSql("CALL sys.create_branch('default.input_rows','delta')").await();
+    for (String name :
+        List.of("input_rows", "input_rows$branch_snapshot", "input_rows$branch_delta")) {
+      batch.executeSql(
+          "ALTER TABLE `"
+              + name
+              + "` SET ('scan.fallback-snapshot-branch'='snapshot',"
+              + "'scan.fallback-delta-branch'='delta')");
+    }
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,total BIGINT,"
+            + "PRIMARY KEY(k) NOT ENFORCED) WITH ('bucket'='1','write-only'='true')");
+    batch.executeSql("INSERT INTO `input_rows$branch_snapshot` VALUES (1,1,10,'20261001')").await();
+    batch.executeSql("INSERT INTO `input_rows$branch_delta` VALUES (1,2,20,'20261002')").await();
+
+    var output = table("output_rows");
+    String query = "INSERT INTO output_rows SELECT k,SUM(v) FROM input_rows GROUP BY k";
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:30"));
+      var graph = fixture.vertices(stock);
+      var stockCheckpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      batch.executeSql("INSERT INTO `input_rows$branch_delta` VALUES (1,3,30,'20261003')").await();
+      var handoff =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              stockCheckpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of("1:60"));
+      var checkpoint = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      batch.executeSql("INSERT INTO `input_rows$branch_delta` VALUES (1,4,40,'20261004')").await();
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:100"));
+      fixture.cancelAndWait(resumed);
+    }
+  }
+
+  @Test
+  @Timeout(150)
+  void insertOnlyPrivilegeSurvivesCheckpointHandoffWithNativeEncoding() throws Exception {
+    var admin = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(admin);
+    admin.executeSql("CREATE TABLE input_rows(k BIGINT,v BIGINT) WITH ('bucket'='-1')");
+    admin.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,v BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','file.format'='parquet','write-only'='true')");
+    admin.executeSql("INSERT INTO input_rows VALUES (1,10)").await();
+    admin.executeSql("CALL sys.init_file_based_privilege('root-password')");
+    openProtectedCatalog(admin, "root", "root-password");
+    admin.executeSql("CALL sys.create_privileged_user('writer', 'writer-password')");
+    admin.executeSql(
+        "CALL sys.grant_privilege_to_user('writer', 'SELECT', 'default', 'input_rows')");
+    admin.executeSql(
+        "CALL sys.grant_privilege_to_user('writer', 'INSERT', 'default', 'output_rows')");
+    java.util.function.Consumer<TableEnvironment> writer =
+        tables -> openProtectedCatalog(tables, "writer", "writer-password");
+    var output = table("output_rows");
+    String query = "INSERT INTO output_rows SELECT k,v+1 FROM input_rows";
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, writer::accept, null, false);
+      await(stock, output, List.of("1:11"));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      admin.executeSql("INSERT INTO input_rows VALUES (2,20)").await();
+      var handoff =
+          fixture.submit(
+              query,
+              writer::accept,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of("1:11", "2:21"));
+      var resumedCheckpoint = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      admin.executeSql("INSERT INTO input_rows VALUES (3,30)").await();
+      var resumed =
+          fixture.submit(
+              query,
+              writer::accept,
+              resumedCheckpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:11", "2:21", "3:31"));
+      fixture.cancelAndWait(resumed);
+    }
+
+    var restricted =
+        TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    writer.accept(restricted);
+    org.junit.jupiter.api.Assertions.assertThrows(
+        Exception.class,
+        () -> {
+          try (var rows = restricted.executeSql("SELECT * FROM output_rows").collect()) {
+            rows.hasNext();
+          }
+        });
+    assertEquals(2L, nativeParquetFiles(output));
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(
+      strings = {
+        "append-index",
+        "key-index",
+        "thin",
+        "buffered",
+        "level-orc",
+        "changelog-orc",
+        "pk-indexes"
+      })
+  @Timeout(150)
+  void releasedWriterLayoutsSurviveCheckpointHandoff(String mode) throws Exception {
+    boolean thin = mode.equals("thin");
+    boolean leveled = mode.equals("level-orc");
+    boolean changelogOrc = mode.equals("changelog-orc");
+    boolean primaryIndexes = mode.equals("pk-indexes");
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        (!changelogOrc || paimonOptionExists("CHANGELOG_FILE_FORMAT"))
+            && (!primaryIndexes || paimonOptionExists("PK_BTREE_INDEX_COLUMNS")));
+    boolean indexed = mode.endsWith("-index");
+    boolean keyed = !mode.equals("append-index") && !mode.equals("buffered");
+    String settings;
+    switch (mode) {
+      case "thin":
+        settings = "'data-file.thin-mode'='true'";
+        break;
+      case "level-orc":
+        settings = "'file.format.per.level'='0:orc'";
+        break;
+      case "changelog-orc":
+        settings = "'changelog-producer'='input','changelog-file.format'='orc'";
+        break;
+      case "pk-indexes":
+        settings =
+            "'deletion-vectors.enabled'='true','pk-btree.index.columns'='v',"
+                + "'pk-bitmap.index.columns'='k','pk-full-text.index.columns'='note',"
+                + "'pk-vector.index.columns'='embedding',"
+                + "'fields.embedding.pk-vector.index.type'='ivf-flat',"
+                + "'fields.embedding.pk-vector.distance.metric'='l2',"
+                + "'fields.embedding.pk-vector.index.options'='{\"nlist\":\"1\"}'";
+        break;
+      case "buffered":
+        settings = "'write-buffer-for-append'='true'";
+        break;
+      default:
+        settings = "'file-index.bloom-filter.columns'='v'";
+    }
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    String indexColumns = primaryIndexes ? ",note STRING,embedding ARRAY<FLOAT>" : "";
+    String vectorOptions =
+        primaryIndexes ? ",'vector-field'='embedding','field.embedding.vector-dim'='2'" : "";
+    batch.executeSql(
+        thin
+            ? "CREATE TABLE input_rows(k BIGINT NOT NULL,v BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+                + " WITH ('bucket'='1','data-file.thin-mode'='true','changelog-producer'='input')"
+            : "CREATE TABLE input_rows(k BIGINT,v BIGINT"
+                + indexColumns
+                + ") WITH ('bucket'='-1'"
+                + vectorOptions
+                + ")");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,v BIGINT"
+            + indexColumns
+            + (keyed ? ",PRIMARY KEY(k) NOT ENFORCED" : "")
+            + ") WITH ('bucket'='"
+            + (keyed ? "1" : "-1")
+            + "','file.format'='parquet',"
+            + "'write-only'='"
+            + !primaryIndexes
+            + "',"
+            + settings
+            + vectorOptions
+            + ")");
+    writeLayoutRow(batch, 1, primaryIndexes);
+
+    var output = table("output_rows");
+    String query =
+        "INSERT INTO output_rows SELECT k,v+1"
+            + (primaryIndexes ? ",note,embedding" : "")
+            + " FROM input_rows";
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:11"));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      writeLayoutRow(batch, 2, primaryIndexes);
+      if (primaryIndexes) {
+        assertEquals(
+            List.of("1:10:item 1:1.0", "2:20:item 2:2.0"), indexedRows(table("input_rows")));
+      }
+      var handoff =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of("1:11", "2:21"));
+      if (primaryIndexes) {
+        assertEquals(List.of("1:11:item 1:1.0", "2:21:item 2:2.0"), indexedRows(output));
+      }
+      var resumedCheckpoint = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      writeLayoutRow(batch, 3, primaryIndexes);
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              resumedCheckpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:11", "2:21", "3:31"));
+      fixture.cancelAndWait(resumed);
+    }
+    long nativeFiles = leveled ? nativeOrcFiles(output) : nativeParquetFiles(output);
+    if (primaryIndexes) assertTrue(nativeFiles > 0);
+    else assertEquals(2L, nativeFiles);
+    if (changelogOrc) assertEquals(2L, nativeOrcFiles(output));
+    if (primaryIndexes) {
+      batch.executeSql("CALL sys.compact('default.output_rows')").await();
+      var indexTypes =
+          output.store().newIndexFileHandler().scanEntries().stream()
+              .map(entry -> entry.indexFile().indexType())
+              .collect(java.util.stream.Collectors.toSet());
+      assertTrue(
+          indexTypes.containsAll(List.of("btree", "bitmap", "full-text", "ivf-flat")),
+          indexTypes.toString());
+      assertEquals(
+          List.of("1:11:item 1:1.0", "2:21:item 2:2.0", "3:31:item 3:3.0"), indexedRows(output));
+    }
+    if (!indexed) return;
+    var files =
+        output.newReadBuilder().newScan().plan().splits().stream()
+            .map(org.apache.paimon.table.source.DataSplit.class::cast)
+            .flatMap(split -> split.dataFiles().stream())
+            .collect(java.util.stream.Collectors.toList());
+    assertEquals(3, files.size());
+    assertTrue(
+        files.stream()
+            .allMatch(
+                file ->
+                    (file.embeddedIndex() != null && file.embeddedIndex().length > 0)
+                        || file.extraFiles().contains(file.fileName() + ".index")),
+        files.toString());
+  }
+
+  private static boolean paimonOptionExists(String name) {
+    return java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
+        .anyMatch(field -> field.getName().equals(name));
+  }
+
+  private static void writeLayoutRow(TableEnvironment tables, int id, boolean indexed)
+      throws Exception {
+    tables
+        .executeSql(
+            "INSERT INTO input_rows VALUES ("
+                + id
+                + ","
+                + id * 10
+                + (indexed
+                    ? ",'item " + id + "',ARRAY[CAST(" + id + " AS FLOAT),CAST(0 AS FLOAT)]"
+                    : "")
+                + ")")
+        .await();
+  }
+
+  private static List<String> indexedRows(FileStoreTable table) throws Exception {
+    var read = table.newReadBuilder();
+    var values = new ArrayList<String>();
+    try (var reader = read.newRead().createReader(read.newScan().plan())) {
+      reader.forEachRemaining(
+          row ->
+              values.add(
+                  row.getLong(0)
+                      + ":"
+                      + row.getLong(1)
+                      + ":"
+                      + row.getString(2)
+                      + ":"
+                      + row.getArray(3).getFloat(0)));
+    }
+    Collections.sort(values);
+    return values;
+  }
+
+  @Test
+  @Timeout(150)
+  void sequenceGroupsAndReaderDefaultsSurviveAlignedCheckpointHandoff() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(!paimonOptionExists("BLOB_FIELD"));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,v BIGINT,seq BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','file.format'='orc','merge-engine'='partial-update',"
+            + "'fields.seq.sequence-group'='v','fields.v.default-value'='100','changelog-producer'='lookup')");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,v BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','file.format'='parquet','write-only'='true')");
+    batch.executeSql("INSERT INTO input_rows VALUES (1,10,10),(2,CAST(NULL AS BIGINT),10)").await();
+    var output = table("output_rows");
+    String query = "INSERT INTO output_rows SELECT k,v+1 FROM input_rows";
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:11", "2:101"));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      batch
+          .executeSql("INSERT INTO input_rows VALUES (1,5,5),(2,20,20),(3,CAST(NULL AS BIGINT),30)")
+          .await();
+      var handoff =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of("1:11", "2:21", "3:101"));
+      var next = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      batch.executeSql("INSERT INTO input_rows VALUES (1,50,50),(2,6,6)").await();
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              next,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:51", "2:21", "3:101"));
+      fixture.cancelAndWait(resumed);
+    }
+  }
+
+  @Test
+  @Timeout(150)
+  void lookupDeletesContinueThroughTheReleasedPartialUpdateMerge() throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    for (String name : List.of("input_rows", "output_rows")) {
+      batch.executeSql(
+          "CREATE TABLE "
+              + name
+              + "(k BIGINT NOT NULL,v BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+              + " WITH ('bucket'='1','file.format'='orc','merge-engine'='partial-update',"
+              + "'partial-update.remove-record-on-delete'='true','changelog-producer'='lookup')");
+    }
+    batch.executeSql("INSERT INTO input_rows VALUES (1,10),(2,20)").await();
+    var output = table("output_rows");
+    String query = "INSERT INTO output_rows SELECT k,v+1 FROM input_rows";
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:11", "2:21"));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      batch.executeSql("DELETE FROM input_rows WHERE k=1").await();
+      batch.executeSql("INSERT INTO input_rows VALUES (3,30)").await();
+      var handoff =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of("2:21", "3:31"));
+      var next = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      batch.executeSql("DELETE FROM input_rows WHERE k=2").await();
+      batch.executeSql("INSERT INTO input_rows VALUES (1,40)").await();
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              next,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:41", "3:31"));
+      fixture.cancelAndWait(resumed);
+    }
+    assertTrue(nativeOrcFiles(output) >= 2);
+  }
+
+  @Test
+  @Timeout(150)
+  void movingKeysKeepsTheReleasedGlobalBucketIndexAcrossCheckpoints() throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql("CREATE TABLE input_rows(k BIGINT,v BIGINT,ds STRING) WITH ('bucket'='-1')");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,v BIGINT,ds STRING,"
+            + "PRIMARY KEY(k) NOT ENFORCED) PARTITIONED BY(ds)"
+            + " WITH ('bucket'='-1','file.format'='parquet','write-only'='true')");
+    batch.executeSql("INSERT INTO input_rows VALUES (1,10,'east'),(2,20,'west')").await();
+    var output = table("output_rows");
+    String query = "INSERT INTO output_rows SELECT k,v+1,ds FROM input_rows";
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:11", "2:21"));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      batch.executeSql("INSERT INTO input_rows VALUES (1,30,'west')").await();
+      var handoff =
+          fixture.submit(query, this::openCatalog, checkpoint, true, "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of("1:31", "2:21"));
+      var next = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      batch.executeSql("INSERT INTO input_rows VALUES (1,40,'east'),(2,50,'north')").await();
+      var resumed =
+          fixture.submit(query, this::openCatalog, next, true, "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:41", "2:51"));
+      fixture.cancelAndWait(resumed);
+    }
+    assertTrue(nativeParquetFiles(output) >= 2);
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(
+      strings = {"raw", "staged-descriptor", "inline-parquet", "inline-orc"})
+  @Timeout(150)
+  void blobPayloadAndNativeDataFilesSurviveAlignedCheckpointHandoff(String mode) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
+            .anyMatch(field -> field.getName().equals("BLOB_FIELD")));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    boolean descriptors = !mode.equals("raw");
+    boolean inline = mode.startsWith("inline");
+    boolean orc = mode.equals("inline-orc");
+    for (String name : List.of("input_rows", "output_rows")) {
+      batch.executeSql(
+          "CREATE TABLE "
+              + name
+              + "(k BIGINT,picture BYTES)"
+              + " WITH ('bucket'='-1','file.format'='"
+              + (orc ? "orc" : "parquet")
+              + "','row-tracking.enabled'='true','data-evolution.enabled'='true',"
+              + (inline ? "'blob-descriptor-field'" : "'blob-field'")
+              + "='picture','write-only'='true','blob-as-descriptor'='"
+              + descriptors
+              + "')");
+    }
+    writeBlobInput(batch, 1, 10, descriptors);
+    var output = table("output_rows").copy(java.util.Map.of("blob-as-descriptor", "false"));
+    String query = "INSERT INTO output_rows SELECT k,picture FROM input_rows";
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      awaitBlobRows(stock, output, List.of("1:10"));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      writeBlobInput(batch, 2, 20, descriptors);
+      var handoff =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      awaitBlobRows(handoff, output, List.of("1:10", "2:20"));
+      var nativeCheckpoint = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      writeBlobInput(batch, 3, 30, descriptors);
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              nativeCheckpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      awaitBlobRows(resumed, output, List.of("1:10", "2:20", "3:30"));
+      fixture.cancelAndWait(resumed);
+    }
+    assertEquals(2L, orc ? nativeOrcFiles(output) : nativeParquetFiles(output));
+    try (var files = java.nio.file.Files.walk(Path.of(output.location().toUri()))) {
+      assertEquals(
+          inline ? 0L : 3L, files.filter(file -> file.toString().endsWith(".blob")).count());
+    }
+  }
+
+  private void writeBlobInput(TableEnvironment batch, int id, int value, boolean descriptors)
+      throws Exception {
+    String bytes = "X'" + String.format("%02X", value) + "'";
+    if (descriptors) {
+      var payload =
+          java.nio.file.Files.write(directory.resolve("picture-" + id), new byte[] {(byte) value});
+      bytes = "sys.path_to_descriptor('" + payload.toUri() + "')";
+    }
+    batch.executeSql("INSERT INTO input_rows VALUES (" + id + "," + bytes + ")").await();
+  }
+
+  private static void awaitBlobRows(JobClient job, FileStoreTable output, List<String> expected)
+      throws Exception {
+    var read = output.newReadBuilder();
+    var view = PaimonVersion.releasedRowView(output, read.readType());
+    var actual = new ArrayList<String>();
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    do {
+      if (job.getJobStatus().get(5, TimeUnit.SECONDS).isGloballyTerminalState())
+        job.getJobExecutionResult().get(5, TimeUnit.SECONDS);
+      actual.clear();
+      try (var rows = read.newRead().createReader(read.newScan().plan())) {
+        rows.forEachRemaining(
+            row -> actual.add(row.getLong(0) + ":" + view.replace(row).getBinary(1)[0]));
+      }
+      actual.sort(String::compareTo);
+      if (expected.equals(actual)) return;
+      Thread.sleep(100);
+    } while (System.nanoTime() < deadline);
+    assertEquals(expected, actual);
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  @Timeout(150)
+  void boundedSourceKeepsItsConsumedPartitionFilterAcrossHandoff(boolean repeatTail)
+      throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        java.util.Arrays.stream(org.apache.paimon.flink.FlinkConnectorOptions.class.getFields())
+            .anyMatch(field -> field.getName().equals("SCAN_BOUNDED")));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE history(k BIGINT,v BIGINT,ds STRING) PARTITIONED BY(ds)"
+            + " WITH ('bucket'='-1','scan.bounded'='true')");
+    batch.executeSql("CREATE TABLE tail(k BIGINT,v BIGINT) WITH ('bucket'='-1')");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,total BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','write-only'='true')");
+    batch.executeSql("INSERT INTO history VALUES (1,10,'west'),(1,1000,'east')").await();
+    batch.executeSql("INSERT INTO tail VALUES (1,20)").await();
+    String query =
+        "INSERT INTO output_rows SELECT k,SUM(v) FROM (SELECT k,v FROM history"
+            + " WHERE ds='west' UNION ALL SELECT k,v FROM tail"
+            + (repeatTail ? " UNION ALL SELECT k,v FROM tail" : "")
+            + ") GROUP BY k";
+    int tailCopies = repeatTail ? 2 : 1;
+
+    var output = table("output_rows");
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:" + (10 + tailCopies * 20)));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.latestCompletedCheckpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      batch.executeSql("INSERT INTO tail VALUES (1,30)").await();
+      var handoff =
+          fixture.submit(
+              query,
+              tables -> {
+                openCatalog(tables);
+                var plan = tables.explainSql(query);
+                var accelerated =
+                    plan.lines()
+                        .filter(line -> line.startsWith("Accelerated operators:"))
+                        .findFirst()
+                        .orElseThrow(() -> new AssertionError(plan));
+                assertEquals(
+                    2,
+                    java.util.regex.Pattern.compile("NativePaimon(?:Source|SplitReadOperator)")
+                        .matcher(accelerated)
+                        .results()
+                        .count(),
+                    plan);
+              },
+              checkpoint,
+              true,
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of("1:" + (10 + tailCopies * 50)));
+      var next = fixture.latestCompletedCheckpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      batch.executeSql("INSERT INTO tail VALUES (1,40)").await();
+      var resumed =
+          fixture.submit(query, this::openCatalog, next, true, "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:" + (10 + tailCopies * 90)));
+      fixture.cancelAndWait(resumed);
+    }
+  }
+
+  private static long nativeParquetFiles(FileStoreTable table) throws Exception {
+    long count = 0;
+    try (var files = java.nio.file.Files.walk(Path.of(table.location().toUri()))) {
+      var conf = new org.apache.hadoop.conf.Configuration();
+      for (var path :
+          files
+              .filter(file -> file.toString().endsWith(".parquet"))
+              .collect(java.util.stream.Collectors.toList())) {
+        var input =
+            org.apache.parquet.hadoop.util.HadoopInputFile.fromPath(
+                new org.apache.hadoop.fs.Path(path.toUri()), conf);
+        try (var reader = org.apache.parquet.hadoop.ParquetFileReader.open(input)) {
+          if (reader.getFooter().getFileMetaData().getCreatedBy().contains("parquet-rs")) count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  private static long nativeOrcFiles(FileStoreTable table) throws Exception {
+    long count = 0;
+    try (var files = java.nio.file.Files.walk(Path.of(table.location().toUri()))) {
+      var conf = new org.apache.hadoop.conf.Configuration();
+      for (var path :
+          files
+              .filter(file -> file.toString().endsWith(".orc"))
+              .collect(java.util.stream.Collectors.toList())) {
+        try (var reader =
+            org.apache.paimon.shade.org.apache.orc.OrcFile.createReader(
+                new org.apache.hadoop.fs.Path(path.toUri()),
+                org.apache.paimon.shade.org.apache.orc.OrcFile.readerOptions(conf))) {
+          if (reader.hasMetadataValue(tech.streamfusion.orc.OrcVectorWriter.ARROW_WRITER_METADATA))
+            count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  private void openProtectedCatalog(TableEnvironment tables, String user, String password) {
+    tables.executeSql(
+        "CREATE CATALOG privileged WITH ('type'='paimon','warehouse'='"
+            + directory.resolve("warehouse").toUri()
+            + "','user'='"
+            + user
+            + "','password'='"
+            + password
+            + "')");
+    tables.useCatalog("privileged");
+  }
+
   @Test
   void explainReportsWhyTheReleasedWriterIsKept() throws Exception {
     var environment =
@@ -109,21 +814,29 @@ class PaimonAlignedCheckpointHandoffTest {
     }
   }
 
-  @Test
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   @Timeout(150)
-  void postponeWriterContinuesReleasedStagingFiles() throws Exception {
+  void postponeWriterContinuesReleasedStagingFiles(boolean partitioned) throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(
         java.util.Arrays.stream(org.apache.paimon.table.BucketMode.values())
             .anyMatch(mode -> mode.name().equals("POSTPONE_MODE")));
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     batch.executeSql("CREATE TABLE input_rows(k BIGINT,v BIGINT) WITH ('bucket'='-1')");
-    batch.executeSql(
-        "CREATE TABLE output_rows(k BIGINT NOT NULL,v BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
-            + " WITH ('bucket'='-2','write-only'='true')");
+    String outputDefinition =
+        "(k BIGINT NOT NULL,v BIGINT,"
+            + (partitioned ? "ds STRING," : "")
+            + "PRIMARY KEY(k) NOT ENFORCED)"
+            + (partitioned ? " PARTITIONED BY(ds)" : "")
+            + " WITH ('bucket'='-2','write-only'='true','postpone.batch-write-fixed-bucket'='false')";
+    batch.executeSql("CREATE TABLE output_rows" + outputDefinition);
     batch.executeSql("INSERT INTO input_rows VALUES (1,10),(2,20)").await();
     var output = table("output_rows");
-    String query = "INSERT INTO output_rows SELECT k,v+1 FROM input_rows";
+    String query =
+        "INSERT INTO output_rows SELECT k,v+1"
+            + (partitioned ? ",CASE WHEN k=1 THEN 'east' ELSE 'west' END" : "")
+            + " FROM input_rows";
     try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
       var stock = fixture.submit(query, this::openCatalog, null, false);
       awaitStaged(stock, output, 2);
@@ -161,10 +874,18 @@ class PaimonAlignedCheckpointHandoffTest {
     batch
         .getConfig()
         .set(org.apache.flink.table.api.config.TableConfigOptions.TABLE_DML_SYNC, true);
-    batch
-        .executeSql("CALL sys.compact('default.output_rows'" + ", ''".repeat(6) + ", 'full')")
-        .await();
-    assertEquals(List.of("1:51", "2:61", "3:41"), rows(table("output_rows")));
+    String compact = ", ''".repeat(6) + ", 'full')";
+    batch.executeSql("CALL sys.compact('default.output_rows'" + compact).await();
+    if (partitioned) {
+      batch.executeSql("CREATE TABLE stock_output" + outputDefinition);
+      batch.executeSql("INSERT INTO stock_output VALUES (1,11,'east'),(2,21,'west')").await();
+      batch.executeSql("INSERT INTO stock_output VALUES (1,31,'east'),(3,41,'west')").await();
+      batch.executeSql("INSERT INTO stock_output VALUES (1,51,'east'),(2,61,'west')").await();
+      batch.executeSql("CALL sys.compact('default.stock_output'" + compact).await();
+      assertEquals(rows(table("stock_output")), rows(table("output_rows")));
+    } else {
+      assertEquals(List.of("1:51", "2:61", "3:41"), rows(table("output_rows")));
+    }
   }
 
   @ParameterizedTest
@@ -244,7 +965,7 @@ class PaimonAlignedCheckpointHandoffTest {
       if (checkpointAlign) {
         // Make the first snapshot arrive while the aligned enumerator is taking a checkpoint.
         fixture.awaitCheckpointStarted(stock);
-        batch.executeSql(seed).await();
+        commit(table("input_rows"), 1, GenericRow.of(1L, 10L), GenericRow.of(2L, 20L));
       }
       await(stock, output, List.of("1:11", second));
       var vertices = fixture.vertices(stock);
@@ -413,12 +1134,13 @@ class PaimonAlignedCheckpointHandoffTest {
     long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
     List<String> rows;
     do {
-      assertTrue(System.nanoTime() < deadline, "Paimon commits did not reach " + expected);
       if (job.getJobStatus().get(5, TimeUnit.SECONDS).isGloballyTerminalState())
         job.getJobExecutionResult().get(5, TimeUnit.SECONDS);
       rows = rows(output);
-      if (!rows.equals(expected)) Thread.sleep(100);
-    } while (!rows.equals(expected));
+      if (rows.equals(expected)) return;
+      Thread.sleep(100);
+    } while (System.nanoTime() < deadline);
+    assertEquals(expected, rows, "Paimon committed rows");
   }
 
   private static List<String> rows(FileStoreTable output) throws Exception {

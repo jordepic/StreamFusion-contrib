@@ -65,8 +65,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
         supplier = builder::newRead;
         readType = builder.readType();
       } else {
-        if (field(stock, "limit") != null || Boolean.TRUE.equals(field(stock, "blobAsDescriptor")))
-          return null;
+        if (field(stock, "limit") != null) return null;
         supplier = (SerializableSupplier<TableRead>) field(stock, "readSupplier");
         readType = (org.apache.paimon.types.RowType) field(stock, "readType");
       }

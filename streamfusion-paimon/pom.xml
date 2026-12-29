@@ -175,6 +175,19 @@
     </build>
     <profiles>
         <profile>
+            <id>flink-1.18</id>
+            <dependencies>
+                <dependency>
+                    <groupId>org.apache.paimon</groupId><artifactId>paimon-full-text</artifactId>
+                    <version>${paimon.version}</version><scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.apache.paimon</groupId><artifactId>paimon-vector</artifactId>
+                    <version>${paimon.version}</version><scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
             <id>benchmarks</id>
             <dependencies><dependency>
                 <groupId>tech.streamfusion</groupId>

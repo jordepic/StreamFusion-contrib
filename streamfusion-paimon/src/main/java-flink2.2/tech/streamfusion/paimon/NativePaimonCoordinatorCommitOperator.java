@@ -27,6 +27,7 @@ public final class NativePaimonCoordinatorCommitOperator
 
   private final int partitionArity;
   private final RowType rowType;
+  private final boolean checkpointRowEncoding;
   private final org.apache.paimon.table.sink.RowKeyExtractor checkpointKeys;
 
   NativePaimonCoordinatorCommitOperator(
@@ -38,6 +39,8 @@ public final class NativePaimonCoordinatorCommitOperator
     super(parameters, table, provider, commitUser, gateway, autoTagForSavepoint(table));
     partitionArity = table.partitionKeys().size();
     rowType = LogicalTypeConversion.toLogicalType(table.rowType());
+    checkpointRowEncoding =
+        Boolean.parseBoolean(table.options().get(NativePaimonFileFormat.CHECKPOINT_ROW_ENCODING));
     checkpointKeys = table.createRowKeyExtractor();
   }
 
@@ -53,7 +56,8 @@ public final class NativePaimonCoordinatorCommitOperator
       throws Exception {
     tech.streamfusion.operator.NativeAllocator.initializeFor(this);
     super.initializeState(context);
-    if (options.get(org.apache.paimon.flink.FlinkConnectorOptions.SINK_USE_MANAGED_MEMORY)) {
+    if (write instanceof NativeAppendSinkWrite
+        && options.get(org.apache.paimon.flink.FlinkConnectorOptions.SINK_USE_MANAGED_MEMORY)) {
       ((NativeAppendSinkWrite) write)
           .managedMemory(
               getContainingTask().getEnvironment().getMemoryManager(),
@@ -74,6 +78,10 @@ public final class NativePaimonCoordinatorCommitOperator
       return;
     }
     var row = (org.apache.paimon.data.InternalRow) input;
+    if (checkpointRowEncoding) {
+      write.write(row);
+      return;
+    }
     checkpointKeys.setRecord(row);
     try {
       var root =
