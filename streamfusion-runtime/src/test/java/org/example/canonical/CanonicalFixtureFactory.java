@@ -1,12 +1,12 @@
 package org.example.canonical;
 
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Proxy;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -1084,6 +1084,21 @@ public final class CanonicalFixtureFactory
         }
       }
     }
+  }
+
+  static int committedCount(Path directory) throws IOException {
+    return Files.isDirectory(directory) ? committedRecords(directory).size() : 0;
+  }
+
+  static void awaitCommittedCount(Path directory, int expected, java.time.Duration timeout)
+      throws Exception {
+    long deadline = System.nanoTime() + timeout.toNanos();
+    int rows;
+    while ((rows = committedCount(directory)) < expected && System.nanoTime() < deadline) {
+      Thread.sleep(10);
+    }
+    if (rows != expected)
+      throw new AssertionError("External sink committed " + rows + " rows, expected " + expected);
   }
 
   public static List<byte[]> committedRecords(Path directory) throws IOException {

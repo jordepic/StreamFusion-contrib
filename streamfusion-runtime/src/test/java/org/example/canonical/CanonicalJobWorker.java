@@ -52,6 +52,8 @@ public final class CanonicalJobWorker {
     int batchRows = Integer.parseInt(arguments[5]);
     String backend = arguments[6];
     boolean nativeCheckpoint = Files.exists(root.resolve(stage + "-native-checkpoint"));
+    boolean waitForCommit =
+        nativeCheckpoint && Files.exists(root.resolve("wait-checkpoint-commit"));
     boolean expectCommitFailure = Files.exists(root.resolve(stage + "-expect-commit-failure"));
     int restoredLimit =
         restore.equals("none")
@@ -62,6 +64,9 @@ public final class CanonicalJobWorker {
     Path rightReady = root.resolve(stage + "-right-ready");
     boolean twoInputs = Files.exists(root.resolve("right-input.csv"));
     Path witness = root.resolve(stage + "-native-witness");
+    Path committed = root.resolve("committed");
+    int committedBefore = waitForCommit ? CanonicalFixtureFactory.committedCount(committed) : 0;
+    if (waitForCommit) Files.createFile(Path.of(witness + "-count-enabled"));
     if (!nativeRun) {
       try {
         Class.forName("tech.streamfusion.Native", false, CanonicalJobWorker.class.getClassLoader());
@@ -544,6 +549,12 @@ public final class CanonicalJobWorker {
               savepoint = cluster.triggerCheckpoint(job.getJobID()).get(90, TimeUnit.SECONDS);
             }
             if (stockHeapTimers) CanonicalWorkerCompat.verifyHeapTimerCheckpoint(savepoint);
+            if (waitForCommit) {
+              // Flink completes the checkpoint before the sink publishes its committables.
+              int received = Integer.parseInt(Files.readString(Path.of(witness + "-sink-count")));
+              CanonicalFixtureFactory.awaitCommittedCount(
+                  committed, committedBefore + received, Duration.ofSeconds(30));
+            }
             if (!expectCommitFailure) job.cancel().get(30, TimeUnit.SECONDS);
           } else
             savepoint =

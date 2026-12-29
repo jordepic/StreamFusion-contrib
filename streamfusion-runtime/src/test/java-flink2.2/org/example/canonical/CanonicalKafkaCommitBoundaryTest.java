@@ -28,8 +28,7 @@ class CanonicalKafkaCommitBoundaryTest {
       var completion =
           executor.submit(
               () -> {
-                CanonicalKafkaJobWorker.awaitCommittedRows(
-                    committed, type, 1, Duration.ofSeconds(10));
+                CanonicalFixtureFactory.awaitCommittedCount(committed, 1, Duration.ofSeconds(10));
                 return null;
               });
       assertThrows(
@@ -68,7 +67,6 @@ class CanonicalKafkaCommitBoundaryTest {
     Files.write(directory.resolve("transaction-00000000000000000000"), bytes);
     assertThrows(
         AssertionError.class,
-        () ->
-            CanonicalKafkaJobWorker.awaitCommittedRows(directory, type, 1, Duration.ofSeconds(1)));
+        () -> CanonicalFixtureFactory.awaitCommittedCount(directory, 1, Duration.ofSeconds(1)));
   }
 }

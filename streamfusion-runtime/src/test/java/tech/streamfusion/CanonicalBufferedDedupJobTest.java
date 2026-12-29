@@ -74,6 +74,9 @@ class CanonicalBufferedDedupJobTest {
     var baseline = prepare("baseline", variant, mode);
     var switched = prepare("switched", variant, mode);
     runner.useStockCheckpoint(switched, nativeFirst, backend, mode);
+    if (Files.exists(switched.resolve("middle-read-stock-checkpoint"))) {
+      Files.createFile(switched.resolve("wait-checkpoint-commit"));
+    }
     int prefix =
         mode.equals("empty")
             ? 0
