@@ -19,7 +19,9 @@ import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitsChange;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
+import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.utils.LogicalTypeChecks;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.FlinkRowData;
 import org.apache.paimon.flink.LogicalTypeConversion;
@@ -148,12 +150,26 @@ public final class NativePaimonSplitReader
     this.outputType = LogicalTypeConversion.toLogicalType(readType);
     this.nativeDecodeType = outputType;
     this.primaryKey = !table.primaryKeys().isEmpty();
-    this.releasedSplitRead = PaimonVersion.requiresReleasedSplitRead(table);
+    // Paimon's Rust reader represents precision 7–9 as epoch nanoseconds in an i64.
+    // Paimon's TableRead and the Arrow timestamp components preserve the wider Flink range.
+    this.releasedSplitRead =
+        PaimonVersion.requiresReleasedSplitRead(table) || hasHighPrecisionTimestamp(outputType);
     this.releasedRow = PaimonVersion.releasedRowView(table, readType);
     this.batchRows = batchRows;
     this.rowtimeIndex = rowtimeIndex;
     this.copy = new RowDataSerializer(outputType);
     this.watermarkExpression = watermarkExpression == null ? null : watermarkExpression.open();
+  }
+
+  private static boolean hasHighPrecisionTimestamp(LogicalType type) {
+    switch (type.getTypeRoot()) {
+      case TIMESTAMP_WITHOUT_TIME_ZONE:
+      case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+        return LogicalTypeChecks.getPrecision(type) > 6;
+      default:
+        return type.getChildren().stream()
+            .anyMatch(NativePaimonSplitReader::hasHighPrecisionTimestamp);
+    }
   }
 
   NativePaimonSplitReader withMetrics(FileStoreSourceReaderMetrics metrics) {
@@ -186,7 +202,7 @@ public final class NativePaimonSplitReader
       position = current.recordsToSkip();
       skip = position;
       if (releasedSplitRead) {
-        // The captured TableRead owns authorization and chain-table branch/schema resolution.
+        // The captured TableRead owns authorization, schema resolution and wide timestamp decoding.
         rows = stock.createReader(current.split());
       } else if (canDecode(current)) {
         rust =

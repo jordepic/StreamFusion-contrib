@@ -46,7 +46,10 @@ public final class PaimonSourceAdmission {
     }
     if (streaming && !capturedEnumerator && table.options().containsKey("scan.bounded.watermark"))
       return "bounded reads retain the stock source";
-    String typeReason = NativePaimonSource.unsupportedTypeReason(table);
+    String typeReason =
+        capturedEnumerator
+            ? NativePaimonSource.checkpointUnsupportedTypeReason(table)
+            : NativePaimonSource.unsupportedTypeReason(table);
     if (typeReason != null) {
       return typeReason;
     }

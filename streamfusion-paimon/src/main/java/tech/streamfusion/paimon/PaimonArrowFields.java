@@ -173,7 +173,7 @@ final class PaimonArrowFields {
   }
 
   @Nullable
-  private static String unsupportedTypeReason(RowType type, int maxTimestampPrecision) {
+  static String unsupportedTypeReason(RowType type, int maxTimestampPrecision) {
     for (DataField field : type.getFields()) {
       String reason = unsupportedTypeReason(field.type(), maxTimestampPrecision);
       if (reason != null) {

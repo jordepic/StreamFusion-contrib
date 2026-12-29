@@ -5,14 +5,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.util.function.FunctionWithException;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
@@ -20,6 +24,8 @@ import org.apache.paimon.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import tech.streamfusion.CheckpointHandoffFixture;
@@ -325,6 +331,105 @@ class PaimonAlignedCheckpointHandoffTest {
   private static boolean paimonOptionExists(String name) {
     return java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
         .anyMatch(field -> field.getName().equals(name));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"parquet,false", "parquet,true", "orc,false", "orc,true"})
+  @ResourceLock(Resources.TIME_ZONE)
+  @Timeout(150)
+  void wideTimestampsSurviveAlignedCheckpointHandoff(String format, boolean keyed)
+      throws Exception {
+    var previous = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    try {
+      restoreWideTimestamps(format, keyed);
+    } finally {
+      TimeZone.setDefault(previous);
+    }
+  }
+
+  private void restoreWideTimestamps(String format, boolean keyed) throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    String primaryKey = keyed ? ",PRIMARY KEY(k) NOT ENFORCED" : "";
+    String bucket = keyed ? "1" : "-1";
+    String options = "'bucket'='" + bucket + "','file.format'='" + format + "'";
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,ts TIMESTAMP(9)"
+            + primaryKey
+            + ") WITH ("
+            + options
+            + (keyed ? ",'changelog-producer'='input'" : "")
+            + ")");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,ts TIMESTAMP(9)"
+            + primaryKey
+            + ") WITH ("
+            + options
+            + ",'write-only'='true')");
+    var input = table("input_rows");
+    var output = table("output_rows");
+    var first = LocalDateTime.parse("2000-01-02T03:04:05.123456789");
+    var second = LocalDateTime.parse("2263-01-02T03:04:05.987654321");
+    var third = LocalDateTime.parse("9999-12-31T23:59:59.123456001");
+    String query = "INSERT INTO output_rows SELECT k,ts FROM input_rows";
+    commit(input, 1, GenericRow.of(1L, Timestamp.fromLocalDateTime(first)));
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(
+          stock, output, List.of("1:" + first), PaimonAlignedCheckpointHandoffTest::timestampRows);
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      commit(input, 2, GenericRow.of(2L, Timestamp.fromLocalDateTime(second)));
+      var handoff =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      await(
+          handoff,
+          output,
+          List.of("1:" + first, "2:" + second),
+          PaimonAlignedCheckpointHandoffTest::timestampRows);
+      var next = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      commit(input, 3, GenericRow.of(3L, Timestamp.fromLocalDateTime(third)));
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              next,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(
+          resumed,
+          output,
+          List.of("1:" + first, "2:" + second, "3:" + third),
+          PaimonAlignedCheckpointHandoffTest::timestampRows);
+      fixture.cancelAndWait(resumed);
+    }
+    assertEquals(
+        2L, format.equals("parquet") ? nativeParquetFiles(output) : nativeOrcFiles(output));
+  }
+
+  private static List<String> timestampRows(FileStoreTable table) throws Exception {
+    var builder = table.newReadBuilder();
+    var result = new ArrayList<String>();
+    try (var reader = builder.newRead().createReader(builder.newScan().plan())) {
+      reader.forEachRemaining(
+          row -> result.add(row.getLong(0) + ":" + row.getTimestamp(1, 9).toLocalDateTime()));
+    }
+    Collections.sort(result);
+    return result;
   }
 
   private static void writeLayoutRow(TableEnvironment tables, int id, boolean indexed)
@@ -829,7 +934,8 @@ class PaimonAlignedCheckpointHandoffTest {
             + (partitioned ? "ds STRING," : "")
             + "PRIMARY KEY(k) NOT ENFORCED)"
             + (partitioned ? " PARTITIONED BY(ds)" : "")
-            + " WITH ('bucket'='-2','write-only'='true','postpone.batch-write-fixed-bucket'='false')";
+            + " WITH"
+            + " ('bucket'='-2','write-only'='true','postpone.batch-write-fixed-bucket'='false')";
     batch.executeSql("CREATE TABLE output_rows" + outputDefinition);
     batch.executeSql("INSERT INTO input_rows VALUES (1,10),(2,20)").await();
     var output = table("output_rows");
@@ -1131,12 +1237,21 @@ class PaimonAlignedCheckpointHandoffTest {
 
   private static void await(JobClient job, FileStoreTable output, List<String> expected)
       throws Exception {
+    await(job, output, expected, PaimonAlignedCheckpointHandoffTest::rows);
+  }
+
+  private static void await(
+      JobClient job,
+      FileStoreTable output,
+      List<String> expected,
+      FunctionWithException<FileStoreTable, List<String>, Exception> read)
+      throws Exception {
     long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
     List<String> rows;
     do {
       if (job.getJobStatus().get(5, TimeUnit.SECONDS).isGloballyTerminalState())
         job.getJobExecutionResult().get(5, TimeUnit.SECONDS);
-      rows = rows(output);
+      rows = read.apply(output);
       if (rows.equals(expected)) return;
       Thread.sleep(100);
     } while (System.nanoTime() < deadline);

@@ -207,7 +207,7 @@ public final class NativePaimonSource
   }
 
   public static String checkpointUnsupportedTypeReason(FileStoreTable table) {
-    return PaimonArrowFields.unsupportedTypeReason(PaimonVersion.checkpointFileType(table));
+    return PaimonArrowFields.unsupportedTypeReason(PaimonVersion.checkpointFileType(table), 9);
   }
 
   @Override

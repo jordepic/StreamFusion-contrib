@@ -2237,6 +2237,11 @@ fixture observes deletes and reinserts across both restores on Paimon 1.0 and 2.
 On Paimon 1.0, the captured reader applies sequence groups and field defaults before producing
 Arrow. A continuation test checks default values and out-of-order updates through both restores.
 
+For timestamp precision 7–9, the Arrow source uses Paimon's TableRead to preserve dates outside
+the range of an epoch-nanosecond integer. The writer uses native Parquet or ORC encoding. Append
+and primary-key recovery tests verify nanosecond fractions and dates as late as year 9999 across
+both restores.
+
 Append BLOB tables retain Paimon's BLOB storage and resolution. The handoff emits bytes
 as Arrow. Paimon writes external BLOB payload files while StreamFusion encodes the regular
 Parquet data files. Descriptors stored inline use native Parquet or ORC encoding and the
