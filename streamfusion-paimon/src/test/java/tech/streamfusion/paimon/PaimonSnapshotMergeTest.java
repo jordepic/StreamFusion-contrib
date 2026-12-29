@@ -145,9 +145,9 @@ class PaimonSnapshotMergeTest {
         "memory",
         "fan-in"
       })
-  void unverifiedSnapshotsRetainJava(String reason) throws Exception {
+  void snapshotsUseTheExpectedMergeReader(String configuration) throws Exception {
     Map<String, String> extra;
-    switch (reason) {
+    switch (configuration) {
       case "complex-sequence":
         extra = Map.of("sequence.field", "nested");
         break;
@@ -201,10 +201,22 @@ class PaimonSnapshotMergeTest {
     var read = table.newReadBuilder();
     for (var split : read.newStreamScan().plan().splits()) {
       DataSplit data = (DataSplit) split;
+      if (configuration.equals("partial-groups")) {
+        var expected = stock(read, data);
+        assertTrue(expected.size() > 3);
+        var complete = collect(table, read, data, true, 7, 0, Integer.MAX_VALUE);
+        assertTrue(complete.merged > 0);
+        assertEquals(expected, complete.rows);
+        var resumed = collect(table, read, data, true, 7, 3, Integer.MAX_VALUE);
+        assertTrue(resumed.merged > 0);
+        assertEquals(expected.subList(3, expected.size()), resumed.rows);
+        assertEquals(expected.size(), resumed.offset);
+        continue;
+      }
       assertNull(
           NativePaimonSnapshotReader.create(
               table, data, LogicalTypeConversion.toLogicalType(read.readType()), 7),
-          reason);
+          configuration);
     }
   }
 
