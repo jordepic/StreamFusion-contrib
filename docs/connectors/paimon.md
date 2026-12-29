@@ -2217,8 +2217,12 @@ use the released decoder. Eligible deduplicate data snapshots on Paimon 2.0 use 
 Parquet and ORC readers with `sequence.snapshot-ordering`. The released merge comparator
 selects rows using commit snapshot IDs for append files and stored sequences for compacted
 files. Deletion vectors are applied before selecting the winning row and counting against the
-checkpoint offset. The audit and binlog system tables and dedicated compaction use the released
-reader for this option. Partition-only predicates select whole splits.
+checkpoint offset. Audit and binlog snapshots preserve the winning row kinds and expose the
+same sequences as the released reader. Streaming audit reads apply the sequence substitution
+before advancing the split cursor. Native dedicated deduplicate compaction writes the effective
+sequence into the compacted file, including when earlier compacted files are merged a second time.
+The path requires file-source metadata and the usual native format and compaction admission checks.
+Partition-only predicates select whole splits.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this

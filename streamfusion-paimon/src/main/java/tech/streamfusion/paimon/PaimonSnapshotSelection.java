@@ -26,6 +26,7 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.LongArrayList;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
 import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.arrow.ArrowReader;
@@ -40,7 +41,10 @@ final class PaimonSnapshotSelection {
       List<List<SortedRun>> sections,
       PaimonFileSelection.Selection stock,
       int batchRows,
-      boolean chainTombstones)
+      boolean chainTombstones,
+      boolean keepDeletes,
+      boolean projectSequence,
+      long selectionBudget)
       throws IOException {
     var options = table.coreOptions();
     if (options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE) return null;
@@ -78,7 +82,9 @@ final class PaimonSnapshotSelection {
     }
 
     long rangeCount = 0;
-    long rangeBudget = options.sortSpillBufferSize() / 64;
+    // The audit projection additionally retains one sequence per selected row.
+    long rangeBudget = selectionBudget / (projectSequence ? 80 : 64);
+    var sequences = projectSequence ? new LongArrayList(256) : null;
     for (var section : sections) {
       var runs = new ArrayList<RecordReader<KeyValue>>();
       for (var run : section) {
@@ -108,8 +114,13 @@ final class PaimonSnapshotSelection {
               if (previous != null && keyOrder.compare(previous, value.key()) >= 0) return null;
               previous = copy.toBinaryRow(value.key());
               var winner = (Cursor) value;
-              if (winner.isAdd() && winner.file.keep(winner.position) && ++rangeCount > rangeBudget)
-                return null;
+              if (keepDeletes || winner.isAdd()) {
+                if (winner.file.keep(winner.position) && ++rangeCount > rangeBudget) return null;
+                if (sequences != null) {
+                  if (sequences.size() >= rangeBudget - rangeCount) return null;
+                  sequences.add(value.sequenceNumber());
+                }
+              }
             }
           } finally {
             batch.releaseBatch();
@@ -119,6 +130,7 @@ final class PaimonSnapshotSelection {
     }
     var selected = new PaimonFileSelection.Selection();
     if (stock != null) selected.orcBatchRows = stock.orcBatchRows;
+    if (sequences != null) selected.snapshotSequences = sequences.toArray();
     for (var file : inputFiles) selected.ranges.addAll(file.ranges);
     return selected;
   }

@@ -1,4 +1,6 @@
-use arrow::array::{ArrayRef, BooleanArray, Int8Array, ListArray, StringArray, UInt32Array};
+use arrow::array::{
+    ArrayRef, BooleanArray, Int64Array, Int8Array, ListArray, StringArray, UInt32Array,
+};
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::{concat_batches, filter_record_batch, take};
 use arrow::datatypes::{DataType as ArrowType, SchemaRef};
@@ -33,6 +35,7 @@ pub(crate) struct Task {
     files: Vec<File>,
     deletion_files: Option<Vec<Option<DeletionFile>>>,
     row_ranges: Option<Vec<[i64; 2]>>,
+    snapshot_sequences: Option<Vec<i64>>,
     orc_batch_rows: Option<usize>,
     physical: Option<Physical>,
     #[serde(default)]
@@ -60,6 +63,7 @@ struct File {
     max_key: Vec<u8>,
     min_sequence: i64,
     max_sequence: i64,
+    snapshot_sequence: Option<i64>,
     deletes: Option<i64>,
     first_row_id: Option<i64>,
     write_cols: Option<Vec<String>>,
@@ -111,6 +115,16 @@ pub(crate) struct Reader {
 struct Binlog {
     streaming: bool,
     pending: Option<RecordBatch>,
+}
+
+fn replace_sequence(batch: RecordBatch, sequences: Int64Array) -> RecordBatch {
+    let schema = batch.schema();
+    let index = schema
+        .index_of(SEQUENCE_NUMBER_FIELD_NAME)
+        .expect("Paimon audit sequence projection");
+    let mut columns = batch.columns().to_vec();
+    columns[index] = Arc::new(sequences);
+    RecordBatch::try_new(schema, columns).expect("Paimon audit sequence batch")
 }
 
 impl Binlog {
@@ -267,6 +281,16 @@ impl Reader {
                 "main",
             )
             .expect("Resolved Paimon table");
+            let file_sequences = task
+                .files
+                .iter()
+                .any(|file| file.snapshot_sequence.is_some())
+                .then(|| {
+                    task.files
+                        .iter()
+                        .map(|file| file.snapshot_sequence)
+                        .collect::<Vec<_>>()
+                });
             let mut files: Vec<_> = task.files.into_iter().map(File::metadata).collect();
             if !task.raw && task.row_ranges.is_some() {
                 // The merge reader uses a file's base to interpret split-relative ranges.
@@ -277,29 +301,26 @@ impl Reader {
                     offset += file.row_count;
                 }
             }
-            let mut split = DataSplit::builder()
-                .with_snapshot(task.snapshot)
-                .with_partition(
-                    BinaryRow::from_serialized_bytes(&task.partition).expect("Paimon partition"),
-                )
-                // Java append tables use -1; this reader has explicit file paths, no bucket lookup.
-                .with_bucket(task.bucket.max(0))
-                .with_bucket_path(task.bucket_path)
-                .with_data_files(files)
-                .with_streaming(task.streaming)
-                .with_raw_convertible(task.raw);
-            if let Some(files) = task.deletion_files {
-                split = split.with_data_deletion_files(files);
-            }
-            if let Some(ranges) = task.row_ranges {
-                split = split.with_row_ranges(
-                    ranges
-                        .into_iter()
-                        .map(|[first, last]| RowRange::new(first, last))
-                        .collect(),
-                );
-            }
-            let split = split.build().expect("Paimon data split");
+            let partition =
+                BinaryRow::from_serialized_bytes(&task.partition).expect("Paimon partition");
+            let data_split = |files, deletes, ranges| {
+                let mut split = DataSplit::builder()
+                    .with_snapshot(task.snapshot)
+                    .with_partition(partition.clone())
+                    // Java append tables use -1; explicit file paths need no bucket lookup.
+                    .with_bucket(task.bucket.max(0))
+                    .with_bucket_path(task.bucket_path.clone())
+                    .with_data_files(files)
+                    .with_streaming(task.streaming)
+                    .with_raw_convertible(task.raw);
+                if let Some(files) = deletes {
+                    split = split.with_data_deletion_files(files);
+                }
+                if let Some(ranges) = ranges {
+                    split = split.with_row_ranges(ranges);
+                }
+                split.build().expect("Paimon data split")
+            };
             let mut builder = table.new_read_builder();
             let mut projection = task.projection;
             if task.binlog
@@ -348,6 +369,60 @@ impl Reader {
                 .with_read_type(projection)
                 .with_resources(resources.clone());
             let read = builder.new_read().expect("Paimon table reader");
+            if let Some(file_sequences) = file_sequences {
+                // Raw changelogs retain the file order. Stamp rows before binlog packs pairs.
+                let mut offset = 0;
+                let mut streams = Vec::new();
+                let mut deletes = task.deletion_files.map(Vec::into_iter);
+                for (file, sequence) in files.into_iter().zip(file_sequences) {
+                    let end = offset + file.row_count;
+                    let ranges = task.row_ranges.as_ref().map(|ranges| {
+                        let first = ranges.partition_point(|range| range[1] < offset);
+                        ranges[first..]
+                            .iter()
+                            .take_while(|range| range[0] < end)
+                            .map(|[first, last]| {
+                                RowRange::new(
+                                    (*first).max(offset) - offset,
+                                    (*last).min(end - 1) - offset,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    offset = end;
+                    let delete = deletes.as_mut().map(|files| {
+                        vec![files
+                            .next()
+                            .expect("Paimon deletion file for each data file")]
+                    });
+                    if ranges.as_ref().is_some_and(Vec::is_empty) {
+                        continue;
+                    }
+                    let split = data_split(vec![file], delete, ranges);
+                    let rows = if audit_kinds {
+                        read.to_arrow_with_row_kind(&[split])
+                    } else {
+                        read.to_arrow(&[split])
+                    }
+                    .expect("Paimon audit changelog stream");
+                    streams.push(rows.map_ok(move |batch| {
+                        if let Some(sequence) = sequence {
+                            let values = Int64Array::from_value(sequence, batch.num_rows());
+                            replace_sequence(batch, values)
+                        } else {
+                            batch
+                        }
+                    }));
+                }
+                return stream::iter(streams).flatten().boxed();
+            }
+            let ranges = task.row_ranges.map(|ranges| {
+                ranges
+                    .into_iter()
+                    .map(|[first, last]| RowRange::new(first, last))
+                    .collect()
+            });
+            let split = data_split(files, task.deletion_files, ranges);
             if streaming_audit {
                 if audit_kinds {
                     read.to_arrow_with_row_kind(&[split])
@@ -365,6 +440,32 @@ impl Reader {
             }
             .expect("Paimon Arrow stream")
         });
+        let stream = if let Some(sequences) = task.snapshot_sequences {
+            // The selected rows are emitted in the same primary-key order as the winner scan.
+            stream::unfold(
+                (stream, sequences, 0),
+                |(mut stream, sequences, offset)| async move {
+                    let Some(batch) = stream.next().await else {
+                        assert_eq!(
+                            offset,
+                            sequences.len(),
+                            "Incomplete Paimon snapshot selection"
+                        );
+                        return None;
+                    };
+                    let end = offset + batch.as_ref().map_or(0, RecordBatch::num_rows);
+                    let batch = batch.map(|batch| {
+                        let values =
+                            Int64Array::from_iter_values(sequences[offset..end].iter().copied());
+                        replace_sequence(batch, values)
+                    });
+                    Some((batch, (stream, sequences, end)))
+                },
+            )
+            .boxed()
+        } else {
+            stream
+        };
         // Preserve the operator's batch sizes when ORC must decode a larger range at once.
         let stream = if decode_rows > rows {
             stream

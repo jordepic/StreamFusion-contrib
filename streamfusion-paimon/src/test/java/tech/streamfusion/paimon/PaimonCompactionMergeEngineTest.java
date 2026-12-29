@@ -31,6 +31,7 @@ import org.apache.paimon.types.RowKind;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /** The same physical-state oracle runs on the released modern and legacy adapters. */
@@ -41,7 +42,22 @@ class PaimonCompactionMergeEngineTest {
   @MethodSource("mergeCases")
   void repeatedCompactionPreservesPhysicalState(
       String engine, String format, boolean dropDelete, String changelog) throws Exception {
-    var table = table(engine, format, changelog);
+    verifyRepeatedCompaction(table(engine, format, changelog, false), engine, dropDelete);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"parquet,false", "parquet,true", "orc,false", "orc,true"})
+  void repeatedCompactionPreservesSnapshotSequences(String format, boolean dropDelete)
+      throws Exception {
+    var options =
+        org.apache.paimon.options.Options.fromMap(Map.of("sequence.snapshot-ordering", "true"));
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        PaimonVersion.snapshotSequenceOrdering(new org.apache.paimon.CoreOptions(options)));
+    verifyRepeatedCompaction(table("deduplicate", format, "none", true), "deduplicate", dropDelete);
+  }
+
+  private void verifyRepeatedCompaction(FileStoreTable table, String engine, boolean dropDelete)
+      throws Exception {
     append(table, 0);
     append(table, 1);
     append(table, 2);
@@ -109,7 +125,8 @@ class PaimonCompactionMergeEngineTest {
     return cases;
   }
 
-  private FileStoreTable table(String engine, String format, String changelog) throws Exception {
+  private FileStoreTable table(
+      String engine, String format, String changelog, boolean snapshotOrdering) throws Exception {
     var io = LocalFileIO.create();
     var path = new Path(directory.resolve("table").toUri());
     var options =
@@ -124,6 +141,7 @@ class PaimonCompactionMergeEngineTest {
                 "write-only",
                 "true"));
     options.put("changelog-producer", changelog);
+    if (snapshotOrdering) options.put("sequence.snapshot-ordering", "true");
     if (engine.equals("aggregation")) {
       options.put(
           "fields.total.aggregate-function", PaimonTestCompat.wrappingSum() ? "sum" : "min");
@@ -195,6 +213,11 @@ class PaimonCompactionMergeEngineTest {
               null,
               null,
               null));
+      if (generation == 2 && PaimonVersion.snapshotSequenceOrdering(table.coreOptions())) {
+        write.write(
+            GenericRow.ofKind(
+                RowKind.DELETE, 2, null, null, null, null, null, null, null, null, null, null));
+      }
       commit.commit(0, write.prepareCommit(true, 0));
     }
   }

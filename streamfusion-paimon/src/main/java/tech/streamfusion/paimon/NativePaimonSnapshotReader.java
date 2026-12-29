@@ -16,6 +16,7 @@ import org.apache.paimon.mergetree.compact.IntervalPartition;
 import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.RowType;
 import tech.streamfusion.arrow.ArrowConversion;
@@ -81,8 +82,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
     boolean snapshotOrdering = PaimonVersion.snapshotSequenceOrdering(options);
     boolean selectWinners = selectChainWinners || snapshotOrdering;
     if (snapshotOrdering
-        && (readMode != NativePaimonSource.ReadMode.DATA
-            || options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE
+        && (options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE
             || split.dataFiles().stream().anyMatch(f -> f.fileSource().isEmpty()))) {
       return null;
     }
@@ -175,7 +175,16 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
     if (selectWinners) {
       reader.selectedRows =
           PaimonSnapshotSelection.select(
-              table, split, sections, reader.selectedRows, batchRows, selectChainWinners);
+              table,
+              split,
+              sections,
+              reader.selectedRows,
+              batchRows,
+              selectChainWinners,
+              readMode != NativePaimonSource.ReadMode.DATA,
+              snapshotOrdering
+                  && outputType.getFieldIndex(SpecialFields.SEQUENCE_NUMBER.name()) >= 0,
+              options.sortSpillBufferSize());
       if (reader.selectedRows == null) return null;
     }
     return reader;

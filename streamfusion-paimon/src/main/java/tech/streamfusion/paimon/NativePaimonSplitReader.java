@@ -504,7 +504,10 @@ public final class NativePaimonSplitReader
       throws IOException {
     var data = split instanceof DataSplit ? (DataSplit) split : null;
     boolean snapshotOrdering = PaimonVersion.snapshotSequenceOrdering(fileTable.coreOptions());
-    if (snapshotOrdering && readMode != NativePaimonSource.ReadMode.DATA) return;
+    if (snapshotOrdering
+        && readMode != NativePaimonSource.ReadMode.DATA
+        && data != null
+        && data.dataFiles().stream().anyMatch(file -> file.fileSource().isEmpty())) return;
     if (data != null
         && primaryKey
         && readMode == NativePaimonSource.ReadMode.DATA

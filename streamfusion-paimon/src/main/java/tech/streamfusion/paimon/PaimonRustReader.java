@@ -138,7 +138,8 @@ final class PaimonRustReader implements AutoCloseable {
       DataSplit split,
       PaimonKeyValueLayout layout,
       int rows,
-      boolean dropDelete)
+      boolean dropDelete,
+      PaimonFileSelection.Selection selection)
       throws IOException {
     return new PaimonRustReader(
         table,
@@ -151,7 +152,7 @@ final class PaimonRustReader implements AutoCloseable {
         layout.keyColumns,
         dropDelete,
         null,
-        null);
+        selection);
   }
 
   private PaimonRustReader(
@@ -248,14 +249,25 @@ final class PaimonRustReader implements AutoCloseable {
     if (selection != null) {
       value.put("rowRanges", selection.ranges);
       if (selection.orcBatchRows > 0) value.put("orcBatchRows", selection.orcBatchRows);
+      if (selection.snapshotSequences != null)
+        value.put("snapshotSequences", selection.snapshotSequences);
     }
     if (mode == ReadMode.AUDIT_LOG) value.put("auditLog", true);
     if (mode == ReadMode.BINLOG) value.put("binlog", true);
     if (physicalKeys != null)
       value.put("physical", Map.of("keys", physicalKeys, "dropDelete", dropDelete));
+    boolean stampStreamingSequence =
+        raw
+            && split.isStreaming()
+            && mode != ReadMode.DATA
+            && output.getFieldIndex(org.apache.paimon.table.SpecialFields.SEQUENCE_NUMBER.name())
+                >= 0
+            && PaimonVersion.snapshotSequenceOrdering(table.coreOptions());
     value.put(
         "files",
-        split.dataFiles().stream().map(file -> file(file, split)).collect(Collectors.toList()));
+        split.dataFiles().stream()
+            .map(file -> file(file, split, stampStreamingSequence))
+            .collect(Collectors.toList()));
     split
         .deletionFiles()
         .ifPresent(
@@ -278,7 +290,8 @@ final class PaimonRustReader implements AutoCloseable {
     return value;
   }
 
-  private static Map<String, Object> file(DataFileMeta file, DataSplit split) {
+  private static Map<String, Object> file(
+      DataFileMeta file, DataSplit split, boolean stampStreamingSequence) {
     Map<String, Object> value = new LinkedHashMap<>();
     value.put("name", file.fileName());
     value.put("size", file.fileSize());
@@ -289,6 +302,9 @@ final class PaimonRustReader implements AutoCloseable {
     value.put("maxKey", bytes(SerializationUtils.serializeBinaryRow(file.maxKey())));
     value.put("minSequence", file.minSequenceNumber());
     value.put("maxSequence", file.maxSequenceNumber());
+    if (stampStreamingSequence
+        && file.fileSource().orElseThrow() == org.apache.paimon.manifest.FileSource.APPEND)
+      value.put("snapshotSequence", file.minSequenceNumber());
     value.put("deletes", file.deleteRowCount().orElse(null));
     PaimonVersion.addReadFileMetadata(file, value);
     value.put("path", file.externalPath().orElse(split.bucketPath() + "/" + file.fileName()));

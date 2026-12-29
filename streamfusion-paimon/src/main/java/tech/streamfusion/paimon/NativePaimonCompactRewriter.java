@@ -85,6 +85,7 @@ final class NativePaimonCompactRewriter implements CompactRewriter {
       return stockRewrite(outputLevel, dropDelete, sections);
     }
     var layout = PaimonKeyValueLayout.of(table);
+    boolean snapshotOrdering = PaimonVersion.snapshotSequenceOrdering(table.coreOptions());
     String bucketPath = table.store().pathFactory().bucketPath(partition, bucket).toString();
     int batchRows = table.coreOptions().toConfiguration().get(CoreOptions.READ_BATCH_SIZE);
     var fileLayout = PaimonKeyValueLayout.of(table, outputLevel);
@@ -98,28 +99,55 @@ final class NativePaimonCompactRewriter implements CompactRewriter {
       fallbackReason = "projected-row-group-budget";
       return stockRewrite(outputLevel, dropDelete, sections);
     }
+    List<DataSplit> splits = new ArrayList<>();
+    List<PaimonFileSelection.Selection> selections = new ArrayList<>();
+    List<DataFileMeta> before = new ArrayList<>();
+    long selectionBudget = table.coreOptions().sortSpillBufferSize();
+    for (var section : sections) {
+      var files =
+          section.stream().flatMap(run -> run.files().stream()).collect(Collectors.toList());
+      before.addAll(files);
+      // Compaction reads explicit files and has no scan snapshot.
+      var split =
+          DataSplit.builder()
+              .withPartition(partition)
+              .withBucket(bucket)
+              .withBucketPath(bucketPath)
+              .withDataFiles(files)
+              .isStreaming(false)
+              .rawConvertible(false)
+              .build();
+      splits.add(split);
+      if (snapshotOrdering) {
+        var selection =
+            PaimonSnapshotSelection.select(
+                table,
+                split,
+                List.of(section),
+                null,
+                batchRows,
+                false,
+                !dropDelete,
+                true,
+                selectionBudget);
+        if (selection == null) {
+          fallbackReason = "snapshot-winner-selection";
+          return stockRewrite(outputLevel, dropDelete, sections);
+        }
+        selectionBudget -=
+            80L * (selection.ranges.size() + (long) selection.snapshotSequences.length);
+        selections.add(selection);
+      }
+    }
     var writer = new NativePaimonKeyValueFileWriter(table, layout);
     try (var output = writer.compaction(partition, bucket, outputLevel)) {
       try {
-        List<DataFileMeta> before = new ArrayList<>();
         long writtenRows = 0;
-        for (var section : sections) {
-          var selected =
-              section.stream().flatMap(run -> run.files().stream()).collect(Collectors.toList());
-          before.addAll(selected);
-          // Compaction has no scan snapshot. Paimon's public split defaults to its unbound id;
-          // explicit file descriptors are the entire read, including pending uncommitted L0 files.
-          var split =
-              DataSplit.builder()
-                  .withPartition(partition)
-                  .withBucket(bucket)
-                  .withBucketPath(bucketPath)
-                  .withDataFiles(selected)
-                  .isStreaming(false)
-                  .rawConvertible(false)
-                  .build();
+        for (int section = 0; section < splits.size(); section++) {
+          var selection = snapshotOrdering ? selections.get(section) : null;
           try (var reader =
-              PaimonRustReader.compaction(table, split, layout, batchRows, dropDelete)) {
+              PaimonRustReader.compaction(
+                  table, splits.get(section), layout, batchRows, dropDelete, selection)) {
             for (var batch = reader.next(); batch != null; batch = reader.next()) {
               try (var root = batch) {
                 output.write(root);
@@ -220,7 +248,9 @@ final class NativePaimonCompactRewriter implements CompactRewriter {
       return "changelog-producer";
     if (!options.sequenceField().isEmpty()) return "user-sequence";
     if (options.ignoreDelete()) return "ignore-delete";
-    if (PaimonVersion.snapshotSequenceOrdering(options)) return "snapshot-sequence-ordering";
+    boolean snapshotOrdering = PaimonVersion.snapshotSequenceOrdering(options);
+    if (snapshotOrdering && options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE)
+      return "snapshot-sequence-merge-engine";
     if (options.sortEngine() != CoreOptions.SortEngine.LOSER_TREE) return "sort-engine";
     if (options.deletionVectorsEnabled()) return "deletion-vectors";
     if (options.recordLevelExpireTime() != null) return "record-expiry";
@@ -251,7 +281,8 @@ final class NativePaimonCompactRewriter implements CompactRewriter {
                         !LogicalTypeConversion.toLogicalType(field.type()).getChildren().isEmpty());
     for (var section : sections) {
       if (section.size() > Math.min(256, options.sortSpillThreshold())) return "sorted-run-count";
-      if (PaimonReadPreflight.overlappingSequences(section)) return "overlapping-sequences";
+      if (!snapshotOrdering && PaimonReadPreflight.overlappingSequences(section))
+        return "overlapping-sequences";
       for (var run : section)
         for (var file : run.files()) {
           if (nestedFieldMerge && (outputFormat.equals("orc") || file.fileFormat().equals("orc")))
@@ -261,9 +292,11 @@ final class NativePaimonCompactRewriter implements CompactRewriter {
               && file.deleteRowCount().orElse(1L) != 0) return "merge-retracts";
           if (!PaimonRustReader.supports(table, file)) return "input-format";
           if (file.schemaId() != table.schema().id()) return "schema-evolution";
+          if (snapshotOrdering && file.fileSource().isEmpty()) return "snapshot-file-source";
           if (file.minSequenceNumber() < 0
               || file.maxSequenceNumber() < file.minSequenceNumber()
-              || file.rowCount() - 1 > file.maxSequenceNumber() - file.minSequenceNumber())
+              || (!snapshotOrdering
+                  && file.rowCount() - 1 > file.maxSequenceNumber() - file.minSequenceNumber()))
             return "ambiguous-sequences";
           if (file.embeddedIndex() != null || !file.extraFiles().isEmpty())
             return "input-index-or-sidecar";

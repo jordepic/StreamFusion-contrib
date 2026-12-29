@@ -57,6 +57,7 @@ final class PaimonFileSelection {
   static final class Selection {
     final List<long[]> ranges = new ArrayList<>();
     int orcBatchRows;
+    long[] snapshotSequences;
   }
 
   static final class MetadataRead implements AutoCloseable {

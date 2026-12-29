@@ -113,7 +113,7 @@ class PaimonCompactionReadTest {
         new NativePaimonKeyValueFileWriter(outputTable, PaimonKeyValueLayout.of(outputTable));
     try (var reader =
             PaimonRustReader.compaction(
-                table, split, PaimonKeyValueLayout.of(table), 2, dropDelete);
+                table, split, PaimonKeyValueLayout.of(table), 2, dropDelete, null);
         var output = outputWriter.compaction(first.partition(), first.bucket(), 2)) {
       for (var batch = reader.next(); batch != null; batch = reader.next()) {
         try (var root = batch) {

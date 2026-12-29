@@ -118,24 +118,7 @@ class PaimonAlignedCheckpointHandoffTest {
                 : "");
     var read =
         (FunctionWithException<FileStoreTable, List<String>, Exception>)
-            table -> {
-              var builder = table.newReadBuilder();
-              var rows = new ArrayList<String>();
-              try (var reader = builder.newRead().createReader(builder.newScan().plan())) {
-                reader.forEachRemaining(
-                    row ->
-                        rows.add(
-                            row.getString(0)
-                                + ":"
-                                + row.getLong(1)
-                                + ":"
-                                + (binlog ? listValues(row.getArray(2)) : row.getLong(2))
-                                + ":"
-                                + (binlog ? listValues(row.getArray(3)) : row.getLong(3))));
-              }
-              Collections.sort(rows);
-              return rows;
-            };
+            table -> systemRows(table, binlog);
     var metrics = InMemoryReporter.createWithRetainedMetrics();
     try (var fixture =
         new CheckpointHandoffFixture(
@@ -239,6 +222,124 @@ class PaimonAlignedCheckpointHandoffTest {
       metrics.close();
     }
     assertNativeSystemTableOffset(input, includeSequence, binlog, filtered);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "parquet,false,true,false",
+    "orc,false,true,true",
+    "parquet,true,false,true",
+    "orc,true,false,false"
+  })
+  @Timeout(150)
+  void snapshotOrderedSystemTableContinuesAcrossCheckpoints(
+      String format, boolean binlog, boolean includeSequence, boolean filtered) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(paimonOptionExists("SEQUENCE_SNAPSHOT_ORDERING"));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(id BIGINT NOT NULL,v BIGINT,PRIMARY KEY(id) NOT ENFORCED)"
+            + " WITH ('bucket'='1','write-only'='true','sequence.snapshot-ordering'='true',"
+            + "'continuous.discovery-interval'='100 ms','file.format'='"
+            + format
+            + "'"
+            + (includeSequence ? ",'table-read.sequence-number.enabled'='true'" : "")
+            + ")");
+    String payload = binlog ? "ARRAY<BIGINT>" : "BIGINT";
+    batch.executeSql(
+        "CREATE TABLE output_rows(kind STRING,seq BIGINT,id "
+            + payload
+            + ",v "
+            + payload
+            + ") WITH ('bucket'='1','bucket-key'='seq','write-only'='true')");
+    var input = table("input_rows");
+    var output = table("output_rows");
+    String query =
+        "INSERT INTO output_rows SELECT rowkind,"
+            + (includeSequence ? "_SEQUENCE_NUMBER" : "CAST(0 AS BIGINT)")
+            + ",id,v FROM `input_rows$"
+            + (binlog ? "binlog" : "audit_log")
+            + "`"
+            + (filtered ? binlog ? " WHERE rowkind <> '-D'" : " WHERE id >= 2" : "");
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    var expected = new ArrayList<String>();
+    try (var fixture =
+        new CheckpointHandoffFixture(
+            directory.resolve("checkpoints"), format.equals("parquet"), 250, 4, metrics)) {
+      addSnapshotSystemRows(input, expected, 1, includeSequence, filtered && !binlog);
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, expected, table -> systemRows(table, binlog));
+      var vertices = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      addSnapshotSystemRows(input, expected, 2, includeSequence, false);
+      addSnapshotSystemRows(input, expected, 3, includeSequence, false);
+      var nativeJob =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(vertices, fixture.vertices(nativeJob));
+      await(nativeJob, output, expected, table -> systemRows(table, binlog));
+      assertTrue(sourceMetric(metrics, nativeJob, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, nativeJob, "paimonSourceFallbackRows"));
+      var next = fixture.checkpoint(nativeJob);
+      fixture.cancelAndWait(nativeJob);
+
+      addSnapshotSystemRows(input, expected, 4, includeSequence, false);
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              next,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(vertices, fixture.vertices(resumed));
+      await(resumed, output, expected, table -> systemRows(table, binlog));
+      assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
+      fixture.checkpoint(resumed);
+      fixture.cancelAndWait(resumed);
+    } finally {
+      metrics.close();
+    }
+    assertNativeSystemTableOffset(input, includeSequence, binlog, false);
+  }
+
+  private static void addSnapshotSystemRows(
+      FileStoreTable table, List<String> expected, long snapshot, boolean sequence, boolean prune)
+      throws Exception {
+    long first = 2 * snapshot - 1;
+    long second = first + 1;
+    commit(table, snapshot, GenericRow.of(first, first * 10), GenericRow.of(second, second * 10));
+    String prefix = "+I:" + (sequence ? snapshot : 0) + ":";
+    if (!prune) expected.add(prefix + first + ":" + first * 10);
+    expected.add(prefix + second + ":" + second * 10);
+    Collections.sort(expected);
+  }
+
+  private static List<String> systemRows(FileStoreTable table, boolean binlog) throws Exception {
+    var builder = table.newReadBuilder();
+    var rows = new ArrayList<String>();
+    try (var reader = builder.newRead().createReader(builder.newScan().plan())) {
+      reader.forEachRemaining(
+          row ->
+              rows.add(
+                  row.getString(0)
+                      + ":"
+                      + row.getLong(1)
+                      + ":"
+                      + (binlog ? listValues(row.getArray(2)) : row.getLong(2))
+                      + ":"
+                      + (binlog ? listValues(row.getArray(3)) : row.getLong(3))));
+    }
+    Collections.sort(rows);
+    return rows;
   }
 
   private static String listValues(InternalArray values) {
@@ -492,21 +593,22 @@ class PaimonAlignedCheckpointHandoffTest {
       throws Exception {
     var audit = binlog ? new BinlogTable(input) : new AuditLogTable(input);
     var names = audit.rowType().getFieldNames();
+    var key = input.rowType().getFieldNames().get(0);
     var read =
         audit
             .newReadBuilder()
             .withProjection(
                 includeSequence
                     ? new int[] {
-                      names.indexOf("id"),
+                      names.indexOf(key),
                       names.indexOf("_SEQUENCE_NUMBER"),
                       names.indexOf("rowkind")
                     }
                     : binlog
                         ? new int[] {
-                          names.indexOf("id"), names.indexOf("rowkind"), names.indexOf("v")
+                          names.indexOf(key), names.indexOf("rowkind"), names.indexOf("v")
                         }
-                        : new int[] {names.indexOf("id"), names.indexOf("rowkind")});
+                        : new int[] {names.indexOf(key), names.indexOf("rowkind")});
     if (filtered) {
       var predicates = new PredicateBuilder(audit.rowType());
       var changeKind = predicates.notEqual(names.indexOf("rowkind"), BinaryString.fromString("-D"));
@@ -514,13 +616,32 @@ class PaimonAlignedCheckpointHandoffTest {
           binlog
               ? changeKind
               : PredicateBuilder.and(
-                  changeKind, predicates.greaterOrEqual(names.indexOf("id"), 1L)));
+                  changeKind, predicates.greaterOrEqual(names.indexOf(key), 1L)));
     }
     int kind = includeSequence ? 2 : 1;
     var serializer = new FileStoreSourceSplitSerializer();
     long checked = 0;
     long checkedStreaming = 0;
     var splits = new ArrayList<>(read.newScan().plan().splits());
+    if (includeSequence && !binlog && PaimonVersion.snapshotSequenceOrdering(input.coreOptions())) {
+      // Exercise local row-range rebasing when a streaming split has several files.
+      var combined =
+          splits.stream()
+              .map(DataSplit.class::cast)
+              .filter(split -> split.dataFiles().size() > 1)
+              .findFirst()
+              .orElseThrow();
+      splits.add(
+          DataSplit.builder()
+              .withSnapshot(combined.snapshotId())
+              .withPartition(combined.partition())
+              .withBucket(combined.bucket())
+              .withBucketPath(combined.bucketPath())
+              .withDataFiles(combined.dataFiles())
+              .isStreaming(true)
+              .rawConvertible(true)
+              .build());
+    }
     // Paimon 1.0's binlog copy serializer needs the full payload, and 2.0's omits the sequence
     // column. Use stock-readable streaming splits in addition to sequence-enabled snapshots.
     if (!binlog || !includeSequence) {
@@ -1770,6 +1891,11 @@ class PaimonAlignedCheckpointHandoffTest {
       }
       assertNativeSplitSuffix(table, read, split, 0, stockRows);
       assertNativeSplitSuffix(table, read, split, stockRows.size() / 2, stockRows);
+    }
+    var withSequence = table.copy(java.util.Map.of("table-read.sequence-number.enabled", "true"));
+    for (boolean binlog : List.of(false, true)) {
+      assertNativeSystemTableOffset(withSequence, true, binlog, false);
+      assertNativeSystemTableOffset(withSequence, true, binlog, true);
     }
   }
 
@@ -3121,7 +3247,7 @@ class PaimonAlignedCheckpointHandoffTest {
   }
 
   @Test
-  void explainDistinguishesSnapshotOrderedDataAndAuditReaders() throws Exception {
+  void explainReportsNativeSnapshotOrderedDataAndSystemReaders() throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(paimonOptionExists("SEQUENCE_SNAPSHOT_ORDERING"));
     var environment =
         org.apache.flink.streaming.api.environment.StreamExecutionEnvironment.getExecutionEnvironment();
@@ -3137,8 +3263,7 @@ class PaimonAlignedCheckpointHandoffTest {
     var data = tables.explainSql("INSERT INTO output_rows SELECT k,v FROM input_rows");
     assertTrue(data.contains("(NativePaimonSource)"), data);
     var audit = tables.explainSql("INSERT INTO output_rows SELECT k,v FROM `input_rows$audit_log`");
-    assertTrue(audit.contains("audit and binlog reads with snapshot sequence ordering"), audit);
-    assertFalse(audit.contains("(NativePaimonSource)"), audit);
+    assertTrue(audit.contains("(NativePaimonSource)"), audit);
   }
 
   @Test
