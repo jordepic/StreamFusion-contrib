@@ -2265,9 +2265,11 @@ branch for streaming reads and on chain tables with deletion vectors. The native
 historical IDs on their originating branch. Deduplicate snapshots and incremental splits use
 the stored field IDs to decode renamed payload columns, widen signed integer payloads, and fill
 new nullable columns with NULL. Primary keys, partitions, and sequence fields must keep their
-layout. Shared layouts can also differ in schema ID. The released reader handles incompatible
-layouts and preserves its mapping behavior when the same ID and format refer to different
-layouts across branches.
+layout. Shared layouts can also differ in schema ID. When different branches reuse an ID
+and format, the native reader follows Paimon's separate caches for overlapping and disjoint
+runs if the first cached layout can be determined from the file order. It preserves NULLs for
+payload fields missing from the cached projection. Asynchronous ORC reads resolve each file
+independently. Ambiguous cache order and incompatible physical mappings use the released reader.
 On Paimon 2.0, ordinary deduplicate tables also resume from historical full or thin Parquet
 and ORC files after these payload changes. Incremental reads use the historical file's row
 kinds and the original split offset. Snapshot reads still select the latest value per key.

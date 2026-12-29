@@ -52,7 +52,7 @@ final class PaimonRustReader implements AutoCloseable {
   }
 
   static boolean supports(FileStoreTable table, DataSplit split, DataFileMeta file) {
-    var physical = PaimonVersion.historicalKeyedSchemas(split).get(file.schemaId());
+    var physical = PaimonVersion.schemaForFileStatistics(split, file);
     return supports(table, file, physical == null ? table.rowType() : physical.logicalRowType());
   }
 

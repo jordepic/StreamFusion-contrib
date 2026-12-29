@@ -253,7 +253,11 @@ public final class NativePaimonSplitReader
         if (PaimonVersion.isChainRead(table)) {
           var chain =
               readMode == NativePaimonSource.ReadMode.DATA
-                  ? PaimonVersion.resolveChainSplit(table, split)
+                  ? PaimonVersion.resolveChainSplit(
+                      table,
+                      split,
+                      nativePredicateRead
+                          || fileSelection != null && fileSelection.hasOnlyKeyFilters())
                   : null;
           if (chain != null) openChain(chain);
         } else {

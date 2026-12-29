@@ -361,7 +361,8 @@ final class PaimonVersion {
     return table;
   }
 
-  static NativePaimonSplitReader.ChainInput resolveChainSplit(FileStoreTable table, Split split) {
+  static NativePaimonSplitReader.ChainInput resolveChainSplit(
+      FileStoreTable table, Split split, boolean keyFiltersOnly) {
     return null;
   }
 
@@ -371,6 +372,10 @@ final class PaimonVersion {
 
   static Map<Long, TableSchema> historicalKeyedSchemas(DataSplit split) {
     return Map.of();
+  }
+
+  static TableSchema schemaForFileStatistics(DataSplit split, DataFileMeta file) {
+    return null;
   }
 
   static boolean requiresReleasedSplitRead(FileStoreTable table) {

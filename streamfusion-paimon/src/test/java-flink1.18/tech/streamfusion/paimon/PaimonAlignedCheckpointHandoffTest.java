@@ -1176,7 +1176,7 @@ class PaimonAlignedCheckpointHandoffTest {
         read.newScan().plan().splits().stream()
             .filter(
                 candidate -> {
-                  var input = PaimonVersion.resolveChainSplit(table, candidate);
+                  var input = PaimonVersion.resolveChainSplit(table, candidate, true);
                   return input != null
                       && input.supplemental != null
                       && input.split.dataFiles().size() == 2;
@@ -1257,15 +1257,17 @@ class PaimonAlignedCheckpointHandoffTest {
 
   @ParameterizedTest
   @CsvSource({
-    "parquet,true,false",
-    "parquet,false,false",
-    "orc,true,false",
-    "orc,false,false",
-    "parquet,true,true",
-    "orc,true,true"
+    "parquet,true,false,false",
+    "parquet,false,false,false",
+    "orc,true,false,false",
+    "orc,false,false,false",
+    "parquet,true,true,false",
+    "orc,true,true,false",
+    "orc,true,true,true"
   })
   void restoresMergedChainAfterValueColumnEvolution(
-      String format, boolean evolveSnapshot, boolean collidingIds) throws Exception {
+      String format, boolean evolveSnapshot, boolean collidingIds, boolean asyncOrc)
+      throws Exception {
     var batch = createChainTable("none", format, "BIGINT");
     batch.executeSql(
         "ALTER TABLE `input_rows$branch_snapshot` SET ('snapshot.num-retained.min'='3')");
@@ -1292,8 +1294,10 @@ class PaimonAlignedCheckpointHandoffTest {
                 + " (2,3,200,'20261002',21),(5,3,50,'20261002',51)")
         .await();
 
-    var table =
-        table("input_rows").copy(java.util.Map.of("chain-table.streaming.merge-snapshot", "true"));
+    var options = new java.util.HashMap<String, String>();
+    options.put("chain-table.streaming.merge-snapshot", "true");
+    if (asyncOrc) options.put("file-reader-async-threshold", "0 b");
+    var table = table("input_rows").copy(options);
     for (var column : List.of("score", "extra")) {
       for (boolean filtered : List.of(false, true)) {
         var read =
@@ -1325,13 +1329,63 @@ class PaimonAlignedCheckpointHandoffTest {
         if (!filtered)
           assertEquals(
               column.equals("score")
-                  ? List.of("1:10", "2:200", "3:30", collidingIds ? "4:null" : "4:40", "5:50")
+                  ? List.of(
+                      "1:10",
+                      "2:200",
+                      "3:30",
+                      collidingIds && !asyncOrc ? "4:null" : "4:40",
+                      "5:50")
                   : List.of("1:null", "2:21", "3:null", "4:null", "5:51"),
               stockRows);
-        assertSplitSuffix(
-            table, read, read.newRead(), split, 1, stockRows, ReadMode.DATA, !collidingIds);
+        assertNativeSplitSuffix(table, read, split, 1, stockRows);
       }
     }
+  }
+
+  @Test
+  void chainCacheKeepsPhysicalOrcStatisticsWhenTheDecoderMatchesTheCurrentSchema()
+      throws Exception {
+    var batch = createChainTable("none", "orc", "BIGINT");
+    for (var name :
+        List.of("input_rows", "input_rows$branch_delta", "input_rows$branch_snapshot")) {
+      batch.executeSql("ALTER TABLE `" + name + "` ADD (obsolete BIGINT, event_time TIMESTAMP(3))");
+    }
+    batch.executeSql("ALTER TABLE input_rows DROP obsolete");
+    batch.executeSql("ALTER TABLE `input_rows$branch_delta` DROP obsolete");
+    batch.executeSql(
+        "ALTER TABLE `input_rows$branch_snapshot` SET ('snapshot.num-retained.min'='3')");
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_delta` VALUES"
+                + " (1,2,10,'20261002',TIMESTAMP '2026-10-02 00:00:00'),"
+                + " (2,2,20,'20261002',TIMESTAMP '2026-10-02 00:00:00')")
+        .await();
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_snapshot` VALUES"
+                + " (3,1,30,'20261001',99,TIMESTAMP '2026-10-01 00:00:00'),"
+                + " (4,1,40,'20261001',99,TIMESTAMP '2026-10-01 00:00:00')")
+        .await();
+
+    var table =
+        table("input_rows").copy(java.util.Map.of("chain-table.streaming.merge-snapshot", "true"));
+    var read = table.newReadBuilder().withProjection(new int[] {0, 2});
+    var splits = read.newStreamScan().plan().splits();
+    assertEquals(1, splits.size());
+    var split = splits.get(0);
+    var resolved = PaimonVersion.resolveChainSplit(table, split, true);
+    assertNotNull(resolved);
+    assertTrue(PaimonVersion.historicalKeyedSchemas(resolved.split).isEmpty());
+    assertTrue(
+        resolved.split.dataFiles().stream()
+            .map(file -> PaimonVersion.schemaForFileStatistics(resolved.split, file))
+            .anyMatch(schema -> schema != null && schema.fieldNames().contains("obsolete")));
+    var stockRows = new ArrayList<String>();
+    try (var reader = read.newRead().createReader(split)) {
+      reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getLong(1)));
+    }
+    assertEquals(List.of("1:10", "2:20", "3:30", "4:40"), stockRows);
+    assertNativeSplitSuffix(table, read, split, 1, stockRows);
   }
 
   @ParameterizedTest

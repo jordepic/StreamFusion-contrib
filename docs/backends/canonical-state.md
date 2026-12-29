@@ -241,6 +241,9 @@ append-only, updating and retracting inputs.
 They cover bounded processing-time ROWS and event-time ROWS and RANGE windows, and event-time
 OVER timer cleanup in keyed and global plans. Additional cases cover retracting mini-batch
 aggregates and sink materialization with arrays, binary values and nested ROW keys.
+The full-checkpoint sink coverage spans all 22 typed materializer fixtures, including both
+input-key modes. Full controls also cover string mini-batch aggregation, window rank and
+window deduplication.
 Grouped JVM UDFs cover wide DECIMAL, nanosecond timestamps, composite and nested ROW keys,
 DECIMAL arrays and binary keys in eager, one-phase and two-phase mini-batch plans.
 

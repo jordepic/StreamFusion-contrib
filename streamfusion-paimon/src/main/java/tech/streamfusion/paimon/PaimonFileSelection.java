@@ -19,6 +19,7 @@ import org.apache.paimon.io.DataFileRecordReader;
 import org.apache.paimon.io.KeyValueFileReaderFactory;
 import org.apache.paimon.mergetree.SortedRun;
 import org.apache.paimon.operation.MergeFileSplitRead;
+import org.apache.paimon.predicate.PartitionPredicateVisitor;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.EmptyFileRecordReader;
@@ -78,6 +79,11 @@ final class PaimonFileSelection {
     return supports(fileTable, projection)
         ? new PaimonFileSelection(fileTable, projection, filters)
         : null;
+  }
+
+  boolean hasOnlyKeyFilters() {
+    var visitor = new PartitionPredicateVisitor(table.primaryKeys());
+    return filters.stream().allMatch(filter -> filter.visit(visitor));
   }
 
   static PaimonFileSelection unfiltered(FileStoreTable table, RowType projection) {
