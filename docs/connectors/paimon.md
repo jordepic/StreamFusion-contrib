@@ -2270,12 +2270,16 @@ and format, the native reader follows Paimon's separate caches for overlapping a
 runs if the first cached layout can be determined from the file order. It preserves NULLs for
 payload fields missing from the cached projection. Asynchronous ORC reads resolve each file
 independently. Ambiguous cache order and incompatible physical mappings use the released reader.
-On Paimon 2.0, ordinary deduplicate tables also resume from historical full or thin Parquet
-and ORC files after these payload changes. Incremental reads use the historical file's row
-kinds and the original split offset. Snapshot reads still select the latest value per key.
+On Paimon 1.0 and 2.0, ordinary deduplicate tables also resume from historical full or thin
+Parquet and ORC files after these payload changes. Incremental reads use the historical
+file's row kinds and the original split offset. Snapshot reads still select the latest value
+per key. Paimon 1.0 uses the released reader for historical tables with field defaults.
 Tests cover every widening between `TINYINT`, `SMALLINT`, `INT` and `BIGINT` in Parquet
 and ORC, including null and negative values, and merge a snapshot branch with narrower
-stored values into a delta branch.
+stored values into a delta branch. Full-job tests on both releases restore stock Flink 1.18
+checkpoints and then StreamFusion checkpoints with widened and renamed payloads in full
+and thin files. They check native source rows and matching deployed vertices at both
+restores, and verify native Parquet output after the stock checkpoint restore.
 Tests restore inside the starting splits and compare the deployed vertices and
 committed results after stock and StreamFusion checkpoints.
 

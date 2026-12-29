@@ -2,21 +2,91 @@ package tech.streamfusion.paimon;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.mergetree.SortedRun;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.RowType;
 
 /** Footer estimates shared by source and compaction admission policies. */
 final class PaimonReadPreflight {
   private PaimonReadPreflight() {}
+
+  static Map<Long, TableSchema> historicalKeyedSchemas(FileStoreTable table, DataSplit split) {
+    if (table.coreOptions().mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE) return Map.of();
+    var historical = new HashMap<Long, TableSchema>();
+    for (var file : split.dataFiles()) {
+      if (file.schemaId() == table.schema().id()) continue;
+      TableSchema physical;
+      try {
+        physical = historical.computeIfAbsent(file.schemaId(), table.schemaManager()::schema);
+      } catch (RuntimeException unavailable) {
+        return Map.of();
+      }
+      if (!compatibleKeyedSchema(physical, table) || !matchesOrcTimestamps(table, file, physical))
+        return Map.of();
+    }
+    return historical;
+  }
+
+  static boolean matchesOrcTimestamps(
+      FileStoreTable table, DataFileMeta file, TableSchema physical) {
+    return !file.fileFormat().equals("orc")
+        || PaimonVersion.legacyOrcTimestamp(Options.fromMap(physical.options()))
+            == PaimonVersion.legacyOrcTimestamp(table.coreOptions().toConfiguration());
+  }
+
+  static boolean compatibleKeyedSchema(TableSchema physical, FileStoreTable table) {
+    var logical = table.schema();
+    if (table.coreOptions().mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE
+        || !physical.primaryKeys().equals(logical.primaryKeys())
+        || !physical.partitionKeys().equals(logical.partitionKeys())) return false;
+    var routingFields = new HashSet<>(logical.primaryKeys());
+    routingFields.addAll(logical.partitionKeys());
+    routingFields.addAll(table.coreOptions().sequenceField());
+    var storedFields =
+        physical.fields().stream().collect(Collectors.toMap(DataField::id, field -> field));
+    for (var expected : logical.fields()) {
+      var stored = storedFields.get(expected.id());
+      if (routingFields.contains(expected.name())) {
+        if (stored == null
+            || !stored.name().equals(expected.name())
+            || !stored.type().equals(expected.type())
+            || !Objects.equals(
+                PaimonVersion.fieldDefault(stored), PaimonVersion.fieldDefault(expected)))
+          return false;
+      } else if (stored == null) {
+        if (!expected.type().isNullable() || PaimonVersion.hasFieldDefault(expected)) return false;
+      } else if (!compatiblePayloadType(stored.type(), expected.type())
+          || PaimonVersion.hasFieldDefault(stored)
+          || PaimonVersion.hasFieldDefault(expected)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean compatiblePayloadType(DataType stored, DataType expected) {
+    return stored.equals(expected)
+        || (stored.is(DataTypeFamily.INTEGER_NUMERIC)
+            && expected.is(DataTypeFamily.INTEGER_NUMERIC)
+            && stored.getTypeRoot() != expected.getTypeRoot()
+            && PaimonVersion.supportsImplicitCast(stored, expected));
+  }
 
   static RowType physicalProjection(TableSchema logical, TableSchema physical, RowType readType) {
     var logicalFields =

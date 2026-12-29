@@ -83,7 +83,6 @@ import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeCasts;
-import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.types.VectorType;
@@ -460,7 +459,8 @@ final class PaimonVersion {
     var deletionFiles = chain.deletionFiles().orElse(null);
     if (requiresReleasedSplitRead(snapshot)
         || !hasKeyValueStore(delta)
-        || (!sameChainSchema(snapshot, delta) && !compatibleKeyedSchema(snapshot.schema(), delta))
+        || (!sameChainSchema(snapshot, delta)
+            && !PaimonReadPreflight.compatibleKeyedSchema(snapshot.schema(), delta))
         || (deletionFiles != null && deletionFiles.size() != chain.dataFiles().size())) return null;
     var files = new ArrayList<DataFileMeta>();
     var snapshotSchemas = new HashMap<Long, TableSchema>();
@@ -488,8 +488,8 @@ final class PaimonVersion {
       colliding |= previous != null && !sameChainSchema(previous, physicalSchema);
       storedSchemas.put(file.fileName(), physicalSchema);
       if (!sameChainSchema(physicalSchema, delta.schema())
-          && !compatibleKeyedSchema(physicalSchema, delta)) return null;
-      if (!matchesOrcTimestamps(delta, file, physicalSchema)) return null;
+          && !PaimonReadPreflight.compatibleKeyedSchema(physicalSchema, delta)) return null;
+      if (!PaimonReadPreflight.matchesOrcTimestamps(delta, file, physicalSchema)) return null;
 
       var bucket = chain.fileBucketPathMapping().get(file.fileName());
       if (bucket == null && file.externalPath().isEmpty()) return null;
@@ -601,7 +601,7 @@ final class PaimonVersion {
               || writtenColumns(file) != null
               || (file.fileFormat().equals("orc")
                   && Boolean.parseBoolean(table.options().get("orc.force.positional.evolution")))
-              || !compatibleKeyedSchema(decoder, table)) return false;
+              || !PaimonReadPreflight.compatibleKeyedSchema(decoder, table)) return false;
           schemas.put(file.fileName(), decoder);
         }
       }
@@ -644,22 +644,8 @@ final class PaimonVersion {
   }
 
   static DataSplit bindHistoricalKeyedSchemas(FileStoreTable table, DataSplit split) {
-    if (!historicalKeyedSchemas(split).isEmpty()
-        || table.coreOptions().mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE) return split;
-    var current = table.schema();
-    var historical = new HashMap<Long, TableSchema>();
-    for (var file : split.dataFiles()) {
-      if (file.schemaId() == current.id()) continue;
-      TableSchema physical;
-      try {
-        physical = historical.computeIfAbsent(file.schemaId(), table.schemaManager()::schema);
-      } catch (RuntimeException unavailable) {
-        return split;
-      }
-      if (!compatibleKeyedSchema(physical, table) || !matchesOrcTimestamps(table, file, physical)) {
-        return split;
-      }
-    }
+    if (!historicalKeyedSchemas(split).isEmpty()) return split;
+    var historical = PaimonReadPreflight.historicalKeyedSchemas(table, split);
     return historical.isEmpty() ? split : new SchemaDataSplit(split, historical, Map.of());
   }
 
@@ -689,13 +675,6 @@ final class PaimonVersion {
     }
   }
 
-  private static boolean matchesOrcTimestamps(
-      FileStoreTable table, DataFileMeta file, TableSchema physical) {
-    return !file.fileFormat().equals("orc")
-        || legacyOrcTimestamp(Options.fromMap(physical.options()))
-            == legacyOrcTimestamp(table.coreOptions().toConfiguration());
-  }
-
   private static long registerChainSchema(
       Map<Long, TableSchema> layouts, long deltaId, TableSchema schema) {
     long alias = Long.MAX_VALUE - layouts.size();
@@ -715,40 +694,8 @@ final class PaimonVersion {
     return alias;
   }
 
-  private static boolean compatibleKeyedSchema(TableSchema physical, FileStoreTable delta) {
-    var logical = delta.schema();
-    if (delta.coreOptions().mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE
-        || !physical.primaryKeys().equals(logical.primaryKeys())
-        || !physical.partitionKeys().equals(logical.partitionKeys())) return false;
-    var routingFields = new java.util.HashSet<>(logical.primaryKeys());
-    routingFields.addAll(logical.partitionKeys());
-    routingFields.addAll(delta.coreOptions().sequenceField());
-    var storedFields = physical.idToFieldMap();
-    for (var expected : logical.fields()) {
-      var stored = storedFields.get(expected.id());
-      if (routingFields.contains(expected.name())) {
-        if (stored == null
-            || !stored.name().equals(expected.name())
-            || !stored.type().equals(expected.type())
-            || !java.util.Objects.equals(stored.defaultValue(), expected.defaultValue()))
-          return false;
-      } else if (stored == null) {
-        if (!expected.type().isNullable() || hasFieldDefault(expected)) return false;
-      } else if (!compatiblePayloadType(stored.type(), expected.type())
-          || hasFieldDefault(stored)
-          || hasFieldDefault(expected)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  private static boolean compatiblePayloadType(DataType stored, DataType expected) {
-    return stored.equals(expected)
-        || (stored.is(DataTypeFamily.INTEGER_NUMERIC)
-            && expected.is(DataTypeFamily.INTEGER_NUMERIC)
-            && stored.getTypeRoot() != expected.getTypeRoot()
-            && DataTypeCasts.supportsCast(stored, expected, false));
+  static boolean supportsImplicitCast(DataType stored, DataType expected) {
+    return DataTypeCasts.supportsCast(stored, expected, false);
   }
 
   private static final class SupplementalDataSplit extends DataSplit {
@@ -798,7 +745,11 @@ final class PaimonVersion {
   }
 
   static boolean hasFieldDefault(DataField field) {
-    return field.defaultValue() != null;
+    return fieldDefault(field) != null;
+  }
+
+  static String fieldDefault(DataField field) {
+    return field.defaultValue();
   }
 
   static boolean hasBlobColumns(FileStoreTable table) {

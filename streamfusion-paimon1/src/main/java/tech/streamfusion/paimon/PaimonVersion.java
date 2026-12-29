@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -52,10 +53,12 @@ import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeCasts;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FormatReaderMapping;
 import org.apache.paimon.utils.LongCounter;
@@ -367,33 +370,109 @@ final class PaimonVersion {
   }
 
   static DataSplit bindHistoricalKeyedSchemas(FileStoreTable table, DataSplit split) {
-    return split;
+    var historical = PaimonReadPreflight.historicalKeyedSchemas(table, split);
+    if (historical.isEmpty()
+        || historical.values().stream().anyMatch(schema -> hasLegacyDefaults(schema.options())))
+      return split;
+    return new HistoricalDataSplit(split, historical);
   }
 
   static Map<Long, TableSchema> historicalKeyedSchemas(DataSplit split) {
-    return Map.of();
+    return split instanceof HistoricalDataSplit ? ((HistoricalDataSplit) split).schemas : Map.of();
   }
 
   static TableSchema schemaForFileStatistics(DataSplit split, DataFileMeta file) {
-    return null;
+    return historicalKeyedSchemas(split).get(file.schemaId());
+  }
+
+  static boolean supportsImplicitCast(DataType stored, DataType expected) {
+    return DataTypeCasts.supportsImplicitCast(stored, expected);
+  }
+
+  /** Reader-local view of the released split, whose copy initializer is private in 1.0. */
+  private static final class HistoricalDataSplit extends DataSplit {
+    private static final long serialVersionUID = 1L;
+    private final DataSplit split;
+    private final Map<Long, TableSchema> schemas;
+
+    HistoricalDataSplit(DataSplit split, Map<Long, TableSchema> schemas) {
+      this.split = split;
+      this.schemas = schemas;
+    }
+
+    @Override
+    public long snapshotId() {
+      return split.snapshotId();
+    }
+
+    @Override
+    public BinaryRow partition() {
+      return split.partition();
+    }
+
+    @Override
+    public int bucket() {
+      return split.bucket();
+    }
+
+    @Override
+    public String bucketPath() {
+      return split.bucketPath();
+    }
+
+    @Override
+    public List<DataFileMeta> dataFiles() {
+      return split.dataFiles();
+    }
+
+    @Override
+    public List<DataFileMeta> beforeFiles() {
+      return split.beforeFiles();
+    }
+
+    @Override
+    public Optional<List<DeletionFile>> deletionFiles() {
+      return split.deletionFiles();
+    }
+
+    @Override
+    public Optional<List<DeletionFile>> beforeDeletionFiles() {
+      return split.beforeDeletionFiles();
+    }
+
+    @Override
+    public boolean isStreaming() {
+      return split.isStreaming();
+    }
+
+    @Override
+    public boolean rawConvertible() {
+      return split.rawConvertible();
+    }
+  }
+
+  private static boolean hasLegacyDefaults(Map<String, String> options) {
+    return options.keySet().stream()
+        .anyMatch(key -> key.startsWith("fields.") && key.endsWith(".default-value"));
   }
 
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
     var options = table.coreOptions();
     return PaimonCheckpointWriter.lookupDeletes(options)
-        || table.options().keySet().stream()
-            .anyMatch(
-                k ->
-                    k.startsWith("fields.")
-                        && (k.endsWith(".default-value")
-                            || (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
-                                && k.endsWith(".sequence-group"))))
+        || hasLegacyDefaults(table.options())
+        || (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
+            && table.options().keySet().stream()
+                .anyMatch(k -> k.startsWith("fields.") && k.endsWith(".sequence-group")))
         || PaimonCheckpointWriter.isPrivilegeProtected(table);
   }
 
   static boolean hasFieldDefault(DataField field) {
     // This release stores defaults in table options, which require the released reader.
     return false;
+  }
+
+  static String fieldDefault(DataField field) {
+    return null;
   }
 
   static boolean hasBlobColumns(FileStoreTable table) {
