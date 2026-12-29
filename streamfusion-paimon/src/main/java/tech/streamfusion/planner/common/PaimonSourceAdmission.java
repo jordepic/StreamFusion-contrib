@@ -9,7 +9,10 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.flink.LogicalTypeConversion;
 import org.apache.paimon.flink.source.DataTableSource;
+import org.apache.paimon.flink.source.FlinkTableSource;
+import org.apache.paimon.flink.source.SystemTableSource;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.system.AuditLogTable;
 import tech.streamfusion.operator.RowDataArrowConverter;
 import tech.streamfusion.paimon.NativePaimonSource;
 import tech.streamfusion.paimon.PaimonCodecs;
@@ -24,14 +27,25 @@ public final class PaimonSourceAdmission {
 
   public static String fallback(
       TableSourceTable resolved, RowType type, boolean streaming, boolean capturedEnumerator) {
-    if (resolved == null || !(resolved.tableSource() instanceof DataTableSource))
+    if (resolved == null || !(resolved.tableSource() instanceof FlinkTableSource))
       return "not a Paimon data-table source";
-    var source = (DataTableSource) resolved.tableSource();
-    if (resolved.isStreamingMode() != streaming
-        || (!capturedEnumerator && source.isUnbounded() != streaming))
+    var source = (FlinkTableSource) resolved.tableSource();
+    var sourceTable = source.getTable();
+    boolean auditLog =
+        capturedEnumerator
+            && source instanceof SystemTableSource
+            && sourceTable.getClass() == AuditLogTable.class;
+    if (!auditLog && !(source instanceof DataTableSource)) return "not a Paimon data-table source";
+    boolean unbounded = auditLog ? streaming : ((DataTableSource) source).isUnbounded();
+    if (resolved.isStreamingMode() != streaming || (!capturedEnumerator && unbounded != streaming))
       return "source execution mode does not match the planner";
-    if (!(source.getTable() instanceof FileStoreTable)) return "not a Paimon file-store table";
-    var table = (FileStoreTable) source.getTable();
+    var table =
+        auditLog
+            ? NativePaimonSource.checkpointFileTable(sourceTable)
+            : sourceTable instanceof FileStoreTable ? (FileStoreTable) sourceTable : null;
+    if (table == null) return "not a Paimon file-store or captured audit-log table";
+    if (auditLog && !"none".equals(table.options().getOrDefault("log.system", "none")))
+      return "Paimon audit logs over a separate log system require the released reader";
     CoreOptions options = table.coreOptions();
     String typeReason =
         capturedEnumerator
@@ -43,7 +57,7 @@ public final class PaimonSourceAdmission {
     if (!PaimonCodecs.available(options.fileFormatString())) {
       return "file.format requires an installed native Parquet or ORC module";
     }
-    if (source.isUnbounded()
+    if (unbounded
         && !(capturedEnumerator
             && (options.isChainTable()
                 || options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE))
@@ -51,7 +65,7 @@ public final class PaimonSourceAdmission {
         && options.changelogProducer() == CoreOptions.ChangelogProducer.NONE) {
       return "primary-key tailing requires a changelog producer";
     }
-    if (source.isUnbounded()
+    if (unbounded
         && !table.primaryKeys().isEmpty()
         && options.changelogFileFormat() != null
         && !PaimonCodecs.available(options.changelogFileFormat())) {
@@ -87,7 +101,8 @@ public final class PaimonSourceAdmission {
     if (!capturedEnumerator && options.dataFileThinMode()) {
       return "data-file.thin-mode requires the stock source";
     }
-    if (Boolean.parseBoolean(table.options().get("key-value-sequence-number.enabled"))) {
+    if (!auditLog
+        && Boolean.parseBoolean(table.options().get("key-value-sequence-number.enabled"))) {
       return "key-value-sequence-number.enabled requires the stock source";
     }
     if (!capturedEnumerator
@@ -125,7 +140,7 @@ public final class PaimonSourceAdmission {
           && (key.equals(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key())
               || key.equals(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()))) continue;
       if (capturedEnumerator
-          && !source.isUnbounded()
+          && !unbounded
           && (key.equals(FlinkConnectorOptions.SCAN_SPLIT_ENUMERATOR_BATCH_SIZE.key())
               || key.equals(FlinkConnectorOptions.SCAN_SPLIT_ENUMERATOR_ASSIGN_MODE.key()))) {
         continue;

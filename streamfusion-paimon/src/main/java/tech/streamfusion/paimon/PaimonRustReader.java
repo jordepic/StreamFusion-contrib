@@ -29,6 +29,7 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.system.AuditLogTable;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.SerializationUtils;
 import tech.streamfusion.arrow.ArrowConversion;
@@ -87,13 +88,20 @@ final class PaimonRustReader implements AutoCloseable {
 
   PaimonRustReader(FileStoreTable table, DataSplit split, RowType output, int rows, boolean raw)
       throws IOException {
-    this(table, split, output, output, rows, raw, null, false, null);
+    this(table, split, output, output, rows, raw, false, null, false, null);
+  }
+
+  static PaimonRustReader auditLog(
+      FileStoreTable table, DataSplit split, RowType output, int rows, boolean raw)
+      throws IOException {
+    return new PaimonRustReader(table, split, output, output, rows, raw, true, null, false, null);
   }
 
   static PaimonRustReader appendCompaction(
       FileStoreTable table, DataSplit split, RowType output, int rows, PaimonCompactMemory memory)
       throws IOException {
-    return new PaimonRustReader(table, split, output, output, rows, true, null, false, memory);
+    return new PaimonRustReader(
+        table, split, output, output, rows, true, false, null, false, memory);
   }
 
   static PaimonRustReader compaction(
@@ -110,6 +118,7 @@ final class PaimonRustReader implements AutoCloseable {
         layout.flinkWriteType,
         rows,
         false,
+        false,
         layout.keyColumns,
         dropDelete,
         null);
@@ -122,12 +131,13 @@ final class PaimonRustReader implements AutoCloseable {
       RowType output,
       int rows,
       boolean raw,
+      boolean auditLog,
       int[] physicalKeys,
       boolean dropDelete,
       PaimonCompactMemory memory)
       throws IOException {
     io = new Input(table.fileIO(), memory);
-    boolean kinds = !table.primaryKeys().isEmpty();
+    boolean kinds = !auditLog && !table.primaryKeys().isEmpty();
     List<Field> fields =
         new ArrayList<>(ArrowFileBatch.schema(ArrowConversion.toArrowSchema(output)).getFields());
     if (kinds && physicalKeys == null)
@@ -138,7 +148,7 @@ final class PaimonRustReader implements AutoCloseable {
       handle =
           NativePaimon.createReader(
               io,
-              descriptor(table, split, projection, raw, physicalKeys, dropDelete),
+              descriptor(table, split, projection, raw, auditLog, physicalKeys, dropDelete),
               schema.memoryAddress(),
               rows,
               memory == null ? table.coreOptions().sortSpillBufferSize() : memory.readerBytes,
@@ -176,6 +186,7 @@ final class PaimonRustReader implements AutoCloseable {
       DataSplit split,
       RowType output,
       boolean raw,
+      boolean auditLog,
       int[] physicalKeys,
       boolean dropDelete) {
     Map<String, Object> value = new LinkedHashMap<>();
@@ -183,12 +194,13 @@ final class PaimonRustReader implements AutoCloseable {
     schema.putIfAbsent("timeMillis", 0L);
     value.put("schema", schema);
     value.put("location", table.location().toString());
+    var fields = (auditLog ? new AuditLogTable(table).rowType() : table.rowType()).getFields();
     value.put(
         "projection",
         output.getFieldNames().stream()
             .map(
                 name ->
-                    table.rowType().getFields().stream()
+                    fields.stream()
                         .filter(field -> field.name().equals(name))
                         .findFirst()
                         .orElseThrow())
@@ -199,6 +211,7 @@ final class PaimonRustReader implements AutoCloseable {
     value.put("bucketPath", split.bucketPath());
     value.put("streaming", split.isStreaming());
     value.put("raw", raw);
+    if (auditLog) value.put("auditLog", true);
     if (physicalKeys != null)
       value.put("physical", Map.of("keys", physicalKeys, "dropDelete", dropDelete));
     value.put(

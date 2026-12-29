@@ -14,6 +14,9 @@ import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
 import org.apache.flink.core.execution.JobClient;
+import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.SimpleCounter;
+import org.apache.flink.runtime.testutils.InMemoryReporter;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.util.function.FunctionWithException;
@@ -26,6 +29,7 @@ import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.system.AuditLogTable;
 import org.apache.paimon.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -38,6 +42,212 @@ import tech.streamfusion.CheckpointHandoffFixture;
 
 class PaimonAlignedCheckpointHandoffTest {
   @TempDir Path directory;
+
+  @ParameterizedTest
+  @CsvSource({"parquet,false,true,true", "orc,true,false,true", "parquet,false,true,false"})
+  @Timeout(150)
+  void auditLogRowsContinueAcrossCheckpointHandoff(
+      String format, boolean includeSequence, boolean incremental, boolean keyed) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        !includeSequence || paimonOptionExists("TABLE_READ_SEQUENCE_NUMBER_ENABLED"));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(id BIGINT NOT NULL,v BIGINT"
+            + (keyed ? ",PRIMARY KEY(id) NOT ENFORCED" : "")
+            + ") WITH ('bucket'='1','write-only'='true',"
+            + (keyed ? "'changelog-producer'='input'," : "'bucket-key'='id',")
+            + "'continuous.discovery-interval'='100 ms','file.format'='"
+            + format
+            + "'"
+            + (includeSequence ? ",'table-read.sequence-number.enabled'='true'" : "")
+            + ")");
+    batch.executeSql(
+        "CREATE TABLE output_rows(kind STRING,seq BIGINT,id BIGINT,v BIGINT)"
+            + " WITH ('bucket'='1','bucket-key'='id','write-only'='true')");
+    var input = table("input_rows");
+    var output = table("output_rows");
+    commit(input, 1, GenericRow.of(1L, 10L));
+    String query =
+        "INSERT INTO output_rows SELECT rowkind,"
+            + (includeSequence ? "_SEQUENCE_NUMBER" : "CAST(0 AS BIGINT)")
+            + ",id,v FROM `input_rows$audit_log`";
+    var read =
+        (FunctionWithException<FileStoreTable, List<String>, Exception>)
+            table -> {
+              var builder = table.newReadBuilder();
+              var rows = new ArrayList<String>();
+              try (var reader = builder.newRead().createReader(builder.newScan().plan())) {
+                reader.forEachRemaining(
+                    row ->
+                        rows.add(
+                            row.getString(0)
+                                + ":"
+                                + row.getLong(1)
+                                + ":"
+                                + row.getLong(2)
+                                + ":"
+                                + row.getLong(3)));
+              }
+              Collections.sort(rows);
+              return rows;
+            };
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    try (var fixture =
+        new CheckpointHandoffFixture(
+            directory.resolve("checkpoints"), incremental, 250, 4, metrics)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("+I:0:1:10"), read);
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      if (keyed) {
+        commit(
+            input,
+            2,
+            GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1L, 10L),
+            GenericRow.ofKind(RowKind.UPDATE_AFTER, 1L, 12L),
+            GenericRow.of(2L, 20L));
+      } else {
+        commit(input, 2, GenericRow.of(2L, 20L), GenericRow.of(3L, 30L), GenericRow.of(4L, 40L));
+      }
+      var handoff =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      var after =
+          new ArrayList<>(
+              keyed
+                  ? List.of(
+                      "+I:0:1:10",
+                      includeSequence ? "-U:1:1:10" : "-U:0:1:10",
+                      includeSequence ? "+U:2:1:12" : "+U:0:1:12",
+                      includeSequence ? "+I:3:2:20" : "+I:0:2:20")
+                  : List.of("+I:0:1:10", "+I:0:2:20", "+I:0:3:30", "+I:0:4:40"));
+      Collections.sort(after);
+      await(handoff, output, after, read);
+      assertTrue(auditMetric(metrics, handoff, "nativePaimonSourceRows") > 0);
+      assertEquals(0, auditMetric(metrics, handoff, "paimonSourceFallbackRows"));
+      var next = fixture.checkpoint(handoff);
+      assertEquals(after, read.apply(output));
+      fixture.cancelAndWait(handoff);
+
+      if (keyed) {
+        commit(input, 3, GenericRow.ofKind(RowKind.DELETE, 2L, 20L), GenericRow.of(3L, 30L));
+        after.add(includeSequence ? "-D:4:2:20" : "-D:0:2:20");
+        after.add(includeSequence ? "+I:5:3:30" : "+I:0:3:30");
+      } else {
+        commit(input, 3, GenericRow.of(5L, 50L), GenericRow.of(6L, 60L));
+        after.addAll(List.of("+I:0:5:50", "+I:0:6:60"));
+      }
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              next,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      Collections.sort(after);
+      await(resumed, output, after, read);
+      assertTrue(auditMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
+      assertEquals(0, auditMetric(metrics, resumed, "paimonSourceFallbackRows"));
+      fixture.checkpoint(resumed);
+      assertEquals(after, read.apply(output));
+      fixture.cancelAndWait(resumed);
+    } finally {
+      metrics.close();
+    }
+    assertNativeAuditSnapshotOffset(input, includeSequence);
+  }
+
+  private static long auditMetric(InMemoryReporter metrics, JobClient job, String name) {
+    return metrics.getMetricsByGroup().entrySet().stream()
+        .filter(
+            entry ->
+                job.getJobID().toString().equals(entry.getKey().getAllVariables().get("<job_id>")))
+        .map(entry -> entry.getValue().get(name))
+        .filter(Counter.class::isInstance)
+        .distinct()
+        .mapToLong(metric -> ((Counter) metric).getCount())
+        .sum();
+  }
+
+  private static void assertNativeAuditSnapshotOffset(FileStoreTable input, boolean includeSequence)
+      throws Exception {
+    var audit = new AuditLogTable(input);
+    var names = audit.rowType().getFieldNames();
+    var read =
+        audit
+            .newReadBuilder()
+            .withProjection(
+                includeSequence
+                    ? new int[] {
+                      names.indexOf("id"),
+                      names.indexOf("_SEQUENCE_NUMBER"),
+                      names.indexOf("rowkind")
+                    }
+                    : new int[] {names.indexOf("id"), names.indexOf("rowkind")});
+    int kind = includeSequence ? 2 : 1;
+    var serializer = new FileStoreSourceSplitSerializer();
+    long checked = 0;
+    for (var split : read.newScan().plan().splits()) {
+      var expected = new ArrayList<String>();
+      try (var stock = read.newRead().createReader(split)) {
+        stock.forEachRemaining(
+            row ->
+                expected.add(
+                    row.getLong(0)
+                        + ":"
+                        + (includeSequence ? row.getLong(1) + ":" : "")
+                        + row.getString(kind)));
+      }
+      if (expected.size() < 2) continue;
+      var saved = new FileStoreSourceSplit("audit", split, 1);
+      var restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(saved));
+      var nativeRows = new SimpleCounter();
+      var fallbackRows = new SimpleCounter();
+      var actual = new ArrayList<String>();
+      try (var reader =
+          new NativePaimonSplitReader(input, read, read.newRead(), 1, -1)
+              .withAuditLog(true, true)
+              .withExecutionCounters(nativeRows, fallbackRows)) {
+        reader.handleSplitsChanges(new SplitsAddition<>(List.of(restored)));
+        while (true) {
+          var records = reader.fetch();
+          try {
+            if (!records.finishedSplits().isEmpty()) break;
+            assertEquals("audit", records.nextSplit());
+            var record = records.nextRecordFromSplit();
+            try (var root = record.batch().root()) {
+              for (int index = 0; index < root.getRowCount(); index++) {
+                actual.add(
+                    root.getVector(0).getObject(index)
+                        + ":"
+                        + (includeSequence ? root.getVector(1).getObject(index) + ":" : "")
+                        + root.getVector(kind).getObject(index));
+              }
+            }
+            assertEquals(1 + actual.size(), record.nextOffset());
+          } finally {
+            records.recycle();
+          }
+        }
+      }
+      assertEquals(expected.subList(1, expected.size()), actual);
+      assertEquals(actual.size(), nativeRows.getCount());
+      assertEquals(0, fallbackRows.getCount());
+      checked += actual.size();
+    }
+    assertTrue(checked > 0, "audit snapshot must resume inside a native split");
+  }
 
   @ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(strings = {"input", "none"})

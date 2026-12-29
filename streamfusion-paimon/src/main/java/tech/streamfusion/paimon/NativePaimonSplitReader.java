@@ -34,6 +34,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableRead;
+import org.apache.paimon.table.system.AuditLogTable;
 import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.operator.NativeAllocator;
 import tech.streamfusion.operator.NativeSourceRecord;
@@ -67,6 +68,8 @@ public final class NativePaimonSplitReader
   private boolean nativeOverwrites;
   private boolean nativeSnapshotsEnabled = true;
   private boolean carryRowKinds = true;
+  private boolean auditLog;
+  private boolean auditNative;
   private int[][] projectionPaths;
   private RowType projectedType;
   private RowType nativeDecodeType;
@@ -95,6 +98,12 @@ public final class NativePaimonSplitReader
     return this;
   }
 
+  NativePaimonSplitReader withAuditLog(boolean enabled, boolean unfiltered) {
+    auditLog = enabled;
+    auditNative = unfiltered;
+    return this;
+  }
+
   NativePaimonSplitReader withLimit(Long limit) {
     if (limit != null) remainingRows = limit;
     return this;
@@ -104,7 +113,10 @@ public final class NativePaimonSplitReader
     projectionPaths = paths;
     projectedType = type;
     if (paths != null) {
-      var fullType = (RowType) LogicalTypeConversion.toLogicalType(table.rowType());
+      var fullType =
+          (RowType)
+              LogicalTypeConversion.toLogicalType(
+                  auditLog ? new AuditLogTable(table).rowType() : table.rowType());
       // File readers project top-level columns. They decode a full struct before the
       // captured Paimon projection selects descendants from it.
       nativeDecodeType =
@@ -217,10 +229,11 @@ public final class NativePaimonSplitReader
       // starting a split which already emitted rows.
       if (remainingRows != Long.MAX_VALUE) remainingRows = Math.max(0, remainingRows - skip);
       if (remainingRows == 0 && skip == 0) return finishSplit();
-      if (releasedSplitRead) {
+      if (releasedSplitRead || (auditLog && !auditNative)) {
         // The captured TableRead owns authorization, schema resolution and wide timestamp decoding.
         rows = stock.createReader(current.split());
       } else if (nativeSnapshotsEnabled
+          && !auditLog
           && nativeOverwrites
           && (overwrite =
                   NativePaimonOverwriteReader.create(
@@ -228,14 +241,16 @@ public final class NativePaimonSplitReader
               != null) {
         nativeSnapshots++;
       } else if (canDecode(current)) {
+        var data = (DataSplit) current.split();
         rust =
-            new PaimonRustReader(
-                table, (DataSplit) current.split(), nativeDecodeType, batchRows, true);
+            auditLog
+                ? PaimonRustReader.auditLog(table, data, nativeDecodeType, batchRows, true)
+                : new PaimonRustReader(table, data, nativeDecodeType, batchRows, true);
       } else {
         if (nativeSnapshotsEnabled && current.split() instanceof DataSplit) {
           snapshot =
               NativePaimonSnapshotReader.create(
-                  table, (DataSplit) current.split(), nativeDecodeType, batchRows);
+                  table, (DataSplit) current.split(), nativeDecodeType, batchRows, auditLog);
         }
         if (snapshot != null) {
           nativeSnapshots++;
@@ -356,7 +371,8 @@ public final class NativePaimonSplitReader
     boolean eligible =
         (!primaryKey
                 || data.isStreaming()
-                || (nativeSnapshotsEnabled
+                || (!auditLog
+                    && nativeSnapshotsEnabled
                     && data.rawConvertible()
                     && data.dataFiles().stream().allMatch(f -> f.deleteRowCount().isPresent())))
             && !PaimonVersion.hasBeforeFiles(data)
@@ -383,6 +399,13 @@ public final class NativePaimonSplitReader
                     ArrowConversion.toArrowSchema(nativeDecodeType))
                 .getFields());
     List<String> names = new ArrayList<>(nativeDecodeType.getFieldNames());
+    if (auditLog) {
+      int kind = names.indexOf("rowkind");
+      if (kind >= 0) {
+        names.remove(kind);
+        fields.remove(kind);
+      }
+    }
     if (primaryKey && split.isStreaming()) {
       fields.add(Field.nullable(RowDataArrowConverter.ROW_KIND_COLUMN, new ArrowType.Int(8, true)));
       names.add("_VALUE_KIND");

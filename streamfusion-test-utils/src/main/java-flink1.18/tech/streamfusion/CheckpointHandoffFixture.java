@@ -12,6 +12,7 @@ import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.runtime.minicluster.MiniCluster;
 import org.apache.flink.runtime.minicluster.MiniClusterConfiguration;
 import org.apache.flink.runtime.testutils.CommonTestUtils;
+import org.apache.flink.runtime.testutils.InMemoryReporter;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.streaming.util.TestStreamEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
@@ -36,6 +37,16 @@ public final class CheckpointHandoffFixture implements AutoCloseable {
   public CheckpointHandoffFixture(
       Path checkpointDirectory, boolean incremental, long checkpointIntervalMillis, int slots)
       throws Exception {
+    this(checkpointDirectory, incremental, checkpointIntervalMillis, slots, null);
+  }
+
+  public CheckpointHandoffFixture(
+      Path checkpointDirectory,
+      boolean incremental,
+      long checkpointIntervalMillis,
+      int slots,
+      InMemoryReporter reporter)
+      throws Exception {
     this.checkpointIntervalMillis = checkpointIntervalMillis;
     configuration.set(StateBackendOptions.STATE_BACKEND, "rocksdb");
     configuration.set(CheckpointingOptions.INCREMENTAL_CHECKPOINTS, incremental);
@@ -49,7 +60,8 @@ public final class CheckpointHandoffFixture implements AutoCloseable {
     cluster =
         new MiniCluster(
             new MiniClusterConfiguration.Builder()
-                .setConfiguration(configuration)
+                .setConfiguration(
+                    reporter == null ? configuration : reporter.addToConfiguration(configuration))
                 .setNumTaskManagers(1)
                 .setNumSlotsPerTaskManager(slots)
                 .build());

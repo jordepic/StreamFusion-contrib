@@ -29,6 +29,8 @@ pub(crate) struct Task {
     raw: bool,
     files: Vec<File>,
     physical: Option<Physical>,
+    #[serde(default)]
+    audit_log: bool,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +95,7 @@ pub(crate) struct Reader {
     kinds: bool,
     filter_deletes: bool,
     physical: Option<Physical>,
+    audit_log: bool,
     resources: ResourceContext,
 }
 
@@ -107,6 +110,7 @@ impl Reader {
         compact_pool: Option<Arc<dyn MemoryPool>>,
     ) -> Self {
         let task: Task = serde_json::from_str(json).expect("Paimon read descriptor");
+        let audit_log = task.audit_log;
         let physical = task.physical;
         let filter_deletes = physical
             .as_ref()
@@ -164,6 +168,14 @@ impl Reader {
                 .expect("Paimon data split");
             let mut builder = table.new_read_builder();
             let mut projection = task.projection;
+            let streaming_audit = audit_log && task.streaming;
+            let audit_kinds = streaming_audit
+                && projection
+                    .iter()
+                    .any(|field| field.id() == ROW_KIND_FIELD_ID);
+            if streaming_audit {
+                projection.retain(|field| field.id() != ROW_KIND_FIELD_ID);
+            }
             if physical.is_some() {
                 projection.insert(
                     0,
@@ -188,7 +200,13 @@ impl Reader {
                 .with_read_type(projection)
                 .with_resources(resources.clone());
             let read = builder.new_read().expect("Paimon table reader");
-            if audit {
+            if streaming_audit {
+                if audit_kinds {
+                    read.to_arrow_with_row_kind(&[split])
+                } else {
+                    read.to_arrow(&[split])
+                }
+            } else if audit || audit_log {
                 AuditLogRead::new(read)
                     .expect("Paimon snapshot audit reader")
                     .to_arrow(&[split])
@@ -206,6 +224,7 @@ impl Reader {
             kinds,
             filter_deletes,
             physical,
+            audit_log,
             resources,
         }
     }
@@ -249,7 +268,19 @@ impl Reader {
         } else {
             None
         };
-        let columns: Vec<ArrayRef> = if let Some(physical) = &self.physical {
+        let columns: Vec<ArrayRef> = if self.audit_log {
+            self.output
+                .fields()
+                .iter()
+                .map(|field| {
+                    let column = batch
+                        .column_by_name(field.name())
+                        .expect("Paimon audit output column");
+                    streamfusion_bridge::timestamp::cast_array(column, field.data_type())
+                        .expect("Paimon audit output schema")
+                })
+                .collect()
+        } else if let Some(physical) = &self.physical {
             // The public audit reader chooses winners. Only arrange their stored columns here.
             physical
                 .keys

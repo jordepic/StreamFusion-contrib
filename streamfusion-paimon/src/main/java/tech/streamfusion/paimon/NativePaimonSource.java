@@ -19,7 +19,9 @@ import org.apache.paimon.flink.source.align.AlignedContinuousFileStoreSource;
 import org.apache.paimon.flink.utils.TableScanUtils;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.system.AuditLogTable;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.TaskOffHeapMemory;
 import tech.streamfusion.operator.WatermarkExpression;
@@ -38,6 +40,7 @@ public final class NativePaimonSource
   private int[][] projectionPaths;
   private RowType projectedType;
   private Long limit;
+  private boolean auditLog;
 
   public NativePaimonSource(
       FileStoreTable table, int[] projection, int batchRows, int rowtimeIndex) {
@@ -79,12 +82,31 @@ public final class NativePaimonSource
       RowType output,
       int batchRows,
       int rowtimeIndex,
-      WatermarkExpression watermarkExpression) {
+      WatermarkExpression watermarkExpression,
+      boolean auditLog) {
     if (!"none".equals(table.options().getOrDefault("log.system", "none"))) {
       return PaimonVersion.checkpointLogSource(
           table, released, output, rowtimeIndex, watermarkExpression);
     }
-    return fromCheckpoint(table, released, output, batchRows, rowtimeIndex, watermarkExpression);
+    var source =
+        fromCheckpoint(table, released, output, batchRows, rowtimeIndex, watermarkExpression);
+    if (source != null) source.auditLog = auditLog;
+    return source;
+  }
+
+  public static FileStoreTable checkpointFileTable(Table table) {
+    if (table instanceof FileStoreTable) return (FileStoreTable) table;
+    if (table.getClass() != AuditLogTable.class) return null;
+    try {
+      var field = AuditLogTable.class.getDeclaredField("wrapped");
+      if (field.trySetAccessible()) {
+        Object wrapped = field.get(table);
+        if (wrapped instanceof FileStoreTable) return (FileStoreTable) wrapped;
+      }
+    } catch (ReflectiveOperationException incompatible) {
+      return null;
+    }
+    return null;
   }
 
   public static NativePaimonSource fromCheckpoint(
@@ -229,6 +251,7 @@ public final class NativePaimonSource
           rowtimeIndex,
           watermarkExpression,
           !boundedBatch,
+          auditLog,
           projectionPaths,
           projectedType,
           limit);
@@ -241,6 +264,7 @@ public final class NativePaimonSource
         rowtimeIndex,
         watermarkExpression,
         !boundedBatch,
+        auditLog,
         projectionPaths,
         projectedType,
         limit);
