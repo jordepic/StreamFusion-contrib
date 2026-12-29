@@ -26,7 +26,7 @@ final class NativePaimonAlignedSourceReader extends NativePaimonSourceReader
       int rowtimeIndex,
       WatermarkExpression watermarkExpression,
       boolean carryRowKinds,
-      boolean auditLog,
+      NativePaimonSource.ReadMode readMode,
       int[][] projectionPaths,
       RowType projectedType,
       Long limit) {
@@ -38,7 +38,7 @@ final class NativePaimonAlignedSourceReader extends NativePaimonSourceReader
         rowtimeIndex,
         watermarkExpression,
         carryRowKinds,
-        auditLog,
+        readMode,
         projectionPaths,
         projectedType,
         limit);

@@ -10,9 +10,9 @@ import org.apache.paimon.flink.LogicalTypeConversion;
 import org.apache.paimon.flink.source.DataTableSource;
 import org.apache.paimon.flink.source.FlinkTableSource;
 import org.apache.paimon.flink.source.SystemTableSource;
-import org.apache.paimon.table.system.AuditLogTable;
 import tech.streamfusion.operator.RowDataArrowConverter;
 import tech.streamfusion.paimon.NativePaimonSource;
+import tech.streamfusion.paimon.NativePaimonSource.ReadMode;
 import tech.streamfusion.paimon.PaimonCodecs;
 
 /** Shared table, projection and reader-option admission for bounded and continuous Paimon scans. */
@@ -29,17 +29,18 @@ public final class PaimonSourceAdmission {
       return "not a Paimon data-table source";
     var source = (FlinkTableSource) resolved.tableSource();
     var sourceTable = source.getTable();
-    boolean auditLog =
+    boolean systemTable =
         capturedEnumerator
             && source instanceof SystemTableSource
-            && sourceTable.getClass() == AuditLogTable.class;
-    if (!auditLog && !(source instanceof DataTableSource)) return "not a Paimon data-table source";
+            && ReadMode.of(sourceTable) != ReadMode.DATA;
+    if (!systemTable && !(source instanceof DataTableSource))
+      return "not a Paimon data-table source";
     if (resolved.isStreamingMode() != streaming)
       return "source execution mode does not match the planner";
     var table = NativePaimonSource.checkpointFileTable(sourceTable);
-    if (table == null) return "not a Paimon file-store or captured audit-log table";
-    if (auditLog && !"none".equals(table.options().getOrDefault("log.system", "none")))
-      return "Paimon audit logs over a separate log system require the released reader";
+    if (table == null) return "not a Paimon file-store or captured audit-log or binlog table";
+    if (systemTable && !"none".equals(table.options().getOrDefault("log.system", "none")))
+      return "Paimon audit and binlog reads over a separate log system require the released reader";
     CoreOptions options = table.coreOptions();
     boolean checkpointKafka =
         capturedEnumerator && "kafka".equals(table.options().get("log.system"));

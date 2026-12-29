@@ -34,7 +34,6 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableRead;
-import org.apache.paimon.table.system.AuditLogTable;
 import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.operator.NativeAllocator;
 import tech.streamfusion.operator.NativeSourceRecord;
@@ -68,8 +67,8 @@ public final class NativePaimonSplitReader
   private boolean nativeOverwrites;
   private boolean nativeSnapshotsEnabled = true;
   private boolean carryRowKinds = true;
-  private boolean auditLog;
-  private boolean auditNative;
+  private NativePaimonSource.ReadMode readMode = NativePaimonSource.ReadMode.DATA;
+  private boolean systemReadUnfiltered;
   private int[][] projectionPaths;
   private RowType projectedType;
   private RowType nativeDecodeType;
@@ -98,9 +97,9 @@ public final class NativePaimonSplitReader
     return this;
   }
 
-  NativePaimonSplitReader withAuditLog(boolean enabled, boolean unfiltered) {
-    auditLog = enabled;
-    auditNative = unfiltered;
+  NativePaimonSplitReader withSystemRead(NativePaimonSource.ReadMode mode, boolean unfiltered) {
+    readMode = mode;
+    systemReadUnfiltered = unfiltered;
     return this;
   }
 
@@ -113,10 +112,7 @@ public final class NativePaimonSplitReader
     projectionPaths = paths;
     projectedType = type;
     if (paths != null) {
-      var fullType =
-          (RowType)
-              LogicalTypeConversion.toLogicalType(
-                  auditLog ? new AuditLogTable(table).rowType() : table.rowType());
+      var fullType = (RowType) LogicalTypeConversion.toLogicalType(readMode.rowType(table));
       // File readers project top-level columns. They decode a full struct before the
       // captured Paimon projection selects descendants from it.
       nativeDecodeType =
@@ -229,11 +225,12 @@ public final class NativePaimonSplitReader
       // starting a split which already emitted rows.
       if (remainingRows != Long.MAX_VALUE) remainingRows = Math.max(0, remainingRows - skip);
       if (remainingRows == 0 && skip == 0) return finishSplit();
-      if (releasedSplitRead || (auditLog && !auditNative)) {
+      if (releasedSplitRead
+          || (readMode != NativePaimonSource.ReadMode.DATA && !systemReadUnfiltered)) {
         // The captured TableRead owns authorization, schema resolution and wide timestamp decoding.
         rows = stock.createReader(current.split());
       } else if (nativeSnapshotsEnabled
-          && !auditLog
+          && readMode == NativePaimonSource.ReadMode.DATA
           && nativeOverwrites
           && (overwrite =
                   NativePaimonOverwriteReader.create(
@@ -242,15 +239,12 @@ public final class NativePaimonSplitReader
         nativeSnapshots++;
       } else if (canDecode(current)) {
         var data = (DataSplit) current.split();
-        rust =
-            auditLog
-                ? PaimonRustReader.auditLog(table, data, nativeDecodeType, batchRows, true)
-                : new PaimonRustReader(table, data, nativeDecodeType, batchRows, true);
+        rust = new PaimonRustReader(table, data, nativeDecodeType, batchRows, true, readMode);
       } else {
         if (nativeSnapshotsEnabled && current.split() instanceof DataSplit) {
           snapshot =
               NativePaimonSnapshotReader.create(
-                  table, (DataSplit) current.split(), nativeDecodeType, batchRows, auditLog);
+                  table, (DataSplit) current.split(), nativeDecodeType, batchRows, readMode);
         }
         if (snapshot != null) {
           nativeSnapshots++;
@@ -371,7 +365,7 @@ public final class NativePaimonSplitReader
     boolean eligible =
         (!primaryKey
                 || data.isStreaming()
-                || (!auditLog
+                || (readMode == NativePaimonSource.ReadMode.DATA
                     && nativeSnapshotsEnabled
                     && data.rawConvertible()
                     && data.dataFiles().stream().allMatch(f -> f.deleteRowCount().isPresent())))
@@ -396,10 +390,10 @@ public final class NativePaimonSplitReader
     List<Field> fields =
         new ArrayList<>(
             tech.streamfusion.arrow.ArrowFileBatch.schema(
-                    ArrowConversion.toArrowSchema(nativeDecodeType))
+                    ArrowConversion.toArrowSchema(readMode.fileProjection(nativeDecodeType)))
                 .getFields());
     List<String> names = new ArrayList<>(nativeDecodeType.getFieldNames());
-    if (auditLog) {
+    if (readMode != NativePaimonSource.ReadMode.DATA) {
       int kind = names.indexOf("rowkind");
       if (kind >= 0) {
         names.remove(kind);

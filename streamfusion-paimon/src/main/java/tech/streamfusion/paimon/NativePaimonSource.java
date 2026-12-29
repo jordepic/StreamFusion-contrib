@@ -22,6 +22,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.system.AuditLogTable;
+import org.apache.paimon.table.system.BinlogTable;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.TaskOffHeapMemory;
 import tech.streamfusion.operator.WatermarkExpression;
@@ -40,7 +41,41 @@ public final class NativePaimonSource
   private int[][] projectionPaths;
   private RowType projectedType;
   private Long limit;
-  private boolean auditLog;
+  private ReadMode readMode = ReadMode.DATA;
+
+  public enum ReadMode {
+    DATA,
+    AUDIT_LOG,
+    BINLOG;
+
+    public static ReadMode of(Table table) {
+      if (table.getClass() == BinlogTable.class) return BINLOG;
+      if (table.getClass() == AuditLogTable.class) return AUDIT_LOG;
+      return DATA;
+    }
+
+    org.apache.paimon.types.RowType rowType(FileStoreTable table) {
+      if (this == BINLOG) return new BinlogTable(table).rowType();
+      if (this == AUDIT_LOG) return new AuditLogTable(table).rowType();
+      return table.rowType();
+    }
+
+    RowType fileProjection(RowType output) {
+      if (this != BINLOG) return output;
+      var fields =
+          output.getFields().stream()
+              .map(
+                  f ->
+                      f.getType() instanceof org.apache.flink.table.types.logical.ArrayType
+                          ? new RowType.RowField(
+                              f.getName(),
+                              ((org.apache.flink.table.types.logical.ArrayType) f.getType())
+                                  .getElementType())
+                          : f)
+              .collect(java.util.stream.Collectors.toList());
+      return new RowType(output.isNullable(), fields);
+    }
+  }
 
   public NativePaimonSource(
       FileStoreTable table, int[] projection, int batchRows, int rowtimeIndex) {
@@ -83,20 +118,20 @@ public final class NativePaimonSource
       int batchRows,
       int rowtimeIndex,
       WatermarkExpression watermarkExpression,
-      boolean auditLog) {
+      ReadMode readMode) {
     if (!"none".equals(table.options().getOrDefault("log.system", "none"))) {
       return PaimonVersion.checkpointLogSource(
           table, released, output, rowtimeIndex, watermarkExpression);
     }
     var source =
         fromCheckpoint(table, released, output, batchRows, rowtimeIndex, watermarkExpression);
-    if (source != null) source.auditLog = auditLog;
+    if (source != null) source.readMode = readMode;
     return source;
   }
 
   public static FileStoreTable checkpointFileTable(Table table) {
     if (table instanceof FileStoreTable) return (FileStoreTable) table;
-    if (table.getClass() != AuditLogTable.class) return null;
+    if (ReadMode.of(table) == ReadMode.DATA) return null;
     try {
       var field = AuditLogTable.class.getDeclaredField("wrapped");
       if (field.trySetAccessible()) {
@@ -251,7 +286,7 @@ public final class NativePaimonSource
           rowtimeIndex,
           watermarkExpression,
           !boundedBatch,
-          auditLog,
+          readMode,
           projectionPaths,
           projectedType,
           limit);
@@ -264,7 +299,7 @@ public final class NativePaimonSource
         rowtimeIndex,
         watermarkExpression,
         !boundedBatch,
-        auditLog,
+        readMode,
         projectionPaths,
         projectedType,
         limit);

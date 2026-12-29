@@ -33,7 +33,7 @@ class NativePaimonSourceReader extends PaimonSourceReaderCompat {
       int rowtimeIndex,
       WatermarkExpression watermarkExpression,
       boolean carryRowKinds,
-      boolean auditLog,
+      NativePaimonSource.ReadMode readMode,
       int[][] projectionPaths,
       RowType projectedType,
       Long limit) {
@@ -45,7 +45,7 @@ class NativePaimonSourceReader extends PaimonSourceReaderCompat {
         rowtimeIndex,
         watermarkExpression,
         carryRowKinds,
-        auditLog,
+        readMode,
         projectionPaths,
         projectedType,
         limit,
@@ -64,7 +64,7 @@ class NativePaimonSourceReader extends PaimonSourceReaderCompat {
       int rowtimeIndex,
       WatermarkExpression watermarkExpression,
       boolean carryRowKinds,
-      boolean auditLog,
+      NativePaimonSource.ReadMode readMode,
       int[][] projectionPaths,
       RowType projectedType,
       Long limit,
@@ -85,7 +85,7 @@ class NativePaimonSourceReader extends PaimonSourceReaderCompat {
                     watermarkExpression)
                 .withMetrics(metrics)
                 .withRowKinds(carryRowKinds)
-                .withAuditLog(auditLog, NativePaimonOverwriteReader.unfiltered(read))
+                .withSystemRead(readMode, NativePaimonOverwriteReader.unfiltered(read))
                 .withProjection(projectionPaths, projectedType)
                 .withLimit(limit)
                 .withExecutionCounters(nativeRows, fallbackRows),

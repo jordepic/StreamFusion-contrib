@@ -36,6 +36,7 @@ import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.arrow.ArrowFileBatch;
 import tech.streamfusion.operator.NativeAllocator;
 import tech.streamfusion.operator.RowDataArrowConverter;
+import tech.streamfusion.paimon.NativePaimonSource.ReadMode;
 
 /** Released paimon-rust reads Java-selected files through Java's authenticated FileIO. */
 final class PaimonRustReader implements AutoCloseable {
@@ -88,20 +89,20 @@ final class PaimonRustReader implements AutoCloseable {
 
   PaimonRustReader(FileStoreTable table, DataSplit split, RowType output, int rows, boolean raw)
       throws IOException {
-    this(table, split, output, output, rows, raw, false, null, false, null);
+    this(table, split, output, rows, raw, ReadMode.DATA);
   }
 
-  static PaimonRustReader auditLog(
-      FileStoreTable table, DataSplit split, RowType output, int rows, boolean raw)
+  PaimonRustReader(
+      FileStoreTable table, DataSplit split, RowType output, int rows, boolean raw, ReadMode mode)
       throws IOException {
-    return new PaimonRustReader(table, split, output, output, rows, raw, true, null, false, null);
+    this(table, split, output, output, rows, raw, mode, null, false, null);
   }
 
   static PaimonRustReader appendCompaction(
       FileStoreTable table, DataSplit split, RowType output, int rows, PaimonCompactMemory memory)
       throws IOException {
     return new PaimonRustReader(
-        table, split, output, output, rows, true, false, null, false, memory);
+        table, split, output, output, rows, true, ReadMode.DATA, null, false, memory);
   }
 
   static PaimonRustReader compaction(
@@ -118,7 +119,7 @@ final class PaimonRustReader implements AutoCloseable {
         layout.flinkWriteType,
         rows,
         false,
-        false,
+        ReadMode.DATA,
         layout.keyColumns,
         dropDelete,
         null);
@@ -131,13 +132,13 @@ final class PaimonRustReader implements AutoCloseable {
       RowType output,
       int rows,
       boolean raw,
-      boolean auditLog,
+      ReadMode mode,
       int[] physicalKeys,
       boolean dropDelete,
       PaimonCompactMemory memory)
       throws IOException {
     io = new Input(table.fileIO(), memory);
-    boolean kinds = !auditLog && !table.primaryKeys().isEmpty();
+    boolean kinds = mode == ReadMode.DATA && !table.primaryKeys().isEmpty();
     List<Field> fields =
         new ArrayList<>(ArrowFileBatch.schema(ArrowConversion.toArrowSchema(output)).getFields());
     if (kinds && physicalKeys == null)
@@ -148,7 +149,7 @@ final class PaimonRustReader implements AutoCloseable {
       handle =
           NativePaimon.createReader(
               io,
-              descriptor(table, split, projection, raw, auditLog, physicalKeys, dropDelete),
+              descriptor(table, split, projection, raw, mode, physicalKeys, dropDelete),
               schema.memoryAddress(),
               rows,
               memory == null ? table.coreOptions().sortSpillBufferSize() : memory.readerBytes,
@@ -186,7 +187,7 @@ final class PaimonRustReader implements AutoCloseable {
       DataSplit split,
       RowType output,
       boolean raw,
-      boolean auditLog,
+      ReadMode mode,
       int[] physicalKeys,
       boolean dropDelete) {
     Map<String, Object> value = new LinkedHashMap<>();
@@ -194,7 +195,9 @@ final class PaimonRustReader implements AutoCloseable {
     schema.putIfAbsent("timeMillis", 0L);
     value.put("schema", schema);
     value.put("location", table.location().toString());
-    var fields = (auditLog ? new AuditLogTable(table).rowType() : table.rowType()).getFields();
+    // Binlog on disk has the same columns as audit. Rust wraps payload values after decoding.
+    var fields =
+        (mode != ReadMode.DATA ? new AuditLogTable(table).rowType() : table.rowType()).getFields();
     value.put(
         "projection",
         output.getFieldNames().stream()
@@ -211,7 +214,8 @@ final class PaimonRustReader implements AutoCloseable {
     value.put("bucketPath", split.bucketPath());
     value.put("streaming", split.isStreaming());
     value.put("raw", raw);
-    if (auditLog) value.put("auditLog", true);
+    if (mode == ReadMode.AUDIT_LOG) value.put("auditLog", true);
+    if (mode == ReadMode.BINLOG) value.put("binlog", true);
     if (physicalKeys != null)
       value.put("physical", Map.of("keys", physicalKeys, "dropDelete", dropDelete));
     value.put(

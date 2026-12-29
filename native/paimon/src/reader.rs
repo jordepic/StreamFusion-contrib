@@ -1,6 +1,7 @@
-use arrow::array::{ArrayRef, BooleanArray, Int8Array, StringArray};
-use arrow::compute::filter_record_batch;
-use arrow::datatypes::SchemaRef;
+use arrow::array::{ArrayRef, BooleanArray, Int8Array, ListArray, StringArray, UInt32Array};
+use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use arrow::compute::{concat_batches, filter_record_batch, take};
+use arrow::datatypes::{DataType as ArrowType, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use futures::StreamExt;
 use paimon::catalog::Identifier;
@@ -31,6 +32,8 @@ pub(crate) struct Task {
     physical: Option<Physical>,
     #[serde(default)]
     audit_log: bool,
+    #[serde(default)]
+    binlog: bool,
 }
 
 #[derive(Deserialize)]
@@ -96,7 +99,98 @@ pub(crate) struct Reader {
     filter_deletes: bool,
     physical: Option<Physical>,
     audit_log: bool,
+    binlog: Option<Binlog>,
     resources: ResourceContext,
+}
+
+struct Binlog {
+    streaming: bool,
+    pending: Option<RecordBatch>,
+}
+
+impl Binlog {
+    fn pack(&mut self, batch: Option<RecordBatch>, output: &SchemaRef) -> Option<RecordBatch> {
+        let more = batch.is_some();
+        let batch = match (self.pending.take(), batch) {
+            (Some(first), Some(rest)) => concat_batches(&rest.schema(), [&first, &rest])
+                .expect("Paimon binlog input batches"),
+            (Some(batch), None) | (None, Some(batch)) => batch,
+            (None, None) => return None,
+        };
+        let kinds = batch
+            .column_by_name(ROW_KIND_FIELD_NAME)
+            .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+            .expect("Paimon binlog row kinds");
+        let mut offsets = vec![0];
+        let mut end = 0;
+        while end < batch.num_rows() {
+            if self.streaming && kinds.value(end) == "-U" {
+                if end + 1 == batch.num_rows() && more {
+                    self.pending = Some(batch.slice(end, 1));
+                    break;
+                }
+                if end + 1 < batch.num_rows() {
+                    end += 1;
+                }
+            }
+            end += 1;
+            offsets.push(i32::try_from(end).expect("Paimon binlog Arrow offset"));
+        }
+        if end == 0 {
+            return None;
+        }
+        let rows = offsets.len() - 1;
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+        let columns = output
+            .fields()
+            .iter()
+            .map(|field| {
+                let column = batch
+                    .column_by_name(field.name())
+                    .expect("Paimon binlog output column");
+                let values = match field.name().as_str() {
+                    ROW_KIND_FIELD_NAME => {
+                        let last = UInt32Array::from_iter_values(
+                            offsets.iter().skip(1).map(|end| (*end - 1) as u32),
+                        );
+                        take(column, &last, None).expect("Paimon binlog row kind")
+                    }
+                    SEQUENCE_NUMBER_FIELD_NAME => {
+                        let first = UInt32Array::from_iter_values(
+                            offsets.iter().take(rows).map(|start| *start as u32),
+                        );
+                        take(column, &first, None).expect("Paimon binlog sequence")
+                    }
+                    _ => {
+                        let ArrowType::List(element) = field.data_type() else {
+                            panic!("Paimon binlog payload must be an Arrow list");
+                        };
+                        let values = streamfusion_bridge::timestamp::cast_array(
+                            &column.slice(0, end),
+                            element.data_type(),
+                        )
+                        .expect("Paimon binlog payload schema");
+                        Arc::new(ListArray::new(
+                            element.clone(),
+                            offsets.clone(),
+                            values,
+                            None,
+                        ))
+                    }
+                };
+                streamfusion_bridge::timestamp::cast_array(&values, field.data_type())
+                    .expect("Paimon binlog output schema")
+            })
+            .collect();
+        Some(
+            RecordBatch::try_new_with_options(
+                output.clone(),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )
+            .expect("Paimon binlog output batch"),
+        )
+    }
 }
 
 impl Reader {
@@ -110,7 +204,11 @@ impl Reader {
         compact_pool: Option<Arc<dyn MemoryPool>>,
     ) -> Self {
         let task: Task = serde_json::from_str(json).expect("Paimon read descriptor");
-        let audit_log = task.audit_log;
+        let audit_log = task.audit_log || task.binlog;
+        let binlog = task.binlog.then_some(Binlog {
+            streaming: task.streaming,
+            pending: None,
+        });
         let physical = task.physical;
         let filter_deletes = physical
             .as_ref()
@@ -168,6 +266,20 @@ impl Reader {
                 .expect("Paimon data split");
             let mut builder = table.new_read_builder();
             let mut projection = task.projection;
+            if task.binlog
+                && projection
+                    .iter()
+                    .all(|field| field.id() != ROW_KIND_FIELD_ID)
+            {
+                projection.insert(
+                    0,
+                    DataField::new(
+                        ROW_KIND_FIELD_ID,
+                        ROW_KIND_FIELD_NAME.into(),
+                        DataType::VarChar(VarCharType::string_type()),
+                    ),
+                );
+            }
             let streaming_audit = audit_log && task.streaming;
             let audit_kinds = streaming_audit
                 && projection
@@ -225,11 +337,28 @@ impl Reader {
             filter_deletes,
             physical,
             audit_log,
+            binlog,
             resources,
         }
     }
 
     pub fn next(&mut self) -> Option<RecordBatch> {
+        if let Some(binlog) = &mut self.binlog {
+            loop {
+                let batch = self
+                    .runtime
+                    .block_on(self.stream.next())
+                    .map(|batch| batch.expect("Paimon binlog file read"));
+                let exhausted = batch.is_none();
+                if batch.as_ref().is_some_and(|batch| batch.num_rows() == 0) {
+                    continue;
+                }
+                let packed = binlog.pack(batch, &self.output);
+                if packed.is_some() || exhausted {
+                    return packed;
+                }
+            }
+        }
         let batch = loop {
             let mut batch = self
                 .runtime
@@ -324,5 +453,67 @@ impl Reader {
 
     pub fn reserved(&self) -> usize {
         self.resources.metrics().reserved_memory_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{Field, Schema};
+
+    #[test]
+    fn binlog_pairs_across_batches_and_keeps_the_first_sequence() {
+        let input = Arc::new(Schema::new(vec![
+            Field::new(ROW_KIND_FIELD_NAME, ArrowType::Utf8, false),
+            Field::new(SEQUENCE_NUMBER_FIELD_NAME, ArrowType::Int64, false),
+            Field::new("v", ArrowType::Int64, true),
+        ]));
+        let element = Arc::new(Field::new("item", ArrowType::Int64, true));
+        let output = Arc::new(Schema::new(vec![
+            Field::new("v", ArrowType::List(element), false),
+            input.field(1).clone(),
+            input.field(0).clone(),
+        ]));
+        let batch = |kinds: Vec<&str>, sequences: Vec<i64>, values: Vec<Option<i64>>| {
+            RecordBatch::try_new(
+                input.clone(),
+                vec![
+                    Arc::new(StringArray::from(kinds)),
+                    Arc::new(Int64Array::from(sequences)),
+                    Arc::new(Int64Array::from(values)),
+                ],
+            )
+            .unwrap()
+        };
+        let mut reader = Binlog {
+            streaming: true,
+            pending: None,
+        };
+        let insert = batch(vec!["+I", "-U"], vec![11, 12], vec![Some(5), None]);
+        assert_eq!(reader.pack(Some(insert), &output).unwrap().num_rows(), 1);
+
+        let update = batch(vec!["+U", "-U"], vec![13, 14], vec![Some(7), Some(9)]);
+        let packed = reader.pack(Some(update), &output).unwrap();
+        let values = packed
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert_eq!(values.value_offsets(), &[0, 2]);
+        let child = values
+            .values()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(child.iter().collect::<Vec<_>>(), vec![None, Some(7)]);
+        assert_eq!(packed.column(1).as_ref(), &Int64Array::from(vec![12]));
+        assert_eq!(packed.column(2).as_ref(), &StringArray::from(vec!["+U"]));
+
+        let last = reader.pack(None, &output).unwrap();
+        assert_eq!(last.num_rows(), 1);
+        assert_eq!(last.column(1).as_ref(), &Int64Array::from(vec![14]));
+        assert_eq!(last.column(2).as_ref(), &StringArray::from(vec!["-U"]));
+        assert!(reader.pack(None, &output).is_none());
     }
 }

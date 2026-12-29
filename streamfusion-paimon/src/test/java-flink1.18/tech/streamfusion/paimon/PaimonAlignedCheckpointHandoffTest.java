@@ -21,6 +21,7 @@ import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.util.function.FunctionWithException;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.flink.source.FileStoreSourceSplit;
 import org.apache.paimon.flink.source.FileStoreSourceSplitSerializer;
@@ -30,6 +31,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.system.AuditLogTable;
+import org.apache.paimon.table.system.BinlogTable;
 import org.apache.paimon.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -39,15 +41,25 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import tech.streamfusion.CheckpointHandoffFixture;
+import tech.streamfusion.paimon.NativePaimonSource.ReadMode;
 
 class PaimonAlignedCheckpointHandoffTest {
   @TempDir Path directory;
 
   @ParameterizedTest
-  @CsvSource({"parquet,false,true,true", "orc,true,false,true", "parquet,false,true,false"})
+  @CsvSource({
+    "parquet,false,true,true,false",
+    "orc,true,false,true,false",
+    "parquet,false,true,false,false",
+    "parquet,false,true,true,true",
+    "orc,false,false,true,true",
+    "orc,true,false,true,true",
+    "parquet,false,true,false,true"
+  })
   @Timeout(150)
-  void auditLogRowsContinueAcrossCheckpointHandoff(
-      String format, boolean includeSequence, boolean incremental, boolean keyed) throws Exception {
+  void systemTableRowsContinueAcrossCheckpointHandoff(
+      String format, boolean includeSequence, boolean incremental, boolean keyed, boolean binlog)
+      throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(
         !includeSequence || paimonOptionExists("TABLE_READ_SEQUENCE_NUMBER_ENABLED"));
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
@@ -62,16 +74,22 @@ class PaimonAlignedCheckpointHandoffTest {
             + "'"
             + (includeSequence ? ",'table-read.sequence-number.enabled'='true'" : "")
             + ")");
+    String payloadType = binlog ? "ARRAY<BIGINT>" : "BIGINT";
     batch.executeSql(
-        "CREATE TABLE output_rows(kind STRING,seq BIGINT,id BIGINT,v BIGINT)"
-            + " WITH ('bucket'='1','bucket-key'='id','write-only'='true')");
+        "CREATE TABLE output_rows(kind STRING,seq BIGINT,id "
+            + payloadType
+            + ",v "
+            + payloadType
+            + ") WITH ('bucket'='1','bucket-key'='seq','write-only'='true')");
     var input = table("input_rows");
     var output = table("output_rows");
     commit(input, 1, GenericRow.of(1L, 10L));
     String query =
         "INSERT INTO output_rows SELECT rowkind,"
             + (includeSequence ? "_SEQUENCE_NUMBER" : "CAST(0 AS BIGINT)")
-            + ",id,v FROM `input_rows$audit_log`";
+            + ",id,v FROM `input_rows$"
+            + (binlog ? "binlog" : "audit_log")
+            + "`";
     var read =
         (FunctionWithException<FileStoreTable, List<String>, Exception>)
             table -> {
@@ -85,9 +103,9 @@ class PaimonAlignedCheckpointHandoffTest {
                                 + ":"
                                 + row.getLong(1)
                                 + ":"
-                                + row.getLong(2)
+                                + (binlog ? listValues(row.getArray(2)) : row.getLong(2))
                                 + ":"
-                                + row.getLong(3)));
+                                + (binlog ? listValues(row.getArray(3)) : row.getLong(3))));
               }
               Collections.sort(rows);
               return rows;
@@ -124,16 +142,21 @@ class PaimonAlignedCheckpointHandoffTest {
       var after =
           new ArrayList<>(
               keyed
-                  ? List.of(
-                      "+I:0:1:10",
-                      includeSequence ? "-U:1:1:10" : "-U:0:1:10",
-                      includeSequence ? "+U:2:1:12" : "+U:0:1:12",
-                      includeSequence ? "+I:3:2:20" : "+I:0:2:20")
+                  ? (binlog
+                      ? List.of(
+                          "+I:0:1:10",
+                          includeSequence ? "+U:1:1,1:10,12" : "+U:0:1,1:10,12",
+                          includeSequence ? "+I:3:2:20" : "+I:0:2:20")
+                      : List.of(
+                          "+I:0:1:10",
+                          includeSequence ? "-U:1:1:10" : "-U:0:1:10",
+                          includeSequence ? "+U:2:1:12" : "+U:0:1:12",
+                          includeSequence ? "+I:3:2:20" : "+I:0:2:20"))
                   : List.of("+I:0:1:10", "+I:0:2:20", "+I:0:3:30", "+I:0:4:40"));
       Collections.sort(after);
       await(handoff, output, after, read);
-      assertTrue(auditMetric(metrics, handoff, "nativePaimonSourceRows") > 0);
-      assertEquals(0, auditMetric(metrics, handoff, "paimonSourceFallbackRows"));
+      assertTrue(sourceMetric(metrics, handoff, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, handoff, "paimonSourceFallbackRows"));
       var next = fixture.checkpoint(handoff);
       assertEquals(after, read.apply(output));
       fixture.cancelAndWait(handoff);
@@ -157,18 +180,24 @@ class PaimonAlignedCheckpointHandoffTest {
       assertEquals(graph, fixture.vertices(resumed));
       Collections.sort(after);
       await(resumed, output, after, read);
-      assertTrue(auditMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
-      assertEquals(0, auditMetric(metrics, resumed, "paimonSourceFallbackRows"));
+      assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
       fixture.checkpoint(resumed);
       assertEquals(after, read.apply(output));
       fixture.cancelAndWait(resumed);
     } finally {
       metrics.close();
     }
-    assertNativeAuditSnapshotOffset(input, includeSequence);
+    assertNativeSystemTableOffset(input, includeSequence, binlog);
   }
 
-  private static long auditMetric(InMemoryReporter metrics, JobClient job, String name) {
+  private static String listValues(InternalArray values) {
+    return java.util.stream.IntStream.range(0, values.size())
+        .mapToObj(index -> values.isNullAt(index) ? "null" : Long.toString(values.getLong(index)))
+        .collect(java.util.stream.Collectors.joining(","));
+  }
+
+  private static long sourceMetric(InMemoryReporter metrics, JobClient job, String name) {
     return metrics.getMetricsByGroup().entrySet().stream()
         .filter(
             entry ->
@@ -180,9 +209,9 @@ class PaimonAlignedCheckpointHandoffTest {
         .sum();
   }
 
-  private static void assertNativeAuditSnapshotOffset(FileStoreTable input, boolean includeSequence)
-      throws Exception {
-    var audit = new AuditLogTable(input);
+  private static void assertNativeSystemTableOffset(
+      FileStoreTable input, boolean includeSequence, boolean binlog) throws Exception {
+    var audit = binlog ? new BinlogTable(input) : new AuditLogTable(input);
     var names = audit.rowType().getFieldNames();
     var read =
         audit
@@ -204,7 +233,7 @@ class PaimonAlignedCheckpointHandoffTest {
         stock.forEachRemaining(
             row ->
                 expected.add(
-                    row.getLong(0)
+                    (binlog ? listValues(row.getArray(0)) : row.getLong(0))
                         + ":"
                         + (includeSequence ? row.getLong(1) + ":" : "")
                         + row.getString(kind)));
@@ -217,7 +246,7 @@ class PaimonAlignedCheckpointHandoffTest {
       var actual = new ArrayList<String>();
       try (var reader =
           new NativePaimonSplitReader(input, read, read.newRead(), 1, -1)
-              .withAuditLog(true, true)
+              .withSystemRead(binlog ? ReadMode.BINLOG : ReadMode.AUDIT_LOG, true)
               .withExecutionCounters(nativeRows, fallbackRows)) {
         reader.handleSplitsChanges(new SplitsAddition<>(List.of(restored)));
         while (true) {
@@ -228,8 +257,14 @@ class PaimonAlignedCheckpointHandoffTest {
             var record = records.nextRecordFromSplit();
             try (var root = record.batch().root()) {
               for (int index = 0; index < root.getRowCount(); index++) {
+                var id = root.getVector(0).getObject(index);
                 actual.add(
-                    root.getVector(0).getObject(index)
+                    (binlog
+                            ? ((List<?>) id)
+                                .stream()
+                                    .map(String::valueOf)
+                                    .collect(java.util.stream.Collectors.joining(","))
+                            : id)
                         + ":"
                         + (includeSequence ? root.getVector(1).getObject(index) + ":" : "")
                         + root.getVector(kind).getObject(index));

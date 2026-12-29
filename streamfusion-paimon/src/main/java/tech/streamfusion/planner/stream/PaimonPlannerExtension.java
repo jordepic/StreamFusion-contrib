@@ -19,9 +19,9 @@ import org.apache.paimon.flink.source.DataTableSource;
 import org.apache.paimon.flink.source.FlinkTableSource;
 import org.apache.paimon.flink.source.SystemTableSource;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.table.system.AuditLogTable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import tech.streamfusion.paimon.NativePaimonSource.ReadMode;
 import tech.streamfusion.planner.NativeConfig;
 import tech.streamfusion.planner.NativePlannerExtension;
 import tech.streamfusion.planner.common.PaimonBatchSource;
@@ -94,9 +94,9 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
     if (resolved == null || !(resolved.tableSource() instanceof FlinkTableSource)) return null;
     var connector = (FlinkTableSource) resolved.tableSource();
     var sourceTable = connector.getTable();
-    boolean auditLog =
-        connector instanceof SystemTableSource && sourceTable.getClass() == AuditLogTable.class;
-    if (!auditLog && !(connector instanceof DataTableSource)) return null;
+    var readMode =
+        connector instanceof SystemTableSource ? ReadMode.of(sourceTable) : ReadMode.DATA;
+    if (readMode == ReadMode.DATA && !(connector instanceof DataTableSource)) return null;
     var output = FlinkTypeFactory$.MODULE$.toLogicalRowType(scan.getRowType());
     String reason =
         NativeConfig.operatorEnabled("paimonSource")
@@ -122,7 +122,7 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
               original,
               table,
               output,
-              auditLog,
+              readMode,
               java.util.Arrays.stream(resolved.abilitySpecs())
                   .noneMatch(FilterPushDownSpec.class::isInstance));
       if (splitReader != null) {
@@ -150,7 +150,7 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
             4096,
             watermark == null ? -1 : watermark.rowtimeIndex,
             watermark == null ? null : watermark.expression,
-            auditLog);
+            readMode);
     if (source == null) {
       fallback.accept("the released Paimon source factory, projection or limit is unsupported");
       return null;

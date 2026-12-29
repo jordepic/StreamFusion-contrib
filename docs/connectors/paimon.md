@@ -2183,11 +2183,13 @@ projections to Arrow batches, including the validity of nullable parent rows. Fo
 consumer retention, the original monitor retains its snapshot cursor, the native reader decodes
 its assigned splits, and the released watermark operator supplies event-time progress when
 configured. The checkpoint-aligned source uses the released enumerator's checkpoint events.
-The captured `$audit_log` source also resumes its released splits. Eligible Parquet and ORC
-splits decode `rowkind` as a data column and retain `_SEQUENCE_NUMBER` when enabled on
-Paimon 2.0. The native reader merges snapshot rows and decodes each change in a streaming
-split in file order. Filtered audit reads and layouts that require Paimon's released split
-decoding retain their captured reader semantics.
+The captured `$audit_log` and `$binlog` sources also resume their released splits. Eligible
+Parquet and ORC splits decode `rowkind` as a data column and retain `_SEQUENCE_NUMBER` when
+enabled on Paimon 2.0. The native reader merges snapshot rows and decodes streaming changes in
+file order. For `$binlog`, it packs each before/after update pair into one row with array
+payloads, even across batch boundaries. The checkpoint cursor counts those packed rows.
+Filtered system table reads and layouts that require Paimon's released split decoding keep
+using that decoder.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this

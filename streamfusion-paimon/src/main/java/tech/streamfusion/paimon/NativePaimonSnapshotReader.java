@@ -29,7 +29,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
   private PaimonRustReader reader;
   private final String[] names;
   private final int batchRows;
-  private final boolean auditLog;
+  private final NativePaimonSource.ReadMode readMode;
   private long peakBytes;
 
   /** Returns null before emission when the split retains Java snapshot semantics. */
@@ -39,7 +39,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       org.apache.flink.table.types.logical.RowType outputType,
       int batchRows)
       throws IOException {
-    return create(table, split, outputType, batchRows, false);
+    return create(table, split, outputType, batchRows, NativePaimonSource.ReadMode.DATA);
   }
 
   static NativePaimonSnapshotReader create(
@@ -47,7 +47,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       DataSplit split,
       org.apache.flink.table.types.logical.RowType outputType,
       int batchRows,
-      boolean auditLog)
+      NativePaimonSource.ReadMode readMode)
       throws IOException {
     CoreOptions options = table.coreOptions();
     boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
@@ -64,7 +64,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
     if (!PaimonVersion.hasKeyValueStore(table)
         || PaimonVersion.hasBeforeFiles(split)
         || split.isStreaming()
-        || (!auditLog && split.rawConvertible())
+        || (readMode == NativePaimonSource.ReadMode.DATA && split.rawConvertible())
         || (table.bucketMode() != BucketMode.HASH_FIXED
             && table.bucketMode() != BucketMode.HASH_DYNAMIC)
         || (options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE
@@ -116,7 +116,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       }
     }
     NativePaimonSnapshotReader reader =
-        new NativePaimonSnapshotReader(table, split, sections, outputType, batchRows, auditLog);
+        new NativePaimonSnapshotReader(table, split, sections, outputType, batchRows, readMode);
     if (!reader.withinRowGroupBudget()) {
       return null;
     }
@@ -157,19 +157,20 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       List<List<SortedRun>> sections,
       org.apache.flink.table.types.logical.RowType outputType,
       int batchRows,
-      boolean auditLog) {
+      NativePaimonSource.ReadMode readMode) {
     this.outputType = outputType;
     this.table = table;
     this.split = split;
     this.sections = sections;
     this.batchRows = batchRows;
-    this.auditLog = auditLog;
+    this.readMode = readMode;
     RowType keys =
         new RowType(
             PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor.EXTRACTOR.keyFields(table.schema()));
-    RowType values = (RowType) LogicalTypeConversion.toDataType(outputType);
+    RowType values =
+        (RowType) LogicalTypeConversion.toDataType(readMode.fileProjection(outputType));
     var valueFields = new ArrayList<>(values.getFields());
-    if (auditLog)
+    if (readMode != NativePaimonSource.ReadMode.DATA)
       valueFields.removeIf(field -> !table.rowType().getFieldNames().contains(field.name()));
     for (String name : table.coreOptions().sequenceField()) {
       if (!outputType.getFieldNames().contains(name)) {
@@ -192,10 +193,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
 
   public VectorSchemaRoot next() throws IOException {
     if (reader == null)
-      reader =
-          auditLog
-              ? PaimonRustReader.auditLog(table, split, outputType, batchRows, false)
-              : new PaimonRustReader(table, split, outputType, batchRows, false);
+      reader = new PaimonRustReader(table, split, outputType, batchRows, false, readMode);
     VectorSchemaRoot result = reader.next();
     peakBytes = Math.max(peakBytes, reader.reservedBytes());
     return result;
