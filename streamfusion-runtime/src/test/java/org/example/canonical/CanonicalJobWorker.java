@@ -122,13 +122,17 @@ public final class CanonicalJobWorker {
       config.setString("execution.savepoint.ignore-unclaimed-state", "false");
       config.setString("execution.savepoint.restore-mode", "NO_CLAIM");
     }
+    var submitted =
+        new java.util.concurrent.atomic.AtomicReference<
+            org.apache.flink.runtime.jobgraph.JobGraph>();
     MiniCluster cluster =
-        new MiniCluster(
+        CanonicalWorkerCompat.cluster(
             new MiniClusterConfiguration.Builder()
                 .setConfiguration(config)
                 .setNumTaskManagers(1)
                 .setNumSlotsPerTaskManager(Math.max(2, parallelism))
-                .build());
+                .build(),
+            submitted::set);
     cluster.start();
     StreamExecutionEnvironment environment =
         new TestStreamEnvironment(
@@ -420,7 +424,8 @@ public final class CanonicalJobWorker {
           int expected =
               Integer.parseInt(
                   Files.readString(root.resolve("required-over-distinct-views")).trim());
-          var registrations = canonicalRegistrations(table);
+          var registrations =
+              canonicalRegistrations(table, exactHandoff, job.getJobID(), submitted.get());
           int owners = 0;
           for (var bound : registrations.values()) {
             var field = bound.getClass().getDeclaredField("contract");
@@ -454,7 +459,9 @@ public final class CanonicalJobWorker {
               Integer.parseInt(
                   Files.readString(root.resolve("required-extrema-key-fields")).trim());
           int owners = 0;
-          for (var bound : canonicalRegistrations(table).values()) {
+          for (var bound :
+              canonicalRegistrations(table, exactHandoff, job.getJobID(), submitted.get())
+                  .values()) {
             var field = bound.getClass().getDeclaredField("contract");
             field.setAccessible(true);
             Object contract = field.get(bound);
@@ -853,7 +860,16 @@ public final class CanonicalJobWorker {
   }
 
   private static java.util.Map<?, ?> canonicalRegistrations(
-      org.apache.flink.table.api.TableEnvironment table) throws Exception {
+      org.apache.flink.table.api.TableEnvironment table,
+      boolean exactHandoff,
+      org.apache.flink.api.common.JobID job,
+      org.apache.flink.runtime.jobgraph.JobGraph submitted)
+      throws Exception {
+    if (exactHandoff) {
+      if (submitted == null || !submitted.getJobID().equals(job))
+        throw new AssertionError("Missing the submitted checkpoint handoff graph");
+      return CanonicalWorkerCompat.submittedContracts(submitted);
+    }
     String encoded =
         table
             .getConfig()

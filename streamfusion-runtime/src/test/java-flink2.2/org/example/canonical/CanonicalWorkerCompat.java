@@ -3,6 +3,16 @@ package org.example.canonical;
 final class CanonicalWorkerCompat {
   private CanonicalWorkerCompat() {}
 
+  static org.apache.flink.runtime.minicluster.MiniCluster cluster(
+      org.apache.flink.runtime.minicluster.MiniClusterConfiguration config,
+      java.util.function.Consumer<org.apache.flink.runtime.jobgraph.JobGraph> submitted) {
+    return new org.apache.flink.runtime.minicluster.MiniCluster(config);
+  }
+
+  static java.util.Map<?, ?> submittedContracts(org.apache.flink.runtime.jobgraph.JobGraph job) {
+    throw new UnsupportedOperationException("This stock checkpoint fixture requires Flink 1.18");
+  }
+
   static boolean supportsHandoffExecutor() {
     return false;
   }

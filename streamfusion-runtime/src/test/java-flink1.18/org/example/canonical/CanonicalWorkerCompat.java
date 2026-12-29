@@ -3,6 +3,33 @@ package org.example.canonical;
 final class CanonicalWorkerCompat {
   private CanonicalWorkerCompat() {}
 
+  static org.apache.flink.runtime.minicluster.MiniCluster cluster(
+      org.apache.flink.runtime.minicluster.MiniClusterConfiguration config,
+      java.util.function.Consumer<org.apache.flink.runtime.jobgraph.JobGraph> submitted) {
+    return new org.apache.flink.runtime.minicluster.MiniCluster(config) {
+      @Override
+      public java.util.concurrent.CompletableFuture<org.apache.flink.api.common.JobSubmissionResult>
+          submitJob(org.apache.flink.runtime.jobgraph.JobGraph job) {
+        submitted.accept(job);
+        return super.submitJob(job);
+      }
+    };
+  }
+
+  static java.util.Map<?, ?> submittedContracts(org.apache.flink.runtime.jobgraph.JobGraph job)
+      throws Exception {
+    // The planner clears its temporary options after handing the original graph to the executor.
+    var settings = job.getCheckpointingSettings();
+    var serialized = settings == null ? null : settings.getDefaultStateBackend();
+    if (serialized == null) throw new AssertionError("Missing the submitted checkpoint backend");
+    var backend = serialized.deserializeValue(Thread.currentThread().getContextClassLoader());
+    if (!backend.getClass().getName().equals("tech.streamfusion.state.CanonicalStateBackend"))
+      throw new AssertionError("Missing the submitted canonical state backend: " + backend);
+    var field = backend.getClass().getDeclaredField("contracts");
+    field.setAccessible(true);
+    return (java.util.Map<?, ?>) field.get(backend);
+  }
+
   static boolean supportsHandoffExecutor() {
     return true;
   }
