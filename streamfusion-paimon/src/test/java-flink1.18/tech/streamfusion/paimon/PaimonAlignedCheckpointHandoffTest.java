@@ -1632,7 +1632,9 @@ class PaimonAlignedCheckpointHandoffTest {
         "staged-descriptor",
         "staged-descriptor-orc",
         "inline-parquet",
-        "inline-orc"
+        "inline-orc",
+        "inline-filtered-parquet",
+        "inline-filtered-orc"
       })
   @Timeout(150)
   void blobPayloadAndNativeDataFilesSurviveAlignedCheckpointHandoff(String mode) throws Exception {
@@ -1643,6 +1645,7 @@ class PaimonAlignedCheckpointHandoffTest {
     openCatalog(batch);
     boolean descriptors = !mode.startsWith("raw");
     boolean inline = mode.startsWith("inline");
+    boolean indexed = mode.startsWith("inline-filtered");
     boolean orc = mode.endsWith("orc");
     for (String name : List.of("input_rows", "output_rows")) {
       batch.executeSql(
@@ -1655,10 +1658,12 @@ class PaimonAlignedCheckpointHandoffTest {
               + (inline ? "'blob-descriptor-field'" : "'blob-field'")
               + "='picture','write-only'='true','blob-as-descriptor'='"
               + descriptors
-              + "')");
+              + "'"
+              + (indexed ? ",'file-index.bitmap.columns'='k'" : "")
+              + ")");
     }
     String first = blobInput(1, 10, descriptors);
-    String extra = inline ? "" : "(-1," + first + "),";
+    String extra = inline && !indexed ? "" : "(-1," + first + "),";
     batch
         .executeSql(
             "INSERT INTO input_rows VALUES "
@@ -1671,7 +1676,9 @@ class PaimonAlignedCheckpointHandoffTest {
         .await();
     var input = table("input_rows");
     var read = input.newReadBuilder();
-    if (!inline) read.withFilter(new PredicateBuilder(input.rowType()).greaterOrEqual(0, 0L));
+    var predicate = new PredicateBuilder(input.rowType());
+    if (indexed) read.withFilter(predicate.in(0, List.of(0L, 1L, 2L, 3L, 4L)));
+    else if (!inline) read.withFilter(predicate.greaterOrEqual(0, 0L));
     var splits = read.newScan().plan().splits();
     assertEquals(1, splits.size());
     var split = splits.get(0);
@@ -1692,7 +1699,7 @@ class PaimonAlignedCheckpointHandoffTest {
     var output = table("output_rows").copy(java.util.Map.of("blob-as-descriptor", "false"));
     String query =
         "INSERT INTO output_rows SELECT k,picture FROM input_rows"
-            + (inline ? "" : " WHERE k >= 0");
+            + (indexed ? " WHERE k IN (0,1,2,3,4)" : inline ? "" : " WHERE k >= 0");
     var expected = new ArrayList<>(List.of("0:null", blobOutput(1, 10), blobOutput(4, 10)));
     var metrics = InMemoryReporter.createWithRetainedMetrics();
     try (var fixture =
@@ -1707,7 +1714,7 @@ class PaimonAlignedCheckpointHandoffTest {
       batch
           .executeSql(
               "INSERT INTO input_rows VALUES "
-                  + (inline ? "" : "(-2," + second + "),")
+                  + (inline && !indexed ? "" : "(-2," + second + "),")
                   + "(2,"
                   + second
                   + ")")

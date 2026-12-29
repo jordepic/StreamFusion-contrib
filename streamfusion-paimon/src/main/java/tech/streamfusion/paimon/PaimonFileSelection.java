@@ -11,13 +11,17 @@ import java.util.Optional;
 import java.util.function.Function;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValueFileStore;
+import org.apache.paimon.fileindex.bitmap.ApplyBitmapIndexRecordReader;
+import org.apache.paimon.fileindex.bitmap.BitmapIndexResult;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
+import org.apache.paimon.io.DataFileRecordReader;
 import org.apache.paimon.io.KeyValueFileReaderFactory;
 import org.apache.paimon.mergetree.SortedRun;
 import org.apache.paimon.operation.MergeFileSplitRead;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.reader.EmptyFileRecordReader;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.shade.org.apache.orc.StripeInformation;
 import org.apache.paimon.shade.org.apache.orc.impl.RecordReaderImpl;
@@ -177,6 +181,39 @@ final class PaimonFileSelection {
     }
   }
 
+  static Selection evolutionRanges(TableRead stock, DataSplit split) throws IOException {
+    if (split.dataFiles().size() != 1
+        || split.deletionFiles().stream().flatMap(List::stream).anyMatch(java.util.Objects::nonNull)
+        || !eligibleFiles(split)) return null;
+    var file = split.dataFiles().get(0);
+    Long firstRowId = PaimonVersion.firstRowId(file);
+    if (firstRowId == null) return null;
+
+    // The released Data Evolution reader builds the exact per-file predicate and index selection.
+    // Inspect its file reader without consuming payload rows, then pass absolute row IDs to Rust.
+    try (var reader = stock.createReader(split)) {
+      var selection = new Selection();
+      if (reader instanceof EmptyFileRecordReader) return selection;
+      Object fileReader = reader;
+      RoaringBitmap32 bitmap = null;
+      if (reader instanceof ApplyBitmapIndexRecordReader) {
+        var result =
+            (BitmapIndexResult)
+                field(ApplyBitmapIndexRecordReader.class, reader, "fileIndexResult");
+        bitmap = result.get();
+        fileReader = field(ApplyBitmapIndexRecordReader.class, reader, "reader");
+      }
+      if (!(fileReader instanceof DataFileRecordReader)) return null;
+      var formatReader =
+          (FileRecordReader<?>) field(DataFileRecordReader.class, fileReader, "reader");
+      return appendRanges(file, formatReader, bitmap, firstRowId, false, selection)
+          ? selection
+          : null;
+    } catch (ReflectiveOperationException incompatible) {
+      return null;
+    }
+  }
+
   private static boolean hasReaderSelection(ReadBuilder read) throws IllegalAccessException {
     for (var field : ReadBuilderImpl.class.getDeclaredFields()) {
       switch (field.getName()) {
@@ -317,25 +354,32 @@ final class PaimonFileSelection {
       throws IOException {
     try (var fileRead =
         PaimonVersion.metadataReader(table, split, file, projection, filters, mapping)) {
-      if (fileRead.rows == null) return true;
-      var selected = fileRead.index == null ? selection : new Selection();
-      boolean valid =
-          file.fileFormat().equals("orc")
-              ? appendOrcRanges(
-                  fileRead.rows,
-                  file.rowCount(),
-                  fileOffset,
-                  hasDeletes || fileRead.index != null,
-                  selected)
-              : appendParquetRanges(fileRead.rows, file.rowCount(), fileOffset, selected.ranges);
-      if (valid && fileRead.index != null) {
-        selection.orcBatchRows = Math.max(selection.orcBatchRows, selected.orcBatchRows);
-        appendIndexRanges(fileRead.index, fileOffset, selected.ranges, selection.ranges);
-      }
-      return valid;
+      return appendRanges(file, fileRead.rows, fileRead.index, fileOffset, hasDeletes, selection);
     } catch (ReflectiveOperationException incompatible) {
       return false;
     }
+  }
+
+  private static boolean appendRanges(
+      DataFileMeta file,
+      FileRecordReader<?> rows,
+      RoaringBitmap32 index,
+      long fileOffset,
+      boolean hasDeletes,
+      Selection selection)
+      throws IOException, ReflectiveOperationException {
+    if (rows == null) return true;
+    var selected = index == null ? selection : new Selection();
+    boolean valid =
+        file.fileFormat().equals("orc")
+            ? appendOrcRanges(
+                rows, file.rowCount(), fileOffset, hasDeletes || index != null, selected)
+            : appendParquetRanges(rows, file.rowCount(), fileOffset, selected.ranges);
+    if (valid && index != null) {
+      selection.orcBatchRows = Math.max(selection.orcBatchRows, selected.orcBatchRows);
+      appendIndexRanges(index, fileOffset, selected.ranges, selection.ranges);
+    }
+    return valid;
   }
 
   private static void appendIndexRanges(

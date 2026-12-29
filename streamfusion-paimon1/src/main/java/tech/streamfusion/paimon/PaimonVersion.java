@@ -389,6 +389,10 @@ final class PaimonVersion {
     return false;
   }
 
+  static Long firstRowId(DataFileMeta file) {
+    return null;
+  }
+
   static boolean mergedEvolutionKeepsOffsets(FileStoreTable table, DataSplit split) {
     return false;
   }

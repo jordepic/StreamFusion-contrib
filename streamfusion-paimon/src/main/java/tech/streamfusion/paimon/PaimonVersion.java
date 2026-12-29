@@ -489,6 +489,10 @@ final class PaimonVersion {
     return read.getClass() == DataEvolutionTableRead.class;
   }
 
+  static Long firstRowId(DataFileMeta file) {
+    return file.firstRowId();
+  }
+
   static boolean mergedEvolutionKeepsOffsets(FileStoreTable table, DataSplit split) {
     var files = split.dataFiles();
     if (files.isEmpty()

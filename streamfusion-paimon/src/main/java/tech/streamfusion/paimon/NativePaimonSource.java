@@ -164,8 +164,8 @@ public final class NativePaimonSource
       if (readMode == ReadMode.DATA
           && Boolean.parseBoolean(table.options().get("data-evolution.enabled"))
           && PaimonFileSelection.metadataOnlyEvolution(read, read.newRead())) {
-        return "Paimon uses the released split decoder where Data Evolution predicates change"
-            + " checkpoint offsets";
+        return "Paimon uses the released split decoder for unsupported Data Evolution checkpoint"
+            + " split selections";
       }
       return "Paimon uses the released split decoder for predicate-pruned checkpoint offsets";
     }

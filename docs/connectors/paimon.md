@@ -2282,8 +2282,9 @@ both restores.
 For append BLOB tables, the native Data Evolution reader aligns Parquet or ORC data files
 with external scalar, array, and map BLOB payloads. It also reads inline descriptors.
 Checkpoint positions count logical rows after combining the files. Flink applies residual
-predicates on merged groups when the released reader keeps all rows. The released decoder
-handles single-file predicate pruning, indexed groups, and BLOB views that require catalog
+predicates on merged groups when the released reader keeps all rows. For single-file splits,
+StreamFusion applies the released format and bitmap-index selection before counting restored rows.
+The released decoder handles indexed merged groups and BLOB views that require catalog
 resolution. Paimon writes external payloads while StreamFusion encodes the ordinary Parquet
 and ORC columns. Recovery tests verify the saved cursor, payload bytes, and committed output
 across both restores.

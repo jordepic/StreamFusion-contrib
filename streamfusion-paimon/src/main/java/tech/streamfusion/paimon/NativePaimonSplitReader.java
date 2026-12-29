@@ -402,6 +402,20 @@ public final class NativePaimonSplitReader
             && data != null
             && readMode == NativePaimonSource.ReadMode.DATA
             && PaimonVersion.mergedEvolutionKeepsOffsets(fileTable, data);
+    if (!nativePredicateRead
+        && !mergedEvolutionKeepsOffsets
+        && metadataOnlyEvolution
+        && data != null
+        && readMode == NativePaimonSource.ReadMode.DATA
+        && canDecode(fileTable, data)) {
+      var ranges = PaimonFileSelection.evolutionRanges(stock, data);
+      if (ranges != null && orcSelectionWithinBudget(fileTable, data, ranges)) {
+        rust =
+            new PaimonRustReader(
+                fileTable, data, nativeDecodeType, batchRows, true, readMode, ranges);
+        return;
+      }
+    }
     if ((!nativePredicateRead && !mergedEvolutionKeepsOffsets) || splitWithOrcDeletes) {
       // Apply the released file selection before counting rows against the saved cursor.
       var selection =
