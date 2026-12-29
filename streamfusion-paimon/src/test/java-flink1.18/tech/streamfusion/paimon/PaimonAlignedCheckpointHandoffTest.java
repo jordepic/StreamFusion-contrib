@@ -3,7 +3,6 @@ package tech.streamfusion.paimon;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -860,22 +859,26 @@ class PaimonAlignedCheckpointHandoffTest {
               + format
               + "')");
       var sequenceOrdered = table("sequence_rows");
-      commit(sequenceOrdered, 1, GenericRow.of(3072L, BinaryString.fromString("old")));
-      commit(sequenceOrdered, 2, GenericRow.of(3072L, BinaryString.fromString("new")));
+      commit(sequenceOrdered, 1, GenericRow.of(1L, BinaryString.fromString("pruned")));
+      commit(
+          sequenceOrdered,
+          2,
+          GenericRow.of(3072L, BinaryString.fromString("old")),
+          GenericRow.of(3073L, BinaryString.fromString("kept")));
+      commit(sequenceOrdered, 3, GenericRow.of(3072L, BinaryString.fromString("new")));
       var sequenceRead = sequenceOrdered.newReadBuilder().withFilter(keyFilter);
       var seqSplits = sequenceRead.newScan().plan().splits();
       assertEquals(1, seqSplits.size());
       var seqSplit = (DataSplit) seqSplits.get(0);
       assertFalse(seqSplit.rawConvertible());
-      var selection = PaimonFileSelection.capture(sequenceOrdered, sequenceRead);
-      assertNotNull(selection);
-      var sections =
-          new org.apache.paimon.mergetree.compact.IntervalPartition(
-                  seqSplit.dataFiles(), PaimonVersion.keyComparator(sequenceOrdered))
-              .partition();
-      assertNull(
-          selection.mergedRanges(seqSplit, sections, false),
-          "the native merge must keep stock snapshot-based sequence ordering");
+      assertEquals(2, seqSplit.dataFiles().size());
+      var sequenceRows = new ArrayList<String>();
+      try (var rows = sequenceRead.newRead().createReader(seqSplit)) {
+        rows.forEachRemaining(row -> sequenceRows.add(row.getLong(0) + ":" + row.getString(1)));
+      }
+      assertEquals(List.of("3072:new", "3073:kept"), sequenceRows);
+      assertNativeSplitSuffix(sequenceOrdered, sequenceRead, seqSplit, 0, sequenceRows);
+      assertNativeSplitSuffix(sequenceOrdered, sequenceRead, seqSplit, 1, sequenceRows);
     }
     var stock = new ArrayList<String>();
     try (var rows = read.newRead().createReader(splits.get(0))) {
