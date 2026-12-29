@@ -1,13 +1,27 @@
 package tech.streamfusion.compat;
 
 import org.apache.flink.api.common.functions.RuntimeContext;
+import org.apache.flink.core.memory.ManagedMemoryUseCase;
+import org.apache.flink.runtime.execution.Environment;
 import org.apache.flink.runtime.operators.coordination.OperatorEventDispatcher;
+import org.apache.flink.streaming.api.graph.StreamConfig;
 import org.apache.flink.streaming.api.operators.Output;
 import org.apache.flink.streaming.api.operators.StreamOperatorParameters;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 
 public final class RuntimeCompat {
   private RuntimeCompat() {}
+
+  public static long operatorManagedMemoryBytes(Environment environment, StreamConfig config) {
+    return environment
+        .getMemoryManager()
+        .computeMemorySize(
+            config.getManagedMemoryFractionOperatorUseCaseOfSlot(
+                ManagedMemoryUseCase.OPERATOR,
+                environment.getJobConfiguration(),
+                environment.getTaskManagerInfo().getConfiguration(),
+                environment.getUserCodeClassLoader().asClassLoader()));
+  }
 
   public static org.apache.flink.table.runtime.generated.GeneratedProjection
       tableFunctionProjection(

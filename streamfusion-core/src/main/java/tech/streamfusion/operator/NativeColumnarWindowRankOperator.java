@@ -11,13 +11,13 @@ import org.apache.flink.api.common.operators.ProcessingTimeService.ProcessingTim
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
-import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
-import org.apache.flink.core.memory.ManagedMemoryUseCase;
+import org.apache.flink.table.types.logical.RowType;
 import tech.streamfusion.Native;
-import tech.streamfusion.planner.FlinkKeyGroupUtils;
+import tech.streamfusion.compat.RuntimeCompat;
 import tech.streamfusion.operator.window.stream.FlinkWindowMetrics;
 import tech.streamfusion.operator.window.stream.WindowTimeDomain;
+import tech.streamfusion.planner.FlinkKeyGroupUtils;
 import tech.streamfusion.state.RocksDBNativeStateSupport;
 
 /**
@@ -371,13 +371,7 @@ public class NativeColumnarWindowRankOperator extends AbstractNativeStatefulOper
     if (stockSortDescriptor.length != 0) {
       var environment = getContainingTask().getEnvironment();
       var manager = environment.getMemoryManager();
-      long bytes =
-          manager.computeMemorySize(
-              getOperatorConfig()
-                  .getManagedMemoryFractionOperatorUseCaseOfSlot(
-                      ManagedMemoryUseCase.OPERATOR,
-                      environment.getTaskManagerInfo().getConfiguration(),
-                      environment.getUserCodeClassLoader().asClassLoader()));
+      long bytes = RuntimeCompat.operatorManagedMemoryBytes(environment, getOperatorConfig());
       if (bytes > 0) {
         Native.configureWindowRankerPages(
             handle,
