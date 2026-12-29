@@ -15,8 +15,11 @@ import org.apache.paimon.flink.FlinkRowWrapper;
 import org.apache.paimon.flink.LogicalTypeConversion;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.mergetree.SortedRun;
-import org.apache.paimon.mergetree.compact.LoserTree;
+import org.apache.paimon.mergetree.compact.DeduplicateMergeFunction;
+import org.apache.paimon.mergetree.compact.ReducerMergeFunctionWrapper;
+import org.apache.paimon.mergetree.compact.SortMergeReader;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
@@ -27,18 +30,17 @@ import org.apache.paimon.utils.UserDefinedSeqComparator;
 import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.arrow.ArrowReader;
 
-/**
- * Selects the winners of a chain merge using native reads of just its keys and sequence columns.
- */
-final class PaimonChainSelection {
-  private PaimonChainSelection() {}
+/** Selects snapshot merge winners using native reads of the keys and sequence columns. */
+final class PaimonSnapshotSelection {
+  private PaimonSnapshotSelection() {}
 
   static PaimonFileSelection.Selection select(
       FileStoreTable table,
       DataSplit split,
       List<List<SortedRun>> sections,
       PaimonFileSelection.Selection stock,
-      int batchRows)
+      int batchRows,
+      boolean chainTombstones)
       throws IOException {
     var options = table.coreOptions();
     if (options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE) return null;
@@ -46,7 +48,7 @@ final class PaimonChainSelection {
     var keys = table.schema().trimmedPrimaryKeysFields();
     var sequenceNames = new ArrayList<>(options.sequenceField());
     // The released chain reader substitutes the same logical partition in each file.
-    sequenceNames.removeAll(table.partitionKeys());
+    if (chainTombstones) sequenceNames.removeAll(table.partitionKeys());
     var fields = new ArrayList<>(keys);
     for (String name : sequenceNames) {
       if (fields.stream().noneMatch(field -> field.name().equals(name))) {
@@ -62,7 +64,6 @@ final class PaimonChainSelection {
     var sequenceOrder =
         UserDefinedSeqComparator.create(
             type, sequenceNames, options.sequenceFieldSortOrderIsAscending());
-    int systemSequence = fields.size() - 2;
     var copy = new InternalRowSerializer(type);
     var inputFiles = new ArrayList<InputFile>();
     var byName = new HashMap<String, InputFile>();
@@ -79,7 +80,7 @@ final class PaimonChainSelection {
     long rangeCount = 0;
     long rangeBudget = options.sortSpillBufferSize() / 64;
     for (var section : sections) {
-      var runs = new ArrayList<RecordReader<Cursor>>();
+      var runs = new ArrayList<RecordReader<KeyValue>>();
       for (var run : section) {
         runs.add(
             new Cursor(
@@ -87,33 +88,32 @@ final class PaimonChainSelection {
                 flinkType,
                 run.files().stream().map(file -> byName.get(file.fileName())).iterator(),
                 stock,
-                batchRows));
+                batchRows,
+                split.bucketPath(),
+                chainTombstones));
       }
-      // Use the released chain merge's comparator order and run order, including exact ties.
-      try (var tree =
-          new LoserTree<>(
+      // Reuse the released comparator, including differences between versions on ties.
+      try (var merge =
+          SortMergeReader.createSortMergeReader(
               runs,
-              (left, right) -> keyOrder.compare(right.row, left.row),
-              (left, right) -> {
-                int order = sequenceOrder == null ? 0 : sequenceOrder.compare(right.row, left.row);
-                return order == 0
-                    ? Long.compare(
-                        right.row.getLong(systemSequence), left.row.getLong(systemSequence))
-                    : order;
-              })) {
-        tree.initializeIfNeeded();
+              keyOrder,
+              sequenceOrder,
+              new ReducerMergeFunctionWrapper(
+                  DeduplicateMergeFunction.factory(options.toConfiguration()).create()),
+              options.sortEngine())) {
         InternalRow previous = null;
-        while (true) {
-          tree.adjustForNextLoop();
-          var winner = tree.popWinner();
-          if (winner == null) break;
-          if (previous != null && keyOrder.compare(previous, winner.row) >= 0) return null;
-          previous = copy.toBinaryRow(winner.row);
-          for (var candidate = tree.popWinner(); candidate != null; candidate = tree.popWinner()) {
-            if (!options.ignoreDelete() || !candidate.deleted()) winner = candidate;
+        for (var batch = merge.readBatch(); batch != null; batch = merge.readBatch()) {
+          try {
+            for (var value = batch.next(); value != null; value = batch.next()) {
+              if (previous != null && keyOrder.compare(previous, value.key()) >= 0) return null;
+              previous = copy.toBinaryRow(value.key());
+              var winner = (Cursor) value;
+              if (winner.isAdd() && winner.file.keep(winner.position) && ++rangeCount > rangeBudget)
+                return null;
+            }
+          } finally {
+            batch.releaseBatch();
           }
-          if (!winner.deleted() && winner.file.keep(winner.position) && ++rangeCount > rangeBudget)
-            return null;
         }
       }
     }
@@ -146,12 +146,15 @@ final class PaimonChainSelection {
     }
   }
 
-  private static final class Cursor implements RecordReader<Cursor> {
+  private static final class Cursor extends KeyValue implements RecordReader<KeyValue> {
     private final FileStoreTable table;
     private final org.apache.flink.table.types.logical.RowType type;
     private final java.util.Iterator<InputFile> files;
     private final List<long[]> selection;
     private final int batchRows;
+    private final String bucketPath;
+    private final boolean chainTombstones;
+    private final boolean snapshotOrdering;
     private NativePaimonFileReader fileReader;
     private VectorSchemaRoot batch;
     private ArrowReader arrow;
@@ -161,6 +164,7 @@ final class PaimonChainSelection {
     private InputFile file;
     private InternalRow row;
     private long position;
+    private long appendSnapshotId;
     private boolean started;
 
     Cursor(
@@ -168,21 +172,26 @@ final class PaimonChainSelection {
         org.apache.flink.table.types.logical.RowType type,
         java.util.Iterator<InputFile> files,
         PaimonFileSelection.Selection stock,
-        int batchRows) {
+        int batchRows,
+        String bucketPath,
+        boolean chainTombstones) {
       this.table = table;
       this.type = type;
       this.files = files;
       this.selection = stock == null ? null : stock.ranges;
       this.batchRows = batchRows;
+      this.bucketPath = bucketPath;
+      this.chainTombstones = chainTombstones;
+      this.snapshotOrdering = PaimonVersion.snapshotSequenceOrdering(table.coreOptions());
     }
 
     @Override
-    public RecordIterator<Cursor> readBatch() {
+    public RecordIterator<KeyValue> readBatch() {
       if (started) return null;
       started = true;
       return new RecordIterator<>() {
         @Override
-        public Cursor next() throws IOException {
+        public KeyValue next() throws IOException {
           return advance() ? Cursor.this : null;
         }
 
@@ -197,15 +206,23 @@ final class PaimonChainSelection {
       while (true) {
         if (batch != null && index < batch.getRowCount()) {
           position++;
-          if (selected()) {
+          boolean vectorDeleted = deletion != null && deletion.isDeleted(position - file.offset);
+          if (selected() && (!vectorDeleted || chainTombstones)) {
             arrow.read(index++);
+            int systemSequence = type.getFieldCount() - 2;
+            long sequence = appendSnapshotId >= 0 ? appendSnapshotId : row.getLong(systemSequence);
+            var kind =
+                vectorDeleted
+                    ? RowKind.DELETE
+                    : RowKind.fromByteValue(row.getByte(systemSequence + 1));
+            replace(row, sequence, kind, row);
             return true;
           }
           index++;
           continue;
         }
         if (Thread.currentThread().isInterrupted())
-          throw new InterruptedIOException("Paimon chain selection cancelled");
+          throw new InterruptedIOException("Paimon snapshot selection cancelled");
         if (batch != null) {
           batch.close();
           batch = null;
@@ -226,6 +243,11 @@ final class PaimonChainSelection {
         position = file.offset - 1;
         range = firstRange();
         var data = file.metadata;
+        // Append commits stamp the snapshot ID in the file metadata.
+        appendSnapshotId =
+            snapshotOrdering && data.fileSource().orElseThrow() == FileSource.APPEND
+                ? data.minSequenceNumber()
+                : -1;
         deletion =
             file.deletion == null ? null : DeletionVector.read(table.fileIO(), file.deletion);
         fileReader =
@@ -234,7 +256,7 @@ final class PaimonChainSelection {
                     data.fileFormat(),
                     PaimonVersion.legacyOrcTimestamp(table.coreOptions().toConfiguration())),
                 table.fileIO(),
-                new Path(data.externalPath().orElseThrow()),
+                new Path(data.externalPath().orElse(bucketPath + "/" + data.fileName())),
                 data.fileSize(),
                 ArrowConversion.toArrowSchema(type),
                 type.getFieldNames().toArray(String[]::new),
@@ -258,11 +280,6 @@ final class PaimonChainSelection {
       if (selection == null) return true;
       while (range < selection.size() && selection.get(range)[1] < position) range++;
       return range < selection.size() && selection.get(range)[0] <= position;
-    }
-
-    boolean deleted() {
-      return (deletion != null && deletion.isDeleted(position - file.offset))
-          || RowKind.fromByteValue(row.getByte(type.getFieldCount() - 1)).isRetract();
     }
 
     @Override

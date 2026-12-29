@@ -238,6 +238,9 @@ and nested ROW keys through ordinary SQL and compiled plans.
 Full checkpoint controls also cover deduplication on ROW keys, nested payloads in window
 deduplication and temporal sort, and rank with BIGINT and DECIMAL ordering across
 append-only, updating and retracting inputs.
+They cover bounded processing-time ROWS and event-time ROWS and RANGE windows, and event-time
+OVER timer cleanup in keyed and global plans. Additional cases cover retracting mini-batch
+aggregates and sink materialization with arrays, binary values and nested ROW keys.
 Grouped JVM UDFs cover wide DECIMAL, nanosecond timestamps, composite and nested ROW keys,
 DECIMAL arrays and binary keys in eager, one-phase and two-phase mini-batch plans.
 

@@ -78,13 +78,20 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
     CoreOptions options = table.coreOptions();
     boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
     boolean aggregate = options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
+    boolean snapshotOrdering = PaimonVersion.snapshotSequenceOrdering(options);
+    boolean selectWinners = selectChainWinners || snapshotOrdering;
+    if (snapshotOrdering
+        && (readMode != NativePaimonSource.ReadMode.DATA
+            || options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE
+            || split.dataFiles().stream().anyMatch(f -> f.fileSource().isEmpty()))) {
+      return null;
+    }
     boolean removeOnDelete =
         options.toConfiguration().get(CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE);
     if (aggregate
         && (NativePaimonCompactRewriter.unsupportedMergeReason(table) != null
             || !options.sequenceField().isEmpty()
-            || options.ignoreDelete()
-            || PaimonVersion.snapshotSequenceOrdering(options))) {
+            || options.ignoreDelete())) {
       return null;
     }
     if (partial) {
@@ -114,7 +121,8 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
                         || !PaimonRustReader.supports(table, split, f)
                         || f.minSequenceNumber() < 0
                         || f.maxSequenceNumber() < f.minSequenceNumber()
-                        || f.rowCount() - 1 > f.maxSequenceNumber() - f.minSequenceNumber()
+                        || (!snapshotOrdering
+                            && f.rowCount() - 1 > f.maxSequenceNumber() - f.minSequenceNumber())
                         || (aggregate && f.deleteRowCount().orElse(1L) != 0)
                         || (partial
                             && (options.ignoreDelete()
@@ -147,7 +155,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
         new IntervalPartition(split.dataFiles(), PaimonVersion.keyComparator(table)).partition();
     for (List<SortedRun> section : sections) {
       if (section.size() > Math.min(256, options.sortSpillThreshold())
-          || (!selectChainWinners && PaimonReadPreflight.overlappingSequences(section))) {
+          || (!selectWinners && PaimonReadPreflight.overlappingSequences(section))) {
         return null;
       }
     }
@@ -156,13 +164,18 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
     if (!reader.withinRowGroupBudget()) {
       return null;
     }
+    if (selectWinners && selection == null) {
+      selection = PaimonFileSelection.unfiltered(table, RowType.of());
+      if (selection == null) return null;
+    }
     if (selection != null) {
-      reader.selectedRows = selection.mergedRanges(split, sections, selectChainWinners);
+      reader.selectedRows = selection.mergedRanges(split, sections, selectWinners);
       if (reader.selectedRows == null) return null;
     }
-    if (selectChainWinners) {
+    if (selectWinners) {
       reader.selectedRows =
-          PaimonChainSelection.select(table, split, sections, reader.selectedRows, batchRows);
+          PaimonSnapshotSelection.select(
+              table, split, sections, reader.selectedRows, batchRows, selectChainWinners);
       if (reader.selectedRows == null) return null;
     }
     return reader;

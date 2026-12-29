@@ -47,6 +47,9 @@ public final class PaimonSourceAdmission {
     if (table == null) return "not a Paimon file-store or captured audit-log or binlog table";
     if (systemTable && !"none".equals(table.options().getOrDefault("log.system", "none")))
       return "Paimon audit and binlog reads over a separate log system require the released reader";
+    if (systemTable && Boolean.parseBoolean(table.options().get("sequence.snapshot-ordering")))
+      return "Paimon audit and binlog reads with snapshot sequence ordering require the released"
+                 + " reader";
     CoreOptions options = table.coreOptions();
     String typeReason =
         capturedEnumerator

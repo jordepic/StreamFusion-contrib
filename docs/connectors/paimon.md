@@ -2213,8 +2213,12 @@ ORC splits outside the native read memory budget use the released decoder.
 For raw file scans with pushed predicates, StreamFusion also applies the released Paimon file
 index decision and intersects any per-file bitmap hits with the selected physical rows.
 Scans with incompatible schema changes, other formats, or unsupported ORC row-level filters
-use the released decoder. Primary-key merges that order updates by snapshot
-sequence also use the released decoder. Partition-only predicates select whole splits.
+use the released decoder. Eligible deduplicate data snapshots on Paimon 2.0 use the native
+Parquet and ORC readers with `sequence.snapshot-ordering`. The released merge comparator
+selects rows using commit snapshot IDs for append files and stored sequences for compacted
+files. Deletion vectors are applied before selecting the winning row and counting against the
+checkpoint offset. The audit and binlog system tables and dedicated compaction use the released
+reader for this option. Partition-only predicates select whole splits.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this

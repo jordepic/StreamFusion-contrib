@@ -1571,6 +1571,129 @@ class PaimonAlignedCheckpointHandoffTest {
 
   @ParameterizedTest
   @CsvSource({"parquet,false", "orc,false", "parquet,true", "orc,true"})
+  void restoresDeduplicateSnapshotOrderedByCommit(String format, boolean compact) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(paimonOptionExists("SEQUENCE_SNAPSHOT_ORDERING"));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,v BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','write-only'='true','sequence.snapshot-ordering'='true',"
+            + "'file.format'='"
+            + format
+            + "')");
+    var table = table("input_rows");
+    var later = table.newStreamWriteBuilder().withCommitUser("later");
+    try (var io = org.apache.paimon.disk.IOManager.create(System.getProperty("java.io.tmpdir"));
+        var writer = later.newWrite();
+        var commit = later.newCommit()) {
+      writer.withIOManager(io);
+      writer.write(GenericRow.of(2L, 200L));
+      writer.write(GenericRow.ofKind(RowKind.DELETE, 3L, 30L));
+      writer.write(GenericRow.of(5L, 50L));
+      // Prepare this writer first, so its embedded sequence starts before the first commit.
+      var pending = writer.prepareCommit(true, 1);
+      commit(
+          table,
+          1,
+          GenericRow.of(0L, 0L),
+          GenericRow.of(1L, 10L),
+          GenericRow.of(2L, 21L),
+          GenericRow.of(2L, 22L),
+          GenericRow.of(2L, 23L),
+          GenericRow.of(3L, 30L),
+          GenericRow.of(4L, 40L));
+      if (compact) {
+        commit(table, 2, GenericRow.of(6L, 60L), GenericRow.of(7L, 70L));
+        // Run dedicated compaction with a local schema. The released Flink 1.18 procedure
+        // validates its write-only override as though it were an inline writer option.
+        var options = new java.util.HashMap<>(table.options());
+        options.put("write-only", "false");
+        var compactor =
+            table
+                .copy(table.schema().copy(options))
+                .newStreamWriteBuilder()
+                .withCommitUser("compactor");
+        try (var compaction = compactor.newWrite();
+            var compactCommit = compactor.newCommit()) {
+          compaction.withIOManager(io);
+          compaction.compact(org.apache.paimon.data.BinaryRow.EMPTY_ROW, 0, true);
+          compactCommit.commit(1, compaction.prepareCommit(true, 1));
+        }
+      }
+      commit.commit(1, pending);
+    }
+
+    for (boolean filtered : List.of(false, true)) {
+      var read = table.newReadBuilder();
+      if (filtered) read.withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 2L));
+      var splits = read.newScan().plan().splits();
+      assertEquals(1, splits.size());
+      var split = (DataSplit) splits.get(0);
+      assertFalse(split.rawConvertible());
+      assertEquals(
+          compact,
+          split.dataFiles().stream()
+              .anyMatch(
+                  file ->
+                      file.fileSource().orElseThrow()
+                          == org.apache.paimon.manifest.FileSource.COMPACT));
+      var stockRows = new ArrayList<String>();
+      try (var reader = read.newRead().createReader(split)) {
+        reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getLong(1)));
+      }
+      if (!filtered) {
+        assertEquals(
+            compact
+                ? List.of("0:0", "1:10", "2:200", "4:40", "5:50", "6:60", "7:70")
+                : List.of("0:0", "1:10", "2:200", "4:40", "5:50"),
+            stockRows);
+        assertSnapshotOrderedDeletionCursor(table, read, split, stockRows);
+      }
+      assertNativeSplitSuffix(table, read, split, 0, stockRows);
+      assertNativeSplitSuffix(table, read, split, stockRows.size() / 2, stockRows);
+    }
+  }
+
+  private void assertSnapshotOrderedDeletionCursor(
+      FileStoreTable table, ReadBuilder read, DataSplit split, List<String> expected)
+      throws Exception {
+    var files = split.dataFiles();
+    var deletions =
+        new ArrayList<org.apache.paimon.table.source.DeletionFile>(
+            java.util.Collections.nCopies(files.size(), null));
+    var appended =
+        files.stream()
+            .filter(
+                file ->
+                    file.fileSource().orElseThrow() == org.apache.paimon.manifest.FileSource.APPEND)
+            .max(
+                java.util.Comparator.comparingLong(
+                    org.apache.paimon.io.DataFileMeta::minSequenceNumber))
+            .orElseThrow();
+    // The latest file starts with key 2. Removing that position must reveal the older key.
+    deletions.set(files.indexOf(appended), deletionFile("snapshot-latest", 0));
+    var masked =
+        DataSplit.builder()
+            .withSnapshot(split.snapshotId())
+            .withPartition(split.partition())
+            .withBucket(split.bucket())
+            .withBucketPath(split.bucketPath())
+            .withDataFiles(files)
+            .withDataDeletionFiles(deletions)
+            .rawConvertible(false)
+            .build();
+    var rows = new ArrayList<String>();
+    try (var reader = read.newRead().createReader(masked)) {
+      reader.forEachRemaining(row -> rows.add(row.getLong(0) + ":" + row.getLong(1)));
+    }
+    var expectedMasked = new ArrayList<>(expected);
+    expectedMasked.set(expectedMasked.indexOf("2:200"), "2:23");
+    assertEquals(expectedMasked, rows);
+    assertNativeSplitSuffix(table, read, masked, 1, rows);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"parquet,false", "orc,false", "parquet,true", "orc,true"})
   void restoresOverlappingChainTombstonesByStockSequenceOrder(String format, boolean tied)
       throws Exception {
     var batch = createChainTable("none", format, "BIGINT");
@@ -1681,25 +1804,10 @@ class PaimonAlignedCheckpointHandoffTest {
     int target = branches.get(files.get(0).fileName()).equals(branch) ? 0 : 1;
     // The fixture file contains two distinct keys. Promote it to the layout of a sorted run.
     if (files.get(target).level() == 0) files.set(target, files.get(target).upgrade(1));
-    var vector = new org.apache.paimon.deletionvectors.BitmapDeletionVector();
-    for (long position : positions) vector.delete(position);
-    var path = directory.resolve(branch + "-deletion-vector");
-    int length;
-    try (var output = new java.io.DataOutputStream(java.nio.file.Files.newOutputStream(path))) {
-      length =
-          (int)
-              vector
-                  .getClass()
-                  .getMethod("serializeTo", java.io.DataOutputStream.class)
-                  .invoke(vector, output);
-    }
-    var deletion =
-        new org.apache.paimon.table.source.DeletionFile(
-            path.toUri().toString(), 0, length, (long) positions.length);
     var deletions =
         new ArrayList<org.apache.paimon.table.source.DeletionFile>(
             java.util.Collections.nCopies(files.size(), null));
-    deletions.set(target, deletion);
+    deletions.set(target, deletionFile(branch, positions));
     return (Split)
         type.getConstructor(
                 org.apache.paimon.data.BinaryRow.class,
@@ -1713,6 +1821,24 @@ class PaimonAlignedCheckpointHandoffTest {
                 branches,
                 type.getMethod("fileBucketPathMapping").invoke(split),
                 deletions);
+  }
+
+  private org.apache.paimon.table.source.DeletionFile deletionFile(String name, long... positions)
+      throws Exception {
+    var vector = new org.apache.paimon.deletionvectors.BitmapDeletionVector();
+    for (long position : positions) vector.delete(position);
+    var path = directory.resolve(name + "-deletion-vector");
+    int length;
+    try (var output = new java.io.DataOutputStream(java.nio.file.Files.newOutputStream(path))) {
+      length =
+          (int)
+              vector
+                  .getClass()
+                  .getMethod("serializeTo", java.io.DataOutputStream.class)
+                  .invoke(vector, output);
+    }
+    return new org.apache.paimon.table.source.DeletionFile(
+        path.toUri().toString(), 0, length, (long) positions.length);
   }
 
   @Test
@@ -2873,6 +2999,27 @@ class PaimonAlignedCheckpointHandoffTest {
     assertTrue(explain.contains("(NativePaimonSource)"), explain);
     assertTrue(explain.contains("native Paimon sink execution is disabled"), explain);
     assertTrue(explain.contains("native Calc execution is disabled"), explain);
+  }
+
+  @Test
+  void explainDistinguishesSnapshotOrderedDataAndAuditReaders() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(paimonOptionExists("SEQUENCE_SNAPSHOT_ORDERING"));
+    var environment =
+        org.apache.flink.streaming.api.environment.StreamExecutionEnvironment.getExecutionEnvironment();
+    environment.setStateBackend(
+        new org.apache.flink.contrib.streaming.state.EmbeddedRocksDBStateBackend());
+    var tables = tech.streamfusion.NativePlannerTestEnvironment.create(environment);
+    tables.getConfig().set("streamfusion.flink118.aligned-checkpoint-import", "true");
+    openCatalog(tables);
+    tables.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,v BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','write-only'='true','sequence.snapshot-ordering'='true')");
+    tables.executeSql("CREATE TABLE output_rows(k BIGINT,v BIGINT) WITH ('bucket'='-1')");
+    var data = tables.explainSql("INSERT INTO output_rows SELECT k,v FROM input_rows");
+    assertTrue(data.contains("(NativePaimonSource)"), data);
+    var audit = tables.explainSql("INSERT INTO output_rows SELECT k,v FROM `input_rows$audit_log`");
+    assertTrue(audit.contains("audit and binlog reads with snapshot sequence ordering"), audit);
+    assertFalse(audit.contains("(NativePaimonSource)"), audit);
   }
 
   @Test

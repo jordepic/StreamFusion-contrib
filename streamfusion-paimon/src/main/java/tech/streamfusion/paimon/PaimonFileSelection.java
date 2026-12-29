@@ -319,8 +319,7 @@ final class PaimonFileSelection {
 
   Selection mergedRanges(DataSplit split, List<List<SortedRun>> sections, boolean selectsRows)
       throws IOException {
-    var options = table.coreOptions();
-    if (!eligibleFiles(split) || PaimonVersion.snapshotSequenceOrdering(options)) return null;
+    if (!eligibleFiles(split)) return null;
     try {
       var read = keyedRead();
       var mappingBySection = new HashMap<Boolean, FormatReaderMapping.Builder>();

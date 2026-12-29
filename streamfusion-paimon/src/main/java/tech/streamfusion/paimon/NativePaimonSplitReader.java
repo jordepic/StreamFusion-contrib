@@ -499,11 +499,12 @@ public final class NativePaimonSplitReader
       FileStoreTable fileTable, Split split, boolean allowOverwrite, boolean selectWinners)
       throws IOException {
     var data = split instanceof DataSplit ? (DataSplit) split : null;
+    boolean snapshotOrdering = PaimonVersion.snapshotSequenceOrdering(fileTable.coreOptions());
+    if (snapshotOrdering && readMode != NativePaimonSource.ReadMode.DATA) return;
     if (data != null
         && primaryKey
         && readMode == NativePaimonSource.ReadMode.DATA
-        && PaimonVersion.hasKeyValueStore(fileTable)
-        && !PaimonVersion.snapshotSequenceOrdering(fileTable.coreOptions())) {
+        && PaimonVersion.hasKeyValueStore(fileTable)) {
       data = PaimonVersion.bindHistoricalKeyedSchemas(fileTable, data);
     }
     if (selectWinners) {
@@ -563,6 +564,7 @@ public final class NativePaimonSplitReader
     } else if (nativeSnapshotsEnabled
         && readMode == NativePaimonSource.ReadMode.DATA
         && allowOverwrite
+        && !snapshotOrdering
         && (overwrite =
                 NativePaimonOverwriteReader.create(fileTable, split, nativeDecodeType, batchRows))
             != null) {
