@@ -2250,8 +2250,9 @@ Aligned handoff also binds Paimon 2.0 chain-table scans. Eligible starting split
 from the released snapshot and delta branches and preserve the logical partition of a chain
 merge. The native reader continues consuming filtered delta splits from the saved offset.
 Bounded scans can also decode eligible branch splits natively when fallback reads are configured
-to fail fast. The released reader handles chain tombstones, incompatible branch schemas, and
-bounded fallback reads that can retry on the main branch. Tests restore inside the starting splits and compare the deployed vertices and
+to fail fast. The native reader applies deletion vectors in compacted chain files whose primary
+key ranges are disjoint from the other files. The released reader handles intersecting tombstones,
+incompatible branch schemas, and bounded fallback reads that can retry on the main branch. Tests restore inside the starting splits and compare the deployed vertices and
 committed results after stock and StreamFusion checkpoints.
 
 For privilege-protected primary-key tables and indexed files, the writer uses Paimon's

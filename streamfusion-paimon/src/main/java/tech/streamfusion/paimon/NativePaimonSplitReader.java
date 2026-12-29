@@ -74,6 +74,7 @@ public final class NativePaimonSplitReader
   private boolean metadataOnlyEvolution;
   private PaimonFileSelection fileSelection;
   private java.util.function.UnaryOperator<VectorSchemaRoot> blobViews;
+  private org.apache.paimon.data.BinaryRow chainPartition;
   private final org.apache.paimon.types.RowType releasedReadType;
   private int[][] projectionPaths;
   private RowType projectedType;
@@ -249,7 +250,12 @@ public final class NativePaimonSplitReader
               readMode == NativePaimonSource.ReadMode.DATA
                   ? PaimonVersion.resolveChainSplit(table, split)
                   : null;
-          if (chain != null) openNative(chain.table, chain.split, false);
+          if (chain != null) {
+            openNative(chain.table, chain.split, false);
+            if (chain.useLogicalPartition && (rust != null || snapshot != null)) {
+              chainPartition = chain.split.partition();
+            }
+          }
         } else {
           openNative(table, split, nativeOverwrites);
         }
@@ -298,6 +304,7 @@ public final class NativePaimonSplitReader
         kinds.close();
       }
       if (blobViews != null) root = blobViews.apply(root);
+      if (chainPartition != null) root = projectChainPartition(root);
       if (projectionPaths != null)
         root = project(root, decodedNatively ? nativeProjectionPaths : projectionPaths);
       position += root.getRowCount();
@@ -319,6 +326,47 @@ public final class NativePaimonSplitReader
     String id = current.splitId();
     closeCurrent();
     return new Records(id, null, true);
+  }
+
+  private VectorSchemaRoot projectChainPartition(VectorSchemaRoot input) {
+    var partition =
+        (RowType) LogicalTypeConversion.toLogicalType(table.schema().logicalPartitionType());
+    var names = partition.getFieldNames();
+    if (names.stream().noneMatch(nativeDecodeType.getFieldNames()::contains)) return input;
+    var row = new org.apache.paimon.flink.FlinkRowData(chainPartition);
+    var output = new ArrayList<>(input.getFieldVectors());
+    var transfers = new ArrayList<FieldVector>();
+    try (var constants =
+        RowDataArrowConverter.write(
+            java.util.Collections.nCopies(input.getRowCount(), row),
+            partition,
+            NativeAllocator.SHARED,
+            false)) {
+      for (int index = 0; index < names.size(); index++) {
+        int target = nativeDecodeType.getFieldIndex(names.get(index));
+        if (target < 0) continue;
+        var transfer =
+            constants
+                .getVector(index)
+                .getTransferPair(input.getVector(target).getField(), NativeAllocator.SHARED);
+        var vector = (FieldVector) transfer.getTo();
+        transfers.add(vector);
+        transfer.transfer();
+        output.set(target, vector);
+      }
+      for (int index = 0; index < output.size(); index++) {
+        if (output.get(index) != input.getVector(index)) input.getVector(index).close();
+      }
+      return new VectorSchemaRoot(input.getSchema(), output, input.getRowCount());
+    } catch (RuntimeException | Error failure) {
+      try {
+        org.apache.flink.util.IOUtils.closeAll(
+            input, () -> org.apache.flink.util.IOUtils.closeAll(transfers));
+      } catch (Exception | Error cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+      throw failure;
+    }
   }
 
   private VectorSchemaRoot project(VectorSchemaRoot input, int[][] paths) {
@@ -389,10 +437,16 @@ public final class NativePaimonSplitReader
   static final class ChainInput {
     final FileStoreTable table;
     final DataSplit split;
+    final boolean useLogicalPartition;
 
     ChainInput(FileStoreTable table, DataSplit split) {
+      this(table, split, false);
+    }
+
+    ChainInput(FileStoreTable table, DataSplit split, boolean useLogicalPartition) {
       this.table = table;
       this.split = split;
+      this.useLogicalPartition = useLogicalPartition;
     }
   }
 
@@ -595,6 +649,7 @@ public final class NativePaimonSplitReader
           overwrite = null;
           snapshot = null;
           blobViews = null;
+          chainPartition = null;
           current = null;
         }
       }

@@ -65,6 +65,7 @@ import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.table.source.ChainSplit;
 import org.apache.paimon.table.source.DataEvolutionTableRead;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
@@ -431,13 +432,10 @@ final class PaimonVersion {
 
     var chain = (ChainSplit) split;
     var snapshot = branches.wrapped();
-    // The chain reader exposes deletion vectors as tombstones before merging. An ordinary
-    // data split would instead remove those rows from the merge input.
+    var deletionFiles = chain.deletionFiles().orElse(null);
     if (requiresReleasedSplitRead(snapshot)
         || !sameChainSchema(snapshot, delta)
-        || chain.deletionFiles().stream()
-            .flatMap(List::stream)
-            .anyMatch(java.util.Objects::nonNull)) return null;
+        || !chainDeletionRangesAreDisjoint(delta, chain.dataFiles(), deletionFiles)) return null;
 
     var files = new java.util.ArrayList<DataFileMeta>();
     for (var file : chain.dataFiles()) {
@@ -459,9 +457,38 @@ final class PaimonVersion {
     }
     // This image is local to decoding. Serialized split offsets still refer to the ChainSplit.
     var splitImage =
-        NativePaimonOverwriteReader.image(
-            1, chain.logicalPartition(), 0, delta.location().toString(), files);
-    return new NativePaimonSplitReader.ChainInput(delta, splitImage);
+        DataSplit.builder()
+            .withSnapshot(1)
+            .withPartition(chain.logicalPartition())
+            .withBucket(0)
+            .withBucketPath(delta.location().toString())
+            .withDataFiles(files)
+            .isStreaming(false)
+            .rawConvertible(false);
+    if (deletionFiles != null) splitImage.withDataDeletionFiles(deletionFiles);
+    return new NativePaimonSplitReader.ChainInput(delta, splitImage.build(), true);
+  }
+
+  private static boolean chainDeletionRangesAreDisjoint(
+      FileStoreTable table, List<DataFileMeta> files, List<DeletionFile> deletions) {
+    if (deletions == null || deletions.stream().allMatch(java.util.Objects::isNull)) return true;
+    if (files.size() != deletions.size()) return false;
+    var keys = keyComparator(table);
+    // The released chain merge exposes deleted positions as tombstones. Native filtering
+    // can drop one only when it cannot suppress another occurrence of the same primary key.
+    for (int index = 0; index < files.size(); index++) {
+      if (deletions.get(index) == null) continue;
+      var file = files.get(index);
+      if (file.level() == 0 || file.minKey() == null || file.maxKey() == null) return false;
+      for (int other = 0; other < files.size(); other++) {
+        if (other == index) continue;
+        var candidate = files.get(other);
+        if (candidate.minKey() == null || candidate.maxKey() == null) return false;
+        if (keys.compare(file.minKey(), candidate.maxKey()) <= 0
+            && keys.compare(candidate.minKey(), file.maxKey()) <= 0) return false;
+      }
+    }
+    return true;
   }
 
   private static boolean sameChainSchema(FileStoreTable first, FileStoreTable second) {

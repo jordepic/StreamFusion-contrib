@@ -1057,6 +1057,7 @@ class PaimonAlignedCheckpointHandoffTest {
         }
         assertFalse(stockRows.isEmpty());
         assertNativeSplitSuffix(scan, read, split, stockRows.size() - 1, stockRows);
+        if (merge) assertNativeDisjointChainDeletion(scan, split);
         startingRows.addAll(stockRows);
       }
       Collections.sort(startingRows);
@@ -1135,6 +1136,59 @@ class PaimonAlignedCheckpointHandoffTest {
     } finally {
       metrics.close();
     }
+  }
+
+  private void assertNativeDisjointChainDeletion(FileStoreTable table, Split split)
+      throws Exception {
+    var type = split.getClass();
+    @SuppressWarnings("unchecked")
+    var files =
+        new ArrayList<>(
+            (List<org.apache.paimon.io.DataFileMeta>) type.getMethod("dataFiles").invoke(split));
+    @SuppressWarnings("unchecked")
+    var branches =
+        (java.util.Map<String, String>) type.getMethod("fileBranchMapping").invoke(split);
+    assertEquals(2, files.size());
+    int snapshot = branches.get(files.get(0).fileName()).equals("snapshot") ? 0 : 1;
+    // The fixture file contains two distinct keys. Promote it to the layout of a sorted run.
+    if (files.get(snapshot).level() == 0) files.set(snapshot, files.get(snapshot).upgrade(1));
+    var vector = new org.apache.paimon.deletionvectors.BitmapDeletionVector();
+    vector.delete(0);
+    var path = directory.resolve("snapshot-deletion-vector");
+    int length;
+    try (var output = new java.io.DataOutputStream(java.nio.file.Files.newOutputStream(path))) {
+      length =
+          (int) vector.getClass().getMethod("serializeTo", java.io.DataOutputStream.class)
+              .invoke(vector, output);
+    }
+    var deletion =
+        new org.apache.paimon.table.source.DeletionFile(path.toUri().toString(), 0, length, 1L);
+    var deletions =
+        new ArrayList<org.apache.paimon.table.source.DeletionFile>(
+            java.util.Collections.nCopies(files.size(), null));
+    deletions.set(snapshot, deletion);
+    var chain =
+        (Split)
+            type.getConstructor(
+                    org.apache.paimon.data.BinaryRow.class,
+                    List.class,
+                    java.util.Map.class,
+                    java.util.Map.class,
+                    List.class)
+                .newInstance(
+                    type.getMethod("logicalPartition").invoke(split),
+                    files,
+                    branches,
+                    type.getMethod("fileBucketPathMapping").invoke(split),
+                    deletions);
+    var read = table.newReadBuilder().withProjection(new int[] {0, 3});
+    var stockRows = new ArrayList<String>();
+    try (var reader = read.newRead().createReader(chain)) {
+      reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getString(1)));
+    }
+    assertEquals(List.of("2:20261002", "3:20261002"), stockRows);
+    assertNativeSplitSuffix(table, read, chain, 0, stockRows);
+    assertNativeSplitSuffix(table, read, chain, 1, stockRows);
   }
 
   @Test
@@ -1777,7 +1831,11 @@ class PaimonAlignedCheckpointHandoffTest {
         "INSERT INTO output_rows SELECT k,picture FROM input_rows"
             + (indexed ? " WHERE k IN (0,1,2,3,4)" : inline ? "" : " WHERE k >= 0");
     var expected =
-        new ArrayList<>(List.of("0:null", blobOutput(1, 10, view && !resolveView), blobOutput(4, 10, view && !resolveView)));
+        new ArrayList<>(
+            List.of(
+                "0:null",
+                blobOutput(1, 10, view && !resolveView),
+                blobOutput(4, 10, view && !resolveView)));
     var metrics = InMemoryReporter.createWithRetainedMetrics();
     try (var fixture =
         new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
@@ -1815,7 +1873,8 @@ class PaimonAlignedCheckpointHandoffTest {
       fixture.cancelAndWait(handoff);
 
       batch
-          .executeSql("INSERT INTO input_rows VALUES (3," + blobInput(3, 30, descriptors, view) + ")")
+          .executeSql(
+              "INSERT INTO input_rows VALUES (3," + blobInput(3, 30, descriptors, view) + ")")
           .await();
       expected.add(3, blobOutput(3, 30, view && !resolveView));
       var resumed =
@@ -1930,7 +1989,9 @@ class PaimonAlignedCheckpointHandoffTest {
 
   private String blobInput(int id, int value, boolean descriptors, boolean view) throws Exception {
     if (view) {
-      return "X'" + org.apache.flink.util.StringUtils.byteToHexString(blobViewReference(value)) + "'";
+      return "X'"
+          + org.apache.flink.util.StringUtils.byteToHexString(blobViewReference(value))
+          + "'";
     }
     if (!descriptors) return "X'" + String.format("%02X00FF", value) + "'";
     var payload = java.nio.file.Files.write(directory.resolve("picture-" + id), blobPayload(value));
