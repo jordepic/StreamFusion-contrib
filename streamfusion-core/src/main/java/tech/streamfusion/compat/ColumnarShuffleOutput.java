@@ -35,7 +35,26 @@ public final class ColumnarShuffleOutput {
       boolean recoverable,
       boolean singleton,
       boolean batch) {
-    NonChainedOutput output = output(operator, batch);
+    boolean shared =
+        operator instanceof FlinkStreamOperator
+            && ((FlinkStreamOperator<?>) operator).sharedHandoffShuffle();
+    var outputs = outputs(operator, batch, shared);
+    var first = layout(operator, outputs.get(0), maxParallelism, recoverable, singleton, batch);
+    for (int i = 1; i < outputs.size(); i++) {
+      var next = layout(operator, outputs.get(i), maxParallelism, recoverable, singleton, batch);
+      checkState(
+          java.util.Arrays.equals(first, next), "Shared shuffle outputs disagree on routing");
+    }
+    return first;
+  }
+
+  private static int[] layout(
+      AbstractStreamOperator<?> operator,
+      NonChainedOutput output,
+      int maxParallelism,
+      boolean recoverable,
+      boolean singleton,
+      boolean batch) {
     checkState(
         output.getPartitioner() instanceof ColumnarKeyGroupPartitioner
             && (batch
@@ -89,6 +108,11 @@ public final class ColumnarShuffleOutput {
   }
 
   static NonChainedOutput output(AbstractStreamOperator<?> operator, boolean batch) {
+    return outputs(operator, batch, false).get(0);
+  }
+
+  private static List<NonChainedOutput> outputs(
+      AbstractStreamOperator<?> operator, boolean batch, boolean shared) {
     ClassLoader loader = operator.getUserCodeClassloader();
     List<NonChainedOutput> outputs =
         operator.getOperatorConfig().getOperatorNonChainedOutputs(loader);
@@ -103,13 +127,13 @@ public final class ColumnarShuffleOutput {
               .collect(java.util.stream.Collectors.toList());
     var chained = operator.getOperatorConfig().getChainedOutputs(loader);
     checkState(
-        outputs.size() == 1 && (tag != null || chained.isEmpty()),
+        (shared ? !outputs.isEmpty() : outputs.size() == 1) && (tag != null || chained.isEmpty()),
         "Native shuffle splitter requires exactly one non-chained keyed output: batch=%s outputs=%s"
             + " chained=%s",
         batch,
         outputs,
         chained);
-    return outputs.get(0);
+    return outputs;
   }
 
   static ResultPartitionWriter writer(AbstractStreamOperator<?> operator, NonChainedOutput output) {

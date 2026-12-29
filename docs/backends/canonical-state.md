@@ -205,7 +205,15 @@ input, check committed results against stock, and restart from a subsequent Stre
 checkpoint. Coverage includes aggregates, deduplication, rank, windows, OVER, joins, temporal sort,
 changelog normalization, and sink materialization. Incremental cases restore after Flink takes a
 second checkpoint, exercising shared files. Use `-Dstreamfusion.test.stockRocksDBFullCheckpoint=true`
-for full checkpoints. When Flink stores heap-backed timers in a separate raw handle, the importer
+for full checkpoints. In particular, the Flink 1.18 continuation coverage exercises regular joins
+with each of the six join kinds and three input uniqueness layouts, event-time and processing-time
+interval joins, event-time temporal joins, and window semi and anti joins. It exercises append,
+update-fast and retracting rank, First-N, fixed and session windows, window rank and deduplication,
+and materialization with and without an input upsert key. It also checks checkpointed joins and
+aggregates downstream of connector sources, including a bounded Paimon source combined with a
+continuous source through `UNION ALL`.
+
+When Flink stores heap-backed timers in a separate raw handle, the importer
 reads it through Flink's released timer reader and checks the recorded key groups before installing
 the timers. A checkpoint with inconsistent timer keys is rejected. A stock Flink 1.18.1 control
 restored a multi-key heap-timer checkpoint with such an inconsistency and emitted five window

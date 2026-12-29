@@ -8,6 +8,10 @@ public abstract class FlinkStreamOperator<OUT> extends AbstractStreamOperator<OU
     return null;
   }
 
+  final boolean sharedHandoffShuffle() {
+    return false;
+  }
+
   private static final long serialVersionUID = 1L;
   private final tech.streamfusion.configuration.NativeRuntimeOptions runtimeOptions =
       tech.streamfusion.configuration.NativeRuntimeOptions.capture();

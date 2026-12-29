@@ -10,6 +10,7 @@ public abstract class FlinkStreamOperator<OUT> extends AbstractStreamOperator<OU
       tech.streamfusion.configuration.NativeRuntimeOptions.capture();
   private java.util.List<FlinkStreamOperator<?>> handoffOutput;
   private boolean checkpointHandoff;
+  private boolean sharedHandoffShuffle;
   private org.apache.flink.util.OutputTag<?> handoffOutputTag;
 
   protected final tech.streamfusion.configuration.NativeRuntimeOptions runtimeOptions() {
@@ -34,6 +35,14 @@ public abstract class FlinkStreamOperator<OUT> extends AbstractStreamOperator<OU
 
   final org.apache.flink.util.OutputTag<?> handoffOutputTag() {
     return handoffOutputTag;
+  }
+
+  final void allowSharedHandoffShuffle() {
+    sharedHandoffShuffle = true;
+  }
+
+  final boolean sharedHandoffShuffle() {
+    return sharedHandoffShuffle;
   }
 
   @Override

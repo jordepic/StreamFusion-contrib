@@ -64,68 +64,14 @@ final class HandoffGraph {
     }
     for (var target : changes.values()) {
       for (var edge : target.nativeNode.getInEdges()) {
-        var helpers = new ArrayDeque<StreamNode>();
-        var source = runtime.getStreamNode(edge.getSourceId());
-        while (!bindings.containsKey(source.getId())) {
-          require(
-              source.getInEdges().size() == 1, "cannot fuse helper " + source.getOperatorName());
-          helpers.addFirst(source);
-          source = runtime.getStreamNode(source.getInEdges().get(0).getSourceId());
-        }
-        var producer = changes.get(bindings.get(source.getId()));
-        var original = findEdge(target.stock, producer.stock.getId(), edge.getTypeNumber());
-        if (helpers.isEmpty()) {
-          var stages = new ArrayList<FlinkStreamOperator<?>>();
-          var wire = source.getTypeSerializerOut();
-          preserveRowRouting(producer, target, original, stages, wire);
-          producer.output(original, stages, wire);
-          continue;
-        }
-        require(
-            original.getOutputTag() == null && edge.getOutputTag() == null,
-            "a stock side output needs a dedicated representation adapter");
-
-        TypeSerializer<?> wire = helpers.getLast().getTypeSerializerOut();
-        var last = operator(helpers.getLast());
-        if (last instanceof ArrowToRowDataOperator) {
-          var adapter = helpers.removeLast();
-          int input = inputIndex(original);
-          require(
-              target.stock.getInEdges().stream().filter(e -> inputIndex(e) == input).count() == 1,
-              "cannot fuse a shared row input at " + target.stock.getOperatorName());
-          if (target.writer == null
-              || !target.writer.acceptsArrow
-              || !(original.getPartitioner() instanceof ForwardPartitioner
-                  || original.getPartitioner() instanceof GlobalPartitioner)) {
-            target.adapters[input] = (ArrowToRowDataOperator) last;
-          }
-          wire = adapter.getTypeSerializersIn()[0];
-          target.inputs[input] = wire;
-        }
-        var stages = new ArrayList<FlinkStreamOperator<?>>();
-        for (var helper : helpers) {
-          var stage = operator(helper);
-          require(
-              stage instanceof RowDataToArrowOperator
-                  || stage instanceof SplitByKeyGroupOperator
-                  || stage instanceof NativeColumnarShareOperator,
-              "cannot fuse helper " + helper.getOperatorName());
-          stages.add(stage);
-        }
-        if (edge.getPartitioner() instanceof ColumnarKeyGroupPartitioner) {
-          var columnar = (ColumnarKeyGroupPartitioner) edge.getPartitioner();
-          var previous = original.getPartitioner();
-          require(
-              columnar.requiresSingleton()
-                  ? previous instanceof GlobalPartitioner
-                  : previous instanceof KeyGroupStreamPartitioner,
-              "the columnar exchange does not match stock routing at "
-                  + target.stock.getOperatorName());
-          producer.routes.put(original, new AlignedKeyPartitioner(columnar, previous));
-        } else {
-          preserveRowRouting(producer, target, original, stages, wire);
-        }
-        producer.output(original, stages, wire);
+        fuseInput(
+            runtime,
+            bindings,
+            changes,
+            target,
+            edge,
+            runtime.getStreamNode(edge.getSourceId()),
+            new ArrayDeque<>());
       }
     }
 
@@ -138,6 +84,90 @@ final class HandoffGraph {
         .filter(change -> change.connector != null)
         .map(change -> change.stock.getOperatorName() + " (" + change.connector + ")")
         .collect(java.util.stream.Collectors.toList());
+  }
+
+  private static void fuseInput(
+      StreamGraph runtime,
+      Map<Integer, Integer> bindings,
+      Map<Integer, NodeChange> changes,
+      NodeChange target,
+      StreamEdge edge,
+      StreamNode source,
+      ArrayDeque<StreamNode> helpers) {
+    while (!bindings.containsKey(source.getId())) {
+      var inputs = source.getInEdges();
+      require(!inputs.isEmpty(), "cannot fuse helper " + source.getOperatorName());
+      helpers.addFirst(source);
+      if (inputs.size() > 1) {
+        // Flink represents UNION ALL as physical incoming edges to the next operator.
+        // Inline the shared stateless adapter sequence separately on each of those edges.
+        for (var input : inputs) {
+          fuseInput(
+              runtime,
+              bindings,
+              changes,
+              target,
+              edge,
+              runtime.getStreamNode(input.getSourceId()),
+              new ArrayDeque<>(helpers));
+        }
+        return;
+      }
+      source = runtime.getStreamNode(inputs.get(0).getSourceId());
+    }
+    var producer = changes.get(bindings.get(source.getId()));
+    var original = findEdge(target.stock, producer, edge.getTypeNumber());
+    if (helpers.isEmpty()) {
+      var stages = new ArrayList<FlinkStreamOperator<?>>();
+      var wire = source.getTypeSerializerOut();
+      preserveRowRouting(producer, target, original, stages, wire);
+      producer.output(original, stages, wire);
+      return;
+    }
+    require(
+        original.getOutputTag() == null && edge.getOutputTag() == null,
+        "a stock side output needs a dedicated representation adapter");
+
+    TypeSerializer<?> wire = helpers.getLast().getTypeSerializerOut();
+    var last = operator(helpers.getLast());
+    int input = inputIndex(original);
+    if (last instanceof ArrowToRowDataOperator
+        && target.stock.getInEdges().stream().filter(e -> inputIndex(e) == input).count() == 1) {
+      var adapter = helpers.removeLast();
+      if (target.writer == null
+          || !target.writer.acceptsArrow
+          || !(original.getPartitioner() instanceof ForwardPartitioner
+              || original.getPartitioner() instanceof GlobalPartitioner)) {
+        target.adapters[input] = (ArrowToRowDataOperator) last;
+      }
+      wire = adapter.getTypeSerializersIn()[0];
+      target.inputs[input] = wire;
+    }
+    var stages = new ArrayList<FlinkStreamOperator<?>>();
+    for (var helper : helpers) {
+      var stage = operator(helper);
+      require(
+          stage instanceof RowDataToArrowOperator
+              || stage instanceof ArrowToRowDataOperator
+              || stage instanceof SplitByKeyGroupOperator
+              || stage instanceof NativeColumnarShareOperator,
+          "cannot fuse helper " + helper.getOperatorName());
+      stages.add(stage);
+    }
+    if (edge.getPartitioner() instanceof ColumnarKeyGroupPartitioner) {
+      var columnar = (ColumnarKeyGroupPartitioner) edge.getPartitioner();
+      var previous = original.getPartitioner();
+      require(
+          columnar.requiresSingleton()
+              ? previous instanceof GlobalPartitioner
+              : previous instanceof KeyGroupStreamPartitioner,
+          "the columnar exchange does not match stock routing at "
+              + target.stock.getOperatorName());
+      producer.routes.put(original, new AlignedKeyPartitioner(columnar, previous));
+    } else {
+      preserveRowRouting(producer, target, original, stages, wire);
+    }
+    producer.output(original, stages, wire);
   }
 
   private static void preserveRowRouting(
@@ -173,16 +203,17 @@ final class HandoffGraph {
     return edge.getTypeNumber() == 0 ? 0 : edge.getTypeNumber() - 1;
   }
 
-  private static StreamEdge findEdge(StreamNode target, int producer, int input) {
-    StreamEdge match = null;
+  private static StreamEdge findEdge(StreamNode target, NodeChange producer, int input) {
+    // A reused UNION input has a separate stock edge for every occurrence.
     for (var edge : target.getInEdges()) {
-      if (edge.getSourceId() == producer && edge.getTypeNumber() == input) {
-        require(match == null, "ambiguous stock output at " + target.getOperatorName());
-        match = edge;
+      if (edge.getSourceId() == producer.stock.getId()
+          && edge.getTypeNumber() == input
+          && !producer.outputs.containsKey(edge)) {
+        return edge;
       }
     }
-    require(match != null, "stock input route not found at " + target.getOperatorName());
-    return match;
+    throw new IllegalArgumentException(
+        "stock input route not found at " + target.getOperatorName());
   }
 
   private static FlinkStreamOperator<?> operator(StreamNode helper) {
@@ -228,7 +259,17 @@ final class HandoffGraph {
       if (outputs.isEmpty()) return List.of();
       var first = outputs.values().iterator().next();
       wire = first.serializer;
-      if (outputs.values().stream().allMatch(first::sameAdapter)) return first.stages;
+      if (outputs.values().stream().allMatch(first::sameAdapter)) {
+        var stages = new ArrayList<>(first.stages);
+        stages.removeIf(NativeColumnarShareOperator.class::isInstance);
+        if (wire instanceof ArrowBatchSerializer && outputs.size() > 1) {
+          stages.stream()
+              .filter(SplitByKeyGroupOperator.class::isInstance)
+              .forEach(FlinkStreamOperator::allowSharedHandoffShuffle);
+          stages.add(new NativeColumnarShareOperator(outputs.size()));
+        }
+        return stages;
+      }
 
       var branches = new ArrayList<HandoffFanOut.Branch>();
       var stagesByEdge = new ArrayList<List<FlinkStreamOperator<?>>>();
