@@ -36,11 +36,14 @@ import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.api.internal.TableEnvironmentImpl;
 import org.apache.flink.table.operations.ModifyOperation;
 import org.apache.flink.types.Row;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tech.streamfusion.CheckpointHandoffFixture;
 import tech.streamfusion.NativePlannerTestEnvironment;
 import tech.streamfusion.planner.NativePlanner;
 
@@ -275,6 +278,104 @@ public class MaxComputeLiveSqlIT {
       assertEquals(List.of("17:99", "18:30"), service.readback(output, "west"));
       assertEquals(List.of("17:77"), service.readback(output, "east"));
     }
+  }
+
+  @Test
+  void realTimeStorageUpsertsRecoverFromAlignedCheckpoint(@TempDir java.nio.file.Path checkpoints)
+      throws Exception {
+    try (var service = new Service();
+        var fixture = new CheckpointHandoffFixture(checkpoints, true, 1_000)) {
+      String input =
+          service.create("(" + KEYED_DATA + ",PRIMARY KEY(id))" + PARTITIONED + CHANGE_LOG);
+      String output =
+          service.create(
+              "(id BIGINT NOT NULL,quantity BIGINT,PRIMARY KEY(id))" + PARTITIONED + DELTA);
+      service.addPartitions(input);
+      service.addPartitions(output);
+      service.insert(input, "east", "(90,'ignored',90)");
+      long start = service.version(input);
+      service.insert(output, "west", "(18,30)");
+      java.util.function.Consumer<StreamTableEnvironment> catalog =
+          tables -> {
+            tables.executeSql(
+                "CREATE TABLE src("
+                    + KEYED_DATA
+                    + ",ds STRING,"
+                    + "PRIMARY KEY(id) NOT ENFORCED)"
+                    + PARTITION_KEYS
+                    + service.options(
+                        input,
+                        "'scan.mode'='from-snapshot','scan.snapshot-version'='"
+                            + start
+                            + "','scan.incremental.mode'='cdc','continuousDiscoveryInterval'='30 s'"));
+            tables.executeSql(
+                "CREATE TABLE dst(id BIGINT NOT NULL,quantity BIGINT,ds STRING,"
+                    + "PRIMARY KEY(id,ds) NOT ENFORCED)"
+                    + PARTITION_KEYS
+                    + service.options(
+                        output,
+                        "'sink.coordinator.enable'='false','sink.operation'='upsert',"
+                            + "'insert.arrow-writer.batch-size'='1'"));
+          };
+      String query =
+          "INSERT INTO dst PARTITION(ds='west')"
+              + " SELECT id,SUM(quantity) FROM src WHERE ds='west' GROUP BY id";
+      var stock = fixture.submit(query, catalog, null, false);
+      fixture.checkpoint(stock);
+      service.insert(input, "west", "(17,'sample',10)");
+      awaitStorageRows(service, output, stock, List.of("17:10", "18:30"));
+      var graph = fixture.vertices(stock);
+      var stockCheckpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      service.sql(
+          "UPDATE " + service.qualified(input) + " SET quantity=20 WHERE ds='west' AND id=17");
+      var handoff =
+          fixture.submit(
+              query,
+              catalog,
+              stockCheckpoint,
+              true,
+              "MaxComputeArrowSource",
+              "MaxComputeArrowSink");
+      assertEquals(graph, fixture.vertices(handoff));
+      awaitStorageRows(service, output, handoff, List.of("17:20", "18:30"));
+      var nativeCheckpoint = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      service.sql(
+          "UPDATE " + service.qualified(input) + " SET quantity=40 WHERE ds='west' AND id=17");
+      var resumed =
+          fixture.submit(
+              query,
+              catalog,
+              nativeCheckpoint,
+              true,
+              "MaxComputeArrowSource",
+              "MaxComputeArrowSink");
+      assertEquals(graph, fixture.vertices(resumed));
+      awaitStorageRows(service, output, resumed, List.of("17:40", "18:30"));
+      fixture.cancelAndWait(resumed);
+    }
+  }
+
+  private static void awaitStorageRows(
+      Service service,
+      String table,
+      org.apache.flink.core.execution.JobClient job,
+      List<String> expected)
+      throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+    List<String> rows;
+    do {
+      if (job.getJobStatus().get(5, TimeUnit.SECONDS).isGloballyTerminalState()) {
+        job.getJobExecutionResult().get(5, TimeUnit.SECONDS);
+      }
+      rows = service.readback(table, "west");
+      if (expected.equals(rows)) return;
+      Thread.sleep(1_000);
+    } while (System.nanoTime() < deadline);
+    assertEquals(expected, rows);
   }
 
   private static TableEnvironment batch(boolean nativeRun) throws Exception {

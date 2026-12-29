@@ -1437,6 +1437,124 @@ class MaxComputeSqlIT {
     }
   }
 
+  @Test
+  @Timeout(200)
+  void latestPartitionEpochSurvivesStockAndNativeAlignedCheckpoints(@TempDir Path checkpoints)
+      throws Exception {
+    String endpoint = endpoint();
+    var odps = client(endpoint);
+    String input = "sf_" + UUID.randomUUID().toString().replace("-", "");
+    String output = input + "_target";
+    try {
+      sql(
+          odps,
+          "CREATE TABLE "
+              + input
+              + "(id BIGINT NOT NULL,payload STRING,quantity BIGINT,PRIMARY KEY(id))"
+              + " PARTITIONED BY(ds STRING) TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      sql(
+          odps,
+          "CREATE TABLE "
+              + output
+              + "(id BIGINT NOT NULL,v BIGINT,PRIMARY KEY(id))"
+              + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+      sql(odps, "ALTER TABLE " + input + " ADD PARTITION(ds='a')");
+      try (var storage = new MaxComputeLatestPartitionReadFixture(endpoint, input);
+          var fixture = new CheckpointHandoffFixture(checkpoints, true)) {
+        java.util.function.Consumer<StreamTableEnvironment> catalog =
+            tables -> {
+              tables.executeSql(
+                  "CREATE TABLE src(id BIGINT NOT NULL,payload STRING,quantity BIGINT,ds STRING,"
+                      + "PRIMARY KEY(id) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+                      + options(storage.endpoint(), input)
+                      + ",'scan.mode'='from-snapshot',"
+                      + "'scan.snapshot-version'='10','scan.incremental.mode'='cdc',"
+                      + "'scan.partition.latest'='true','scan.partition.ready-mode'='partition-visible',"
+                      + "'continuousDiscoveryInterval'='30 s')");
+              tables.executeSql(
+                  "CREATE TABLE dst(id BIGINT NOT NULL,v BIGINT,PRIMARY KEY(id) NOT ENFORCED) WITH ("
+                      + options(endpoint, output)
+                      + ",'sink.coordinator.enable'='true','sink.operation'='upsert')");
+            };
+        String query = "INSERT INTO dst SELECT id,quantity+1 FROM src";
+        var stock = fixture.submit(query, catalog, null, false);
+        awaitLatestPartitionHandoff(
+            odps, endpoint, output, stock, storage, "a-11", List.of("17:11"));
+        var graph = fixture.vertices(stock);
+        var stockCheckpoint = fixture.checkpoint(stock);
+        fixture.cancelAndWait(stock);
+        long firstReads = latestPartitionReads(storage, "a-11");
+
+        sql(odps, "ALTER TABLE " + input + " ADD PARTITION(ds='b')");
+        sql(odps, "INSERT INTO " + input + " PARTITION(ds='a') VALUES (17,'late',99)");
+        storage.advanceToSecondVersion();
+        var handoff =
+            fixture.submit(
+                query,
+                catalog,
+                stockCheckpoint,
+                true,
+                "MaxComputeArrowSource",
+                "NativeMaxComputeTunnelUpsert");
+        assertEquals(graph, fixture.vertices(handoff));
+        awaitLatestPartitionHandoff(odps, endpoint, output, handoff, storage, "b-12", List.of());
+        var nativeCheckpoint = fixture.checkpoint(handoff);
+        fixture.cancelAndWait(handoff);
+        long secondReads = latestPartitionReads(storage, "b-12");
+
+        storage.advanceToThirdVersion();
+        var resumed =
+            fixture.submit(
+                query,
+                catalog,
+                nativeCheckpoint,
+                true,
+                "MaxComputeArrowSource",
+                "NativeMaxComputeTunnelUpsert");
+        assertEquals(graph, fixture.vertices(resumed));
+        awaitLatestPartitionHandoff(
+            odps, endpoint, output, resumed, storage, "b-13", List.of("17:301"));
+        fixture.cancelAndWait(resumed);
+        assertEquals(firstReads, latestPartitionReads(storage, "a-11"));
+        assertEquals(0, latestPartitionReads(storage, "a-12"));
+        assertEquals(secondReads, latestPartitionReads(storage, "b-12"));
+      }
+    } finally {
+      sql(odps, "DROP TABLE IF EXISTS " + output);
+      sql(odps, "DROP TABLE IF EXISTS " + input);
+    }
+  }
+
+  private static void awaitLatestPartitionHandoff(
+      Odps odps,
+      String endpoint,
+      String target,
+      JobClient job,
+      MaxComputeLatestPartitionReadFixture storage,
+      String session,
+      List<String> expected)
+      throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+    do {
+      if (job.getJobStatus().get(5, TimeUnit.SECONDS).isGloballyTerminalState()) {
+        job.getJobExecutionResult().get(5, TimeUnit.SECONDS);
+      }
+      if (latestPartitionReads(storage, session) > 0
+          && expected.equals(readKeyValues(odps, endpoint, target, null))) return;
+      Thread.sleep(150);
+    } while (System.nanoTime() < deadline);
+    assertEquals(
+        expected, readKeyValues(odps, endpoint, target, null), storage.dataRequests.toString());
+    assertTrue(latestPartitionReads(storage, session) > 0, storage.dataRequests.toString());
+  }
+
+  private static long latestPartitionReads(
+      MaxComputeLatestPartitionReadFixture storage, String name) {
+    return storage.dataRequests.stream()
+        .filter(uri -> List.of(uri.getQuery().split("&")).contains("session_id=" + name))
+        .count();
+  }
+
   private static String changeRecord(Row row) {
     return row.getKind().shortString() + row.getField(0) + ":" + row.getField(1);
   }

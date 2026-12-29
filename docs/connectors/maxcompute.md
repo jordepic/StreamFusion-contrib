@@ -626,3 +626,13 @@ Emulator tests check native installation, append and CDC source progress, count-
 coordinated and streaming Tunnel inserts, coordinated and file-cached Tunnel upserts, and Storage
 API appends across a stock checkpoint and a subsequent StreamFusion checkpoint.
 A wire fixture checks Storage API real-time upserts through the same handoff.
+
+The latest-partition emulator test restores the stock epoch, switches to a newer partition,
+and restores the resulting StreamFusion checkpoint. It checks committed upserts and
+deletes, equivalent deployed graphs, and that each restore skips the earlier split sessions.
+
+In the published 1.0.3-1.18 connector, the continuous provider omits bucket metadata
+and pushed-down watermark strategies. The released bounded provider supplies those features.
+The handoff preserves the released source contract in each mode. The live Storage real-time
+upsert handoff has a dedicated test in the live SQL test suite. It requires the test project
+and write opt-in documented above.
