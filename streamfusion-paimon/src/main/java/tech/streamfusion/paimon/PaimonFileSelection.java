@@ -24,9 +24,13 @@ import org.apache.paimon.shade.org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.paimon.shade.org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.paimon.shade.org.apache.parquet.internal.filter2.columnindex.RowRanges;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.AbstractDataTableRead;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ReadBuilderImpl;
+import org.apache.paimon.table.source.TableRead;
+import org.apache.paimon.table.system.AuditLogTable;
+import org.apache.paimon.table.system.BinlogTable;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FormatReaderMapping;
 
@@ -64,6 +68,32 @@ final class PaimonFileSelection {
       if (filter == null || hasReaderSelection(read)) return null;
       if (table.partitionKeys().containsAll(read.readType().getFieldNames())) return null;
       return new PaimonFileSelection(table, read.readType(), PredicateBuilder.splitAnd(filter));
+    } catch (ReflectiveOperationException incompatible) {
+      return null;
+    }
+  }
+
+  static PaimonFileSelection captureSystem(
+      FileStoreTable table, TableRead read, NativePaimonSource.ReadMode mode) {
+    if (mode == NativePaimonSource.ReadMode.DATA) return null;
+    var readClass = read.getClass();
+    var auditRead = AuditLogTable.class.getName() + "$AuditLogRead";
+    var binlogRead = BinlogTable.class.getName() + "$BinlogRead";
+    if (!(mode == NativePaimonSource.ReadMode.BINLOG ? binlogRead : auditRead)
+        .equals(readClass.getName())) return null;
+
+    try {
+      // AuditLogRead already converted the predicate and discarded system-column filters.
+      var type = mode == NativePaimonSource.ReadMode.BINLOG ? readClass.getSuperclass() : readClass;
+      var dataRead = field(type, read, "dataRead");
+      if (!(dataRead instanceof AbstractDataTableRead)
+          || (boolean) field(AbstractDataTableRead.class, dataRead, "executeFilter")) return null;
+      var projection = (RowType) field(AbstractDataTableRead.class, dataRead, "readType");
+      if (projection == null) projection = table.rowType();
+      if (!supports(table, projection)) return null;
+      var predicate = (Predicate) field(AbstractDataTableRead.class, dataRead, "predicate");
+      return new PaimonFileSelection(
+          table, projection, predicate == null ? List.of() : PredicateBuilder.splitAnd(predicate));
     } catch (ReflectiveOperationException incompatible) {
       return null;
     }

@@ -148,12 +148,17 @@ public final class NativePaimonSource
     var partitions =
         readMode == ReadMode.DATA ? table.partitionKeys() : java.util.List.<String>of();
     if (NativePaimonOverwriteReader.keepsStockOffsets(read, partitions)) return null;
-    if (readMode != ReadMode.DATA || PaimonFileSelection.capture(table, read) == null) {
+    var selection =
+        readMode == ReadMode.DATA
+            ? PaimonFileSelection.capture(table, read)
+            : PaimonFileSelection.captureSystem(table, read.newRead(), readMode);
+    if (selection == null) {
       return "Paimon uses the released split decoder for predicate-pruned checkpoint offsets";
     }
     return table.primaryKeys().isEmpty()
         ? null
-        : "Paimon uses the released split decoder for unsupported filtered primary-key split layouts";
+        : "Paimon uses the released split decoder for unsupported filtered primary-key split"
+            + " layouts";
   }
 
   public static NativePaimonSource fromCheckpoint(

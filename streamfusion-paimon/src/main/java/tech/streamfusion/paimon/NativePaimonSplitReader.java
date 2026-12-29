@@ -104,6 +104,9 @@ public final class NativePaimonSplitReader
       NativePaimonSource.ReadMode mode, boolean keepsStockOffsets) {
     readMode = mode;
     nativePredicateRead &= keepsStockOffsets;
+    if (mode != NativePaimonSource.ReadMode.DATA) {
+      fileSelection = PaimonFileSelection.captureSystem(table, stock, mode);
+    }
     return this;
   }
 
@@ -234,17 +237,16 @@ public final class NativePaimonSplitReader
       if (remainingRows != Long.MAX_VALUE) remainingRows = Math.max(0, remainingRows - skip);
       if (remainingRows == 0 && skip == 0) return finishSplit();
       var splitWithOrcDeletes =
-          readMode == NativePaimonSource.ReadMode.DATA
-              && current.split() instanceof DataSplit
-              && hasOrcDeletes((DataSplit) current.split());
+          current.split() instanceof DataSplit && hasOrcDeletes((DataSplit) current.split());
       if (releasedSplitRead || !nativePredicateRead || splitWithOrcDeletes) {
         // Apply the released file selection before counting rows against the saved cursor.
         var selection =
-            nativePredicateRead && splitWithOrcDeletes
+            readMode == NativePaimonSource.ReadMode.DATA
+                    && nativePredicateRead
+                    && splitWithOrcDeletes
                 ? PaimonFileSelection.unfiltered(table, releasedReadType)
                 : fileSelection;
         if (!releasedSplitRead
-            && readMode == NativePaimonSource.ReadMode.DATA
             && selection != null
             && current.split() instanceof DataSplit) {
           var data = (DataSplit) current.split();

@@ -2188,8 +2188,10 @@ Parquet and ORC splits decode `rowkind` as a data column and retain `_SEQUENCE_N
 enabled on Paimon 2.0. The native reader merges snapshot rows and decodes streaming changes in
 file order. For `$binlog`, it packs each before/after update pair into one row with array
 payloads, even across batch boundaries. The checkpoint cursor counts those packed rows.
-Filtered system table reads and layouts that require Paimon's released split decoding keep
-using that decoder.
+Filtered audit and binlog scans use the physical predicates from the released system-table
+reader. Flink applies residual predicates to system columns such as `rowkind` after decoding
+and, for binlog, after packing. The saved reader position counts the same rows as stock Flink.
+Layouts that require Paimon's released split decoding keep using that decoder.
 Eligible primary-key snapshots using Paimon's aggregation merge engine also decode natively.
 The reader uses the same function and overflow compatibility checks as native compaction.
 The handoff tests cover Parquet `min` and ORC `last_non_null_value` with overlapping data files
