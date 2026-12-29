@@ -588,13 +588,21 @@ class PaimonAlignedCheckpointHandoffTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"parquet,true", "parquet,false", "orc,true", "orc,false"})
-  void sourceResumesInsideAnIndexedFile(String format, boolean embedded) throws Exception {
+  @CsvSource({
+    "parquet,true,false", "parquet,false,false", "orc,true,false", "orc,false,false",
+    "parquet,true,true", "orc,false,true"
+  })
+  void sourceResumesInsideAnIndexedFile(String format, boolean embedded, boolean evolution)
+      throws Exception {
+    if (evolution) org.junit.jupiter.api.Assumptions.assumeTrue(paimonOptionExists("BLOB_FIELD"));
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     batch.executeSql(
         "CREATE TABLE input_rows(id BIGINT NOT NULL,payload STRING)"
-            + " WITH ('bucket'='1','bucket-key'='id','write-only'='true',"
+            + " WITH ('write-only'='true',"
+            + (evolution
+                ? "'bucket'='-1','row-tracking.enabled'='true','data-evolution.enabled'='true',"
+                : "'bucket'='1','bucket-key'='id',")
             + "'file-index.bitmap.columns'='payload','file.format'='"
             + format
             + "','file-index.in-manifest-threshold'='"
@@ -606,12 +614,25 @@ class PaimonAlignedCheckpointHandoffTest {
       data[i] = GenericRow.of((long) i, BinaryString.fromString(i % 3 == 0 ? "keep" : "skip"));
     }
     commit(table, 1, data);
+    if (evolution) {
+      commit(
+          table,
+          2,
+          GenericRow.of(64L, BinaryString.fromString("a")),
+          GenericRow.of(65L, BinaryString.fromString("z")));
+      for (int i = 0; i < data.length; i++) {
+        data[i] =
+            GenericRow.of(66L + i, BinaryString.fromString(i % 3 == 0 ? "keep" : "skip"));
+      }
+      commit(table, 3, data);
+    }
     var predicate = new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("keep"));
     var read = table.newReadBuilder().withProjection(new int[] {0, 1}).withFilter(predicate);
-    var splits = read.newScan().plan().splits();
+    // Include a middle group whose statistics contain "keep" but whose bitmap rules it out.
+    var splits = (evolution ? table.newReadBuilder() : read).newScan().plan().splits();
     assertEquals(1, splits.size());
     var split = (DataSplit) splits.get(0);
-    assertEquals(1, split.dataFiles().size());
+    assertEquals(evolution ? 3 : 1, split.dataFiles().size());
     var file = split.dataFiles().get(0);
     assertEquals(embedded, file.embeddedIndex() != null);
     assertEquals(!embedded, !file.extraFiles().isEmpty());
@@ -620,12 +641,13 @@ class PaimonAlignedCheckpointHandoffTest {
       rows.forEachRemaining(row -> stock.add(row.getLong(0) + ":" + row.getString(1)));
     }
     var expected =
-        java.util.stream.LongStream.range(0, data.length)
-            .filter(id -> id % 3 == 0)
+        java.util.stream.LongStream.range(0, evolution ? 2 * data.length + 2 : data.length)
+            .filter(id -> id != 64 && id != 65 && id % 3 == 0)
             .mapToObj(id -> id + ":keep")
             .collect(java.util.stream.Collectors.toList());
     assertEquals(expected, stock);
     assertNativeSplitSuffix(table, read, split, 7, stock);
+    if (evolution) assertNativeSplitSuffix(table, read, split, 23, stock);
   }
 
   @ParameterizedTest

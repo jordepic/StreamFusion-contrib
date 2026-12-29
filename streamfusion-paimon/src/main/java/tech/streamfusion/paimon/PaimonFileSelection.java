@@ -182,18 +182,37 @@ final class PaimonFileSelection {
   }
 
   static Selection evolutionRanges(TableRead stock, DataSplit split) throws IOException {
-    if (split.dataFiles().size() != 1
-        || split.deletionFiles().stream().flatMap(List::stream).anyMatch(java.util.Objects::nonNull)
+    if (split.deletionFiles().stream().flatMap(List::stream).anyMatch(java.util.Objects::nonNull)
         || !eligibleFiles(split)) return null;
-    var file = split.dataFiles().get(0);
-    Long firstRowId = PaimonVersion.firstRowId(file);
-    if (firstRowId == null) return null;
+    var groups = PaimonVersion.evolutionGroups(split);
+    if (groups.isEmpty() || groups.stream().anyMatch(group -> group.size() != 1)) return null;
 
+    var selection = new Selection();
+    for (var group : groups) {
+      var file = group.get(0);
+      var singleFile =
+          groups.size() == 1
+              ? split
+              : DataSplit.builder()
+                  .withSnapshot(split.snapshotId())
+                  .withPartition(split.partition())
+                  .withBucket(split.bucket())
+                  .withBucketPath(split.bucketPath())
+                  .withDataFiles(group)
+                  .isStreaming(split.isStreaming())
+                  .rawConvertible(split.rawConvertible())
+                  .build();
+      if (!appendEvolutionRanges(stock, singleFile, file, selection)) return null;
+    }
+    return selection;
+  }
+
+  private static boolean appendEvolutionRanges(
+      TableRead stock, DataSplit split, DataFileMeta file, Selection selection) throws IOException {
     // The released Data Evolution reader builds the exact per-file predicate and index selection.
     // Inspect its file reader without consuming payload rows, then pass absolute row IDs to Rust.
     try (var reader = stock.createReader(split)) {
-      var selection = new Selection();
-      if (reader instanceof EmptyFileRecordReader) return selection;
+      if (reader instanceof EmptyFileRecordReader) return true;
       Object fileReader = reader;
       RoaringBitmap32 bitmap = null;
       if (reader instanceof ApplyBitmapIndexRecordReader) {
@@ -203,14 +222,13 @@ final class PaimonFileSelection {
         bitmap = result.get();
         fileReader = field(ApplyBitmapIndexRecordReader.class, reader, "reader");
       }
-      if (!(fileReader instanceof DataFileRecordReader)) return null;
+      if (!(fileReader instanceof DataFileRecordReader)) return false;
       var formatReader =
           (FileRecordReader<?>) field(DataFileRecordReader.class, fileReader, "reader");
-      return appendRanges(file, formatReader, bitmap, firstRowId, false, selection)
-          ? selection
-          : null;
+      return appendRanges(
+          file, formatReader, bitmap, PaimonVersion.firstRowId(file), false, selection);
     } catch (ReflectiveOperationException incompatible) {
-      return null;
+      return false;
     }
   }
 

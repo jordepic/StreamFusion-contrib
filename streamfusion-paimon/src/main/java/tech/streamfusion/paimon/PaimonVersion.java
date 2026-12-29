@@ -493,18 +493,22 @@ final class PaimonVersion {
     return file.firstRowId();
   }
 
-  static boolean mergedEvolutionKeepsOffsets(FileStoreTable table, DataSplit split) {
+  static List<List<DataFileMeta>> evolutionGroups(DataSplit split) {
     var files = split.dataFiles();
-    if (files.isEmpty()
-        || files.stream().anyMatch(file -> file.firstRowId() == null)
-        || (table.coreOptions().fileIndexReadEnabled()
-            && files.stream()
-                .anyMatch(file -> file.embeddedIndex() != null || !file.extraFiles().isEmpty())))
+    return files.stream().anyMatch(file -> file.firstRowId() == null)
+        ? List.of()
+        : DataEvolutionSplitRead.mergeRangesAndSort(files);
+  }
+
+  static boolean mergedEvolutionKeepsOffsets(FileStoreTable table, DataSplit split) {
+    if (table.coreOptions().fileIndexReadEnabled()
+        && split.dataFiles().stream()
+            .anyMatch(file -> file.embeddedIndex() != null || !file.extraFiles().isEmpty()))
       return false;
     // The released reader pushes file predicates only for a single-file row group.
     // For merged groups it can skip an entire group through a file index.
-    return DataEvolutionSplitRead.mergeRangesAndSort(files).stream()
-        .allMatch(group -> group.size() > 1);
+    var groups = evolutionGroups(split);
+    return !groups.isEmpty() && groups.stream().allMatch(group -> group.size() > 1);
   }
 
   static List<String> writtenColumns(DataFileMeta file) {

@@ -393,6 +393,10 @@ final class PaimonVersion {
     return null;
   }
 
+  static List<List<DataFileMeta>> evolutionGroups(DataSplit split) {
+    return List.of();
+  }
+
   static boolean mergedEvolutionKeepsOffsets(FileStoreTable table, DataSplit split) {
     return false;
   }
