@@ -144,7 +144,7 @@ public final class PaimonKeyValueLayout {
     }
   }
 
-  private static int timestampPrecision(DataType type) {
+  static int timestampPrecision(DataType type) {
     if (type.getTypeRoot() == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE) {
       return ((TimestampType) type).getPrecision();
     }

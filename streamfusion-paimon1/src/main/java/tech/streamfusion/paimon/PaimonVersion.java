@@ -507,8 +507,7 @@ final class PaimonVersion {
     var options = table.coreOptions();
     return PaimonCheckpointWriter.lookupDeletes(options)
         || (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
-            && table.options().keySet().stream()
-                .anyMatch(k -> k.startsWith("fields.") && k.endsWith(".sequence-group")))
+            && PaimonReadPreflight.partialUpdateSequenceFields(table) == null)
         || PaimonCheckpointWriter.isPrivilegeProtected(table);
   }
 

@@ -94,10 +94,25 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
             || options.ignoreDelete())) {
       return null;
     }
+    List<String> groupSequences = List.of();
     if (partial) {
-      if (options.toConfiguration().toMap().keySet().stream()
-          .anyMatch(k -> k.endsWith("sequence-group") || k.contains("aggregate-function")))
+      groupSequences = PaimonReadPreflight.partialUpdateSequenceFields(table);
+      if (groupSequences == null
+          || options.toConfiguration().toMap().keySet().stream()
+              .anyMatch(
+                  k ->
+                      k.contains("aggregate-function")
+                          || k.endsWith(".sequence-group.sort-order")
+                          || k.equals("partial-update.remove-record-on-sequence-group")))
         return null;
+      if (split.dataFiles().stream().anyMatch(file -> file.fileFormat().equals("orc"))
+          && groupSequences.stream()
+              .anyMatch(
+                  name ->
+                      PaimonKeyValueLayout.timestampPrecision(
+                              table.rowType().getTypeAt(table.rowType().getFieldIndex(name)))
+                          > 0))
+        return null; // Java ORC can alias fractional timestamps near the epoch.
       // Keep configuration validation with the released Java implementation.
       PartialUpdateMergeFunction.factory(
           options.toConfiguration(), table.rowType(), table.primaryKeys());
@@ -160,7 +175,8 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       }
     }
     NativePaimonSnapshotReader reader =
-        new NativePaimonSnapshotReader(table, split, sections, outputType, batchRows, readMode);
+        new NativePaimonSnapshotReader(
+            table, split, sections, outputType, batchRows, readMode, groupSequences);
     if (!reader.withinRowGroupBudget()) {
       return null;
     }
@@ -223,7 +239,8 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       List<List<SortedRun>> sections,
       org.apache.flink.table.types.logical.RowType outputType,
       int batchRows,
-      NativePaimonSource.ReadMode readMode) {
+      NativePaimonSource.ReadMode readMode,
+      List<String> groupSequences) {
     this.outputType = outputType;
     this.table = table;
     this.split = split;
@@ -239,7 +256,9 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       if (valueFields.stream().noneMatch(field -> field.name().equals(key.name())))
         valueFields.add(key);
     }
-    for (String name : table.coreOptions().sequenceField()) {
+    var sequences = new ArrayList<>(table.coreOptions().sequenceField());
+    sequences.addAll(groupSequences);
+    for (String name : sequences) {
       if (valueFields.stream().noneMatch(field -> field.name().equals(name))) {
         valueFields.add(
             table.rowType().getFields().get(table.rowType().getFieldNames().indexOf(name)));

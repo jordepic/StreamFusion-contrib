@@ -1710,10 +1710,12 @@ TIMESTAMP and TIMESTAMP_LTZ, while retaining timestamp-instant physical storage 
 Aligned handoff applies Paimon 1.0 field defaults to null Arrow values after merging and schema
 evolution. The reader uses Paimon's released default parser and predicate rewrite. Ordinary
 planning and audit or binlog reads with field defaults use the released split decoder.
-Partial-update sequence groups and lookup partial updates
-with `partial-update.remove-record-on-delete=true` also retain the stock source in both modes:
-the released Rust reader validates sequence groups differently from 1.0, and lookup delete
-removal retains both the released source and writer to preserve tombstone-file compatibility.
+Ordinary planning keeps the released source for partial-update sequence groups. Aligned handoff
+can decode disjoint groups with compatible sequence types. The snapshot reader includes the
+sequence columns when a query projects them away. Overlapping groups, group delete options,
+custom field aggregation, and unsupported sequence comparators use the released decoder.
+Lookup partial updates with `partial-update.remove-record-on-delete=true` retain the released
+source and merge writer to preserve tombstone-file compatibility.
 Paimon 1.0 has no
 writer-metadata handoff; native Parquet floating bounds are omitted conservatively
 so NaNs cannot cause files to be incorrectly pruned.
@@ -2311,9 +2313,10 @@ data files and separate ORC input changelogs in the same job. Recovery tests ver
 committed rows and native format markers after both restores.
 The partial-update lookup writer uses the released merge to remove records on delete. The ORC
 fixture observes deletes and reinserts across both restores on Paimon 1.0 and 2.0.
-On Paimon 1.0, the released reader handles partial-update sequence groups before producing
-Arrow. Separate continuation tests check native field defaults for historical append and
-deduplicate files through both restores, including scans that filter on a defaulted column.
+The native partial-update snapshot reader restores eligible sequence groups from Parquet and ORC.
+The cursor test projects away both sequence columns and resumes after the resulting merged rows.
+Separate continuation tests check native field defaults for historical append and deduplicate
+files through both restores, including scans that filter on a defaulted column.
 
 For timestamp precision 7–9, the Arrow source uses Paimon's TableRead to preserve dates outside
 the range of an epoch-nanosecond integer. The writer uses native Parquet or ORC encoding. Append

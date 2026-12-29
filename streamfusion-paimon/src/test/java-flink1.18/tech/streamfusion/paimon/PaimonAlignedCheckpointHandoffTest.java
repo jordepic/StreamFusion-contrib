@@ -2588,7 +2588,9 @@ class PaimonAlignedCheckpointHandoffTest {
     batch.executeSql("INSERT INTO input_rows VALUES (1,10,10),(2,CAST(NULL AS BIGINT),10)").await();
     var output = table("output_rows");
     String query = "INSERT INTO output_rows SELECT k,v+1 FROM input_rows";
-    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    try (var fixture =
+        new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
       var stock = fixture.submit(query, this::openCatalog, null, false);
       await(stock, output, List.of("1:11", "2:101"));
       var graph = fixture.vertices(stock);
@@ -2608,6 +2610,8 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(handoff));
       await(handoff, output, List.of("1:11", "2:21", "3:101"));
+      assertTrue(sourceMetric(metrics, handoff, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, handoff, "paimonSourceFallbackRows"));
       var next = fixture.checkpoint(handoff);
       fixture.cancelAndWait(handoff);
 
@@ -2622,7 +2626,50 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(resumed));
       await(resumed, output, List.of("1:51", "2:21", "3:101"));
+      assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
       fixture.cancelAndWait(resumed);
+    } finally {
+      metrics.close();
+    }
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"parquet", "orc"})
+  void sequenceGroupSnapshotRestoresWithHiddenSequenceColumns(String format) throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL, l BIGINT, first_seq BIGINT, r BIGINT,"
+            + " second_seq BIGINT, PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','write-only'='true','merge-engine'='partial-update',"
+            + "'fields.first_seq.sequence-group'='l','fields.second_seq.sequence-group'='r',"
+            + "'file.format'='"
+            + format
+            + "')");
+    var input = table("input_rows");
+    commit(
+        input, 1, GenericRow.of(1L, 10L, 10L, 100L, 10L), GenericRow.of(2L, 20L, 10L, 200L, 10L));
+    commit(input, 2, GenericRow.of(1L, 5L, 5L, 200L, 20L), GenericRow.of(2L, 22L, 12L, null, null));
+    commit(input, 3, GenericRow.of(1L, null, 30L, 300L, 12L));
+    var left = input.newReadBuilder().withProjection(new int[] {0, 1});
+    var right = input.newReadBuilder().withProjection(new int[] {0, 3});
+    var splits = left.newScan().plan().splits();
+    assertEquals(1, splits.size());
+    var split = (DataSplit) splits.get(0);
+    assertFalse(split.rawConvertible());
+    assertEquals(3, split.dataFiles().size());
+    for (var read : List.of(left, right)) {
+      var expected = List.of("1:null", "2:22");
+      if (read == right) expected = List.of("1:200", "2:200");
+      var stock = new ArrayList<String>();
+      try (var rows = read.newRead().createReader(split)) {
+        rows.forEachRemaining(
+            row -> stock.add(row.getLong(0) + ":" + (row.isNullAt(1) ? "null" : row.getLong(1))));
+      }
+      assertEquals(expected, stock);
+      assertNativeSplitSuffix(input, read, split, 0, stock);
+      assertNativeSplitSuffix(input, read, split, 1, stock);
     }
   }
 

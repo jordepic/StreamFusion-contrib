@@ -26,6 +26,32 @@ import org.apache.paimon.types.RowType;
 final class PaimonReadPreflight {
   private PaimonReadPreflight() {}
 
+  /** Returns the extra physical columns read by the native partial-update merge. */
+  static List<String> partialUpdateSequenceFields(FileStoreTable table) {
+    var sequenceFields = new ArrayList<String>();
+    var groupMembers = new HashSet<>(table.primaryKeys());
+    var rowType = table.rowType();
+    for (var option : table.options().entrySet()) {
+      var key = option.getKey();
+      if (!key.startsWith("fields.") || !key.endsWith(".sequence-group")) continue;
+      var sequences = key.substring("fields.".length(), key.length() - ".sequence-group".length());
+      for (var name : sequences.split(",", -1)) {
+        var field = name.trim();
+        int index = rowType.getFieldIndex(field);
+        if (index < 0
+            || !groupMembers.add(field)
+            || !PaimonKeyValueLayout.comparableNatively(rowType.getTypeAt(index))
+            || PaimonKeyValueLayout.timestampPrecision(rowType.getTypeAt(index)) > 6) return null;
+        sequenceFields.add(field);
+      }
+      for (var name : option.getValue().split(",", -1)) {
+        var field = name.trim();
+        if (rowType.getFieldIndex(field) < 0 || !groupMembers.add(field)) return null;
+      }
+    }
+    return sequenceFields;
+  }
+
   static Map<Long, TableSchema> historicalKeyedSchemas(FileStoreTable table, DataSplit split) {
     if (table.coreOptions().mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE) return Map.of();
     var historical = new HashMap<Long, TableSchema>();
