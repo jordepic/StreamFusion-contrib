@@ -1651,6 +1651,8 @@ class PaimonAlignedCheckpointHandoffTest {
       strings = {
         "raw",
         "raw-orc",
+        "raw-indexed-parquet",
+        "raw-indexed-orc",
         "staged-descriptor",
         "staged-descriptor-orc",
         "inline-parquet",
@@ -1658,7 +1660,9 @@ class PaimonAlignedCheckpointHandoffTest {
         "inline-filtered-parquet",
         "inline-filtered-orc",
         "inline-view-parquet",
-        "inline-view-orc"
+        "inline-view-orc",
+        "inline-view-resolved-parquet",
+        "inline-view-resolved-orc"
       })
   @Timeout(150)
   void blobPayloadAndNativeDataFilesSurviveAlignedCheckpointHandoff(String mode) throws Exception {
@@ -1669,10 +1673,31 @@ class PaimonAlignedCheckpointHandoffTest {
     openCatalog(batch);
     boolean descriptors = !mode.startsWith("raw");
     boolean inline = mode.startsWith("inline");
-    boolean indexed = mode.startsWith("inline-filtered");
+    boolean mergedIndex = mode.startsWith("raw-indexed");
+    boolean indexed = mode.startsWith("inline-filtered") || mergedIndex;
     boolean view = mode.startsWith("inline-view");
+    boolean resolveView = mode.startsWith("inline-view-resolved");
     boolean orc = mode.endsWith("orc");
+    if (resolveView) {
+      batch.executeSql(
+          "CREATE TABLE upstream(k BIGINT,picture BYTES) WITH ('bucket'='-1',"
+              + "'row-tracking.enabled'='true','data-evolution.enabled'='true',"
+              + "'write-only'='true','blob-field'='picture')");
+      var upstreamRows =
+          java.util.stream.IntStream.rangeClosed(0, 30)
+              .mapToObj(
+                  value ->
+                      "("
+                          + value
+                          + (value == 25
+                              ? ",CAST(NULL AS BYTES))"
+                              : ",X'" + String.format("%02X00FF", value) + "')"))
+              .collect(java.util.stream.Collectors.joining(","));
+      batch.executeSql("INSERT INTO upstream VALUES " + upstreamRows).await();
+    }
     for (String name : List.of("input_rows", "output_rows")) {
+      boolean viewTable = view && (!resolveView || name.equals("input_rows"));
+      boolean descriptorTable = inline && !view;
       batch.executeSql(
           "CREATE TABLE "
               + name
@@ -1680,16 +1705,24 @@ class PaimonAlignedCheckpointHandoffTest {
               + " WITH ('bucket'='-1','file.format'='"
               + (orc ? "orc" : "parquet")
               + "','row-tracking.enabled'='true','data-evolution.enabled'='true',"
-              + (view ? "'blob-view-field'" : inline ? "'blob-descriptor-field'" : "'blob-field'")
+              + (viewTable
+                  ? "'blob-view-field'"
+                  : descriptorTable ? "'blob-descriptor-field'" : "'blob-field'")
               + "='picture','write-only'='true','blob-as-descriptor'='"
-              + descriptors
+              + (descriptors && (!resolveView || orc))
               + "'"
               + (indexed ? ",'file-index.bitmap.columns'='k'" : "")
-              + (view ? ",'blob-view.resolve.enabled'='false'" : "")
+              + (viewTable ? ",'blob-view.resolve.enabled'='" + resolveView + "'" : "")
               + ")");
     }
     String first = blobInput(1, 10, descriptors, view);
     String extra = inline && !indexed ? "" : "(-1," + first + "),";
+    if (mergedIndex) {
+      // This group spans the queried key range but its bitmap rejects the entire group.
+      batch
+          .executeSql("INSERT INTO input_rows VALUES (-20," + first + "),(20," + first + ")")
+          .await();
+    }
     batch
         .executeSql(
             "INSERT INTO input_rows VALUES "
@@ -1705,7 +1738,7 @@ class PaimonAlignedCheckpointHandoffTest {
     var predicate = new PredicateBuilder(input.rowType());
     if (indexed) read.withFilter(predicate.in(0, List.of(0L, 1L, 2L, 3L, 4L)));
     else if (!inline) read.withFilter(predicate.greaterOrEqual(0, 0L));
-    var splits = read.newScan().plan().splits();
+    var splits = (mergedIndex ? input.newReadBuilder() : read).newScan().plan().splits();
     assertEquals(1, splits.size());
     var split = splits.get(0);
     var stockRows = new ArrayList<String>();
@@ -1727,7 +1760,7 @@ class PaimonAlignedCheckpointHandoffTest {
         "INSERT INTO output_rows SELECT k,picture FROM input_rows"
             + (indexed ? " WHERE k IN (0,1,2,3,4)" : inline ? "" : " WHERE k >= 0");
     var expected =
-        new ArrayList<>(List.of("0:null", blobOutput(1, 10, view), blobOutput(4, 10, view)));
+        new ArrayList<>(List.of("0:null", blobOutput(1, 10, view && !resolveView), blobOutput(4, 10, view && !resolveView)));
     var metrics = InMemoryReporter.createWithRetainedMetrics();
     try (var fixture =
         new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
@@ -1744,9 +1777,11 @@ class PaimonAlignedCheckpointHandoffTest {
                   + (inline && !indexed ? "" : "(-2," + second + "),")
                   + "(2,"
                   + second
-                  + ")")
+                  + ")"
+                  + (resolveView ? ",(6," + blobInput(6, 25, descriptors, view) + ")" : ""))
           .await();
-      expected.add(2, blobOutput(2, 20, view));
+      expected.add(2, blobOutput(2, 20, view && !resolveView));
+      if (resolveView) expected.add("6:null");
       var handoff =
           fixture.submit(
               query,
@@ -1765,7 +1800,7 @@ class PaimonAlignedCheckpointHandoffTest {
       batch
           .executeSql("INSERT INTO input_rows VALUES (3," + blobInput(3, 30, descriptors, view) + ")")
           .await();
-      expected.add(3, blobOutput(3, 30, view));
+      expected.add(3, blobOutput(3, 30, view && !resolveView));
       var resumed =
           fixture.submit(
               query,
@@ -1785,7 +1820,8 @@ class PaimonAlignedCheckpointHandoffTest {
     assertEquals(2L, orc ? nativeOrcFiles(output) : nativeParquetFiles(output));
     try (var files = java.nio.file.Files.walk(Path.of(output.location().toUri()))) {
       assertEquals(
-          inline ? 0L : 3L, files.filter(file -> file.toString().endsWith(".blob")).count());
+          inline && !resolveView ? 0L : 3L,
+          files.filter(file -> file.toString().endsWith(".blob")).count());
     }
   }
 

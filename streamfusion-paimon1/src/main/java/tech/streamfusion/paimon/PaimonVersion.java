@@ -385,6 +385,16 @@ final class PaimonVersion {
     return false;
   }
 
+  static java.util.function.UnaryOperator<org.apache.arrow.vector.VectorSchemaRoot> blobViewProjection(
+      FileStoreTable table, TableRead read, Split split, RowType projection) throws java.io.IOException {
+    return null;
+  }
+
+  static org.apache.paimon.reader.RecordReader<InternalRow> evolutionMetadataReader(
+      TableRead read, DataSplit split) throws java.io.IOException {
+    return read.createReader(split);
+  }
+
   static boolean isDataEvolutionRead(TableRead read) {
     return false;
   }

@@ -73,6 +73,7 @@ public final class NativePaimonSplitReader
   private boolean nativePredicateRead = true;
   private boolean metadataOnlyEvolution;
   private PaimonFileSelection fileSelection;
+  private java.util.function.UnaryOperator<VectorSchemaRoot> blobViews;
   private final org.apache.paimon.types.RowType releasedReadType;
   private int[][] projectionPaths;
   private RowType projectedType;
@@ -253,6 +254,8 @@ public final class NativePaimonSplitReader
           openNative(table, split, nativeOverwrites);
         }
       }
+      blobViews =
+          rust == null ? null : PaimonVersion.blobViewProjection(table, stock, split, releasedReadType);
       if (rust == null && snapshot == null && overwrite == null) rows = stock.createReader(split);
     }
     while (true) {
@@ -294,6 +297,7 @@ public final class NativePaimonSplitReader
         root = root.removeVector(root.getFieldVectors().indexOf(kinds));
         kinds.close();
       }
+      if (blobViews != null) root = blobViews.apply(root);
       if (projectionPaths != null)
         root = project(root, decodedNatively ? nativeProjectionPaths : projectionPaths);
       position += root.getRowCount();
@@ -408,7 +412,7 @@ public final class NativePaimonSplitReader
         && data != null
         && readMode == NativePaimonSource.ReadMode.DATA
         && canDecode(fileTable, data)) {
-      var ranges = PaimonFileSelection.evolutionRanges(stock, data);
+      var ranges = PaimonFileSelection.evolutionRanges(fileTable, stock, data);
       if (ranges != null && orcSelectionWithinBudget(fileTable, data, ranges)) {
         rust =
             new PaimonRustReader(
@@ -590,6 +594,7 @@ public final class NativePaimonSplitReader
         } finally {
           overwrite = null;
           snapshot = null;
+          blobViews = null;
           current = null;
         }
       }

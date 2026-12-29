@@ -482,8 +482,17 @@ final class PaimonVersion {
     var options = table.coreOptions();
     return table.primaryKeys().isEmpty()
         && options.dataEvolutionEnabled()
-        && (options.blobViewField().isEmpty() || !options.blobViewResolveEnabled())
         && hasBlobColumns(table);
+  }
+
+  static java.util.function.UnaryOperator<org.apache.arrow.vector.VectorSchemaRoot> blobViewProjection(
+      FileStoreTable table, TableRead read, Split split, RowType projection) throws java.io.IOException {
+    return PaimonBlobViews.capture(table, read, split, projection);
+  }
+
+  static org.apache.paimon.reader.RecordReader<InternalRow> evolutionMetadataReader(
+      TableRead read, DataSplit split) throws java.io.IOException {
+    return ((DataEvolutionTableRead) read).reader(split);
   }
 
   static boolean isDataEvolutionRead(TableRead read) {

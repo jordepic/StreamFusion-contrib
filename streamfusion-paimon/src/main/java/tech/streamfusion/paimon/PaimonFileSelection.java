@@ -181,28 +181,57 @@ final class PaimonFileSelection {
     }
   }
 
-  static Selection evolutionRanges(TableRead stock, DataSplit split) throws IOException {
+  static Selection evolutionRanges(FileStoreTable table, TableRead stock, DataSplit split)
+      throws IOException {
     if (split.deletionFiles().stream().flatMap(List::stream).anyMatch(java.util.Objects::nonNull)
-        || !eligibleFiles(split)) return null;
+        || split.dataFiles().stream()
+            .anyMatch(
+                file ->
+                    (!supportedFormat(file.fileFormat()) && !file.fileFormat().equals("blob"))
+                        || !onlyIndexSidecars(file))) return null;
     var groups = PaimonVersion.evolutionGroups(split);
-    if (groups.isEmpty() || groups.stream().anyMatch(group -> group.size() != 1)) return null;
+    if (groups.isEmpty()) return null;
 
     var selection = new Selection();
     for (var group : groups) {
-      var file = group.get(0);
-      var singleFile =
-          groups.size() == 1
-              ? split
-              : DataSplit.builder()
-                  .withSnapshot(split.snapshotId())
-                  .withPartition(split.partition())
-                  .withBucket(split.bucket())
-                  .withBucketPath(split.bucketPath())
-                  .withDataFiles(group)
-                  .isStreaming(split.isStreaming())
-                  .rawConvertible(split.rawConvertible())
-                  .build();
-      if (!appendEvolutionRanges(stock, singleFile, file, selection)) return null;
+      var anchor = group.get(0);
+      if (!supportedFormat(anchor.fileFormat())) return null;
+      boolean onlyFile = group.size() == 1;
+      boolean hasIndex =
+          table.coreOptions().fileIndexReadEnabled()
+              && group.stream()
+                  .anyMatch(file -> file.embeddedIndex() != null || !file.extraFiles().isEmpty());
+      if (onlyFile || hasIndex) {
+        var groupSplit =
+            groups.size() == 1
+                ? split
+                : DataSplit.builder()
+                    .withSnapshot(split.snapshotId())
+                    .withPartition(split.partition())
+                    .withBucket(split.bucket())
+                    .withBucketPath(split.bucketPath())
+                    .withDataFiles(group)
+                    .isStreaming(split.isStreaming())
+                    .rawConvertible(split.rawConvertible())
+                    .build();
+        if (onlyFile) {
+          if (!appendEvolutionRanges(stock, groupSplit, anchor, selection)) return null;
+          continue;
+        }
+        // A merged group containing BLOB pieces can be skipped as a whole by a stock file
+        // index. The released reader cannot use a partial bitmap across those pieces.
+        if (group.stream().noneMatch(file -> file.fileFormat().equals("blob"))) return null;
+        try (var reader = PaimonVersion.evolutionMetadataReader(stock, groupSplit)) {
+          if (reader instanceof EmptyFileRecordReader) continue;
+        }
+      }
+      long first = PaimonVersion.firstRowId(anchor);
+      long end = first + anchor.rowCount();
+      for (var file : group) {
+        long start = PaimonVersion.firstRowId(file);
+        if (start < first || start + file.rowCount() > end) return null;
+      }
+      if (end > first) selection.ranges.add(new long[] {first, end - 1});
     }
     return selection;
   }
@@ -211,7 +240,7 @@ final class PaimonFileSelection {
       TableRead stock, DataSplit split, DataFileMeta file, Selection selection) throws IOException {
     // The released Data Evolution reader builds the exact per-file predicate and index selection.
     // Inspect its file reader without consuming payload rows, then pass absolute row IDs to Rust.
-    try (var reader = stock.createReader(split)) {
+    try (var reader = PaimonVersion.evolutionMetadataReader(stock, split)) {
       if (reader instanceof EmptyFileRecordReader) return true;
       Object fileReader = reader;
       RoaringBitmap32 bitmap = null;
@@ -297,11 +326,12 @@ final class PaimonFileSelection {
 
   private static boolean eligibleFiles(DataSplit split) {
     return split.dataFiles().stream()
-        .allMatch(
-            file ->
-                supportedFormat(file.fileFormat())
-                    && file.extraFiles().stream()
-                        .allMatch(name -> name.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX)));
+        .allMatch(file -> supportedFormat(file.fileFormat()) && onlyIndexSidecars(file));
+  }
+
+  private static boolean onlyIndexSidecars(DataFileMeta file) {
+    return file.extraFiles().stream()
+        .allMatch(name -> name.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX));
   }
 
   private Selection collectRanges(
@@ -529,7 +559,7 @@ final class PaimonFileSelection {
     return true;
   }
 
-  private static Object field(Class<?> type, Object target, String name)
+  static Object field(Class<?> type, Object target, String name)
       throws ReflectiveOperationException {
     var field = type.getDeclaredField(name);
     if (!field.trySetAccessible()) throw new IllegalAccessException(name);
