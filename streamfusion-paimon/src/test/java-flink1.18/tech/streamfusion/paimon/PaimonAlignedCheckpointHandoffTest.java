@@ -1656,7 +1656,9 @@ class PaimonAlignedCheckpointHandoffTest {
         "inline-parquet",
         "inline-orc",
         "inline-filtered-parquet",
-        "inline-filtered-orc"
+        "inline-filtered-orc",
+        "inline-view-parquet",
+        "inline-view-orc"
       })
   @Timeout(150)
   void blobPayloadAndNativeDataFilesSurviveAlignedCheckpointHandoff(String mode) throws Exception {
@@ -1668,6 +1670,7 @@ class PaimonAlignedCheckpointHandoffTest {
     boolean descriptors = !mode.startsWith("raw");
     boolean inline = mode.startsWith("inline");
     boolean indexed = mode.startsWith("inline-filtered");
+    boolean view = mode.startsWith("inline-view");
     boolean orc = mode.endsWith("orc");
     for (String name : List.of("input_rows", "output_rows")) {
       batch.executeSql(
@@ -1677,14 +1680,15 @@ class PaimonAlignedCheckpointHandoffTest {
               + " WITH ('bucket'='-1','file.format'='"
               + (orc ? "orc" : "parquet")
               + "','row-tracking.enabled'='true','data-evolution.enabled'='true',"
-              + (inline ? "'blob-descriptor-field'" : "'blob-field'")
+              + (view ? "'blob-view-field'" : inline ? "'blob-descriptor-field'" : "'blob-field'")
               + "='picture','write-only'='true','blob-as-descriptor'='"
               + descriptors
               + "'"
               + (indexed ? ",'file-index.bitmap.columns'='k'" : "")
+              + (view ? ",'blob-view.resolve.enabled'='false'" : "")
               + ")");
     }
-    String first = blobInput(1, 10, descriptors);
+    String first = blobInput(1, 10, descriptors, view);
     String extra = inline && !indexed ? "" : "(-1," + first + "),";
     batch
         .executeSql(
@@ -1722,7 +1726,8 @@ class PaimonAlignedCheckpointHandoffTest {
     String query =
         "INSERT INTO output_rows SELECT k,picture FROM input_rows"
             + (indexed ? " WHERE k IN (0,1,2,3,4)" : inline ? "" : " WHERE k >= 0");
-    var expected = new ArrayList<>(List.of("0:null", blobOutput(1, 10), blobOutput(4, 10)));
+    var expected =
+        new ArrayList<>(List.of("0:null", blobOutput(1, 10, view), blobOutput(4, 10, view)));
     var metrics = InMemoryReporter.createWithRetainedMetrics();
     try (var fixture =
         new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
@@ -1732,7 +1737,7 @@ class PaimonAlignedCheckpointHandoffTest {
       var checkpoint = fixture.checkpoint(stock);
       fixture.cancelAndWait(stock);
 
-      String second = blobInput(2, 20, descriptors);
+      String second = blobInput(2, 20, descriptors, view);
       batch
           .executeSql(
               "INSERT INTO input_rows VALUES "
@@ -1741,7 +1746,7 @@ class PaimonAlignedCheckpointHandoffTest {
                   + second
                   + ")")
           .await();
-      expected.add(2, blobOutput(2, 20));
+      expected.add(2, blobOutput(2, 20, view));
       var handoff =
           fixture.submit(
               query,
@@ -1758,9 +1763,9 @@ class PaimonAlignedCheckpointHandoffTest {
       fixture.cancelAndWait(handoff);
 
       batch
-          .executeSql("INSERT INTO input_rows VALUES (3," + blobInput(3, 30, descriptors) + ")")
+          .executeSql("INSERT INTO input_rows VALUES (3," + blobInput(3, 30, descriptors, view) + ")")
           .await();
-      expected.add(3, blobOutput(3, 30));
+      expected.add(3, blobOutput(3, 30, view));
       var resumed =
           fixture.submit(
               query,
@@ -1870,7 +1875,10 @@ class PaimonAlignedCheckpointHandoffTest {
     return entries;
   }
 
-  private String blobInput(int id, int value, boolean descriptors) throws Exception {
+  private String blobInput(int id, int value, boolean descriptors, boolean view) throws Exception {
+    if (view) {
+      return "X'" + org.apache.flink.util.StringUtils.byteToHexString(blobViewReference(value)) + "'";
+    }
     if (!descriptors) return "X'" + String.format("%02X00FF", value) + "'";
     var payload = java.nio.file.Files.write(directory.resolve("picture-" + id), blobPayload(value));
     return "sys.path_to_descriptor('" + payload.toUri() + "')";
@@ -1880,8 +1888,17 @@ class PaimonAlignedCheckpointHandoffTest {
     return new byte[] {(byte) value, 0, (byte) 255};
   }
 
-  private static String blobOutput(int id, int value) {
-    return id + ":" + splitValue(blobPayload(value));
+  private static String blobOutput(int id, int value, boolean view)
+      throws ReflectiveOperationException {
+    return id + ":" + splitValue(view ? blobViewReference(value) : blobPayload(value));
+  }
+
+  private static byte[] blobViewReference(int rowId) throws ReflectiveOperationException {
+    var type = Class.forName("org.apache.paimon.data.BlobViewStruct");
+    var identifier = org.apache.paimon.catalog.Identifier.create("default", "upstream");
+    var view = type.getConstructor(identifier.getClass(), int.class, long.class)
+        .newInstance(identifier, 1, (long) rowId);
+    return (byte[]) type.getMethod("serialize").invoke(view);
   }
 
   private static void awaitBlobRows(JobClient job, FileStoreTable output, List<String> expected)

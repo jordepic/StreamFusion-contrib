@@ -2284,8 +2284,9 @@ with external scalar, array, and map BLOB payloads. It also reads inline descrip
 Checkpoint positions count logical rows after combining the files. Flink applies residual
 predicates on merged groups when the released reader keeps all rows. For splits made of single-file row-ID groups,
 StreamFusion applies the released format and bitmap-index selection before counting restored rows.
-The released decoder handles indexed merged groups and BLOB views that require catalog
-resolution. Paimon writes external payloads while StreamFusion encodes the ordinary Parquet
+BLOB views configured to forward unresolved references also retain their serialized coordinates
+through native reads and writes. The released decoder handles indexed merged groups and BLOB
+views that resolve upstream values. Paimon writes external payloads while StreamFusion encodes the ordinary Parquet
 and ORC columns. Recovery tests verify the saved cursor, payload bytes, and committed output
 across both restores.
 

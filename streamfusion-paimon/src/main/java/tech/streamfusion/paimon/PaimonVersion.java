@@ -479,9 +479,10 @@ final class PaimonVersion {
   }
 
   static boolean readsBlobFilesNatively(FileStoreTable table) {
+    var options = table.coreOptions();
     return table.primaryKeys().isEmpty()
-        && table.coreOptions().dataEvolutionEnabled()
-        && table.coreOptions().blobViewField().isEmpty()
+        && options.dataEvolutionEnabled()
+        && (options.blobViewField().isEmpty() || !options.blobViewResolveEnabled())
         && hasBlobColumns(table);
   }
 
@@ -530,7 +531,7 @@ final class PaimonVersion {
     return checkpointEncodingType(
         new RowType(
             BlobType.fieldsNotInBlobFile(
-                table.rowType(), table.coreOptions().blobDescriptorField())));
+                table.rowType(), table.coreOptions().blobInlineField())));
   }
 
   static RowType checkpointEncodingType(RowType file) {
