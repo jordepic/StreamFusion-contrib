@@ -232,6 +232,9 @@ in eager, one-phase mini-batch and two-phase mini-batch plans. OVER COUNT covers
 and RANGE with processing time and event time, through ordinary SQL and compiled plans.
 Incremental controls also cover ROW-key OVER with string and DISTINCT accumulators, event-time
 OVER with wide decimal values, and event-time RANGE MIN/MAX across numeric and string types.
+They cover keyed outer TUMBLE joins, keyed and keyless inner TUMBLE, HOP and CUMULATE joins,
+and immediate, mini-batch and TTL changelog normalization. The normalization cases use scalar
+and nested ROW keys through ordinary SQL and compiled plans.
 Full checkpoint controls also cover deduplication on ROW keys, nested payloads in window
 deduplication and temporal sort, and rank with BIGINT and DECIMAL ordering across
 append-only, updating and retracting inputs.

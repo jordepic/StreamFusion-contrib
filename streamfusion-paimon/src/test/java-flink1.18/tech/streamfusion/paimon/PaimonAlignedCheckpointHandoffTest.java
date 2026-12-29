@@ -1421,6 +1421,123 @@ class PaimonAlignedCheckpointHandoffTest {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "parquet,TINYINT,SMALLINT,false",
+    "orc,TINYINT,SMALLINT,false",
+    "parquet,TINYINT,INT,false",
+    "orc,TINYINT,INT,false",
+    "parquet,TINYINT,BIGINT,false",
+    "orc,TINYINT,BIGINT,false",
+    "parquet,SMALLINT,INT,false",
+    "orc,SMALLINT,INT,false",
+    "parquet,SMALLINT,BIGINT,false",
+    "orc,SMALLINT,BIGINT,false",
+    "parquet,INT,BIGINT,false",
+    "orc,INT,BIGINT,false",
+    "parquet,INT,BIGINT,true",
+    "orc,INT,BIGINT,true"
+  })
+  void restoresHistoricalKeyedFilesAfterIntegerWidening(
+      String format, String originalType, String widenedType, boolean thin) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
+            .anyMatch(field -> field.getName().equals("CHAIN_TABLE_ENABLED")));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    long storedMinimum =
+        java.util.Map.of(
+                "TINYINT", (long) Byte.MIN_VALUE,
+                "SMALLINT", (long) Short.MIN_VALUE,
+                "INT", (long) Integer.MIN_VALUE)
+            .get(originalType);
+    long widenedValue = -storedMinimum;
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,v "
+            + originalType
+            + ",PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','changelog-producer'='input','file.format'='"
+            + format
+            + "','data-file.thin-mode'='"
+            + thin
+            + "')");
+    batch.executeSql("INSERT INTO input_rows VALUES (0,CAST(0 AS " + originalType + "))").await();
+    batch
+        .executeSql(
+            String.format(
+                "INSERT INTO input_rows VALUES (1,CAST(10 AS %1$s)),"
+                    + "(2,CAST(%2$s AS %1$s)),(3,CAST(NULL AS %1$s))",
+                originalType, storedMinimum))
+        .await();
+    var input = table("input_rows");
+    var tail = input.newReadBuilder().newStreamScan();
+    tail.restore(input.snapshotManager().latestSnapshotId());
+    var pending = tail.plan().splits();
+    assertEquals(1, pending.size());
+    assertTrue(((DataSplit) pending.get(0)).isStreaming());
+
+    batch.executeSql("ALTER TABLE input_rows MODIFY v " + widenedType);
+    batch
+        .executeSql(
+            String.format(
+                "INSERT INTO input_rows VALUES (1,CAST(%2$s AS %1$s)),(4,CAST(256 AS %1$s))",
+                widenedType, widenedValue))
+        .await();
+    var evolved = table("input_rows");
+    var payload =
+        org.apache.paimon.data.InternalRow.createFieldGetter(evolved.rowType().getTypeAt(1), 1);
+    var read = evolved.newReadBuilder();
+    var snapshot = read.newScan().plan().splits();
+    assertEquals(1, snapshot.size());
+    for (var split : List.of(pending.get(0), snapshot.get(0))) {
+      var stockRows = new ArrayList<String>();
+      try (var reader = read.newRead().createReader(split)) {
+        reader.forEachRemaining(
+            row -> stockRows.add(row.getLong(0) + ":" + payload.getFieldOrNull(row)));
+      }
+      assertEquals(
+          ((DataSplit) split).isStreaming()
+              ? List.of("1:10", "2:" + storedMinimum, "3:null")
+              : List.of("0:0", "1:" + widenedValue, "2:" + storedMinimum, "3:null", "4:256"),
+          stockRows);
+      assertNativeSplitSuffix(evolved, read, split, 1, stockRows);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"parquet", "orc"})
+  void restoresMergedChainWithWidenedSnapshotPayload(String format) throws Exception {
+    var batch = createChainTable("none", format, "BIGINT");
+    batch.executeSql("ALTER TABLE `input_rows$branch_snapshot` MODIFY v INT");
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_snapshot` VALUES"
+                + " (1,1,10,'20261001'),(2,1,20,'20261001'),(3,1,-2147483648,'20261001')")
+        .await();
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_delta` VALUES"
+                + " (2,3,2147483648,'20261002'),(4,2,40,'20261002')")
+        .await();
+
+    var table =
+        table("input_rows").copy(java.util.Map.of("chain-table.streaming.merge-snapshot", "true"));
+    for (boolean filtered : List.of(false, true)) {
+      var read = table.newReadBuilder().withProjection(new int[] {0, 2});
+      if (filtered) read.withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 2L));
+      var splits = read.newStreamScan().plan().splits();
+      assertEquals(1, splits.size());
+      var split = splits.get(0);
+      var stockRows = new ArrayList<String>();
+      try (var reader = read.newRead().createReader(split)) {
+        reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getLong(1)));
+      }
+      if (!filtered)
+        assertEquals(List.of("1:10", "2:2147483648", "3:-2147483648", "4:40"), stockRows);
+      assertNativeSplitSuffix(table, read, split, 1, stockRows);
+    }
+  }
+
   private TableEnvironment createChainTable(String changelog, String format, String sequenceType)
       throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(

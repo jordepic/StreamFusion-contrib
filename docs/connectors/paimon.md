@@ -2258,15 +2258,18 @@ reads the key, row kind and sequence columns natively. Paimon's loser tree selec
 floating-point sequence values and ties, before the reader decodes the surviving payloads.
 The reader preserves the logical partition. Released Paimon requires deduplicate on the delta
 branch for streaming reads and on chain tables with deletion vectors. The native reader resolves
-historical IDs on their originating branch. Deduplicate snapshots and incremental splits can decode
-renamed payload columns and fill new nullable columns with NULL using the stored field IDs,
-provided the primary key, partition and sequence fields keep their layout. Shared layouts can
-also differ in schema ID. Incompatible layouts use the released reader. When the same ID and
-format refer to different layouts across branches, the released reader retains its mapping
-behavior.
+historical IDs on their originating branch. Deduplicate snapshots and incremental splits use
+the stored field IDs to decode renamed payload columns, widen signed integer payloads, and fill
+new nullable columns with NULL. Primary keys, partitions, and sequence fields must keep their
+layout. Shared layouts can also differ in schema ID. The released reader handles incompatible
+layouts and preserves its mapping behavior when the same ID and format refer to different
+layouts across branches.
 On Paimon 2.0, ordinary deduplicate tables also resume from historical full or thin Parquet
 and ORC files after these payload changes. Incremental reads use the historical file's row
 kinds and the original split offset. Snapshot reads still select the latest value per key.
+Tests cover every widening between `TINYINT`, `SMALLINT`, `INT` and `BIGINT` in Parquet
+and ORC, including null and negative values, and merge a snapshot branch with narrower
+stored values into a delta branch.
 Tests restore inside the starting splits and compare the deployed vertices and
 committed results after stock and StreamFusion checkpoints.
 

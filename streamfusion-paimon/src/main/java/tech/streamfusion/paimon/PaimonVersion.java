@@ -79,6 +79,8 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeCasts;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.types.VectorType;
@@ -617,13 +619,21 @@ final class PaimonVersion {
           return false;
       } else if (stored == null) {
         if (!expected.type().isNullable() || hasFieldDefault(expected)) return false;
-      } else if (!stored.type().equals(expected.type())
+      } else if (!compatiblePayloadType(stored.type(), expected.type())
           || hasFieldDefault(stored)
           || hasFieldDefault(expected)) {
         return false;
       }
     }
     return true;
+  }
+
+  private static boolean compatiblePayloadType(DataType stored, DataType expected) {
+    return stored.equals(expected)
+        || (stored.is(DataTypeFamily.INTEGER_NUMERIC)
+            && expected.is(DataTypeFamily.INTEGER_NUMERIC)
+            && stored.getTypeRoot() != expected.getTypeRoot()
+            && DataTypeCasts.supportsCast(stored, expected, false));
   }
 
   private static final class SupplementalDataSplit extends DataSplit {
