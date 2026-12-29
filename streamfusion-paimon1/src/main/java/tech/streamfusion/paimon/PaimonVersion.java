@@ -349,8 +349,7 @@ final class PaimonVersion {
 
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
     var options = table.coreOptions();
-    return options.dataFileThinMode()
-        || PaimonCheckpointWriter.lookupDeletes(options)
+    return PaimonCheckpointWriter.lookupDeletes(options)
         || table.options().keySet().stream()
             .anyMatch(
                 k ->

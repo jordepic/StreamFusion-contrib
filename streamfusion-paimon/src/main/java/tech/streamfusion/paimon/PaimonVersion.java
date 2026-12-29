@@ -378,7 +378,6 @@ final class PaimonVersion {
     var options = table.coreOptions();
     return options.queryAuthEnabled()
         || options.isChainTable()
-        || options.dataFileThinMode()
         || hasBlobColumns(table)
         || hasVectorColumns(table)
         || PaimonCheckpointWriter.isPrivilegeProtected(table);

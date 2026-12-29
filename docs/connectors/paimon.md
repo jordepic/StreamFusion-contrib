@@ -561,8 +561,7 @@ streamfusion-paimon -am test -Ppaimon,bench -Dtest=PaimonConsumerBenchmark
 
 Bounded and streaming data-table reads use the sink's supported value types below,
 except that timestamps remain limited to precision 6, including inside nested values.
-These configurations retain the stock
-source at planning time:
+The standard source planner retains the stock source for these configurations.
 
 - Streaming primary-key tables without a changelog producer, table/changelog formats without an installed native Parquet or ORC module, thin data
   files, data evolution, row tracking, chain tables, query authorization, and exposing internal
@@ -868,7 +867,7 @@ is taken as all inserts.
 duplicate `_KEY_*` columns from both data and input-changelog files. The encoder borrows the
 existing value vectors; key bounds still come from the sorted keys, and key statistics map to the
 corresponding value fields with Paimon's key-statistics policy. Java compaction reads and rewrites
-these files normally. Native source admission for thin files remains a separate source limitation.
+these files normally. The aligned checkpoint handoff also reads eligible thin files natively.
 
 `data-file.external-paths` and `data-file.external-paths.strategy` use Paimon's path factory and
 persist the full external path in each file's metadata. Writer option refresh takes effect after
@@ -2263,10 +2262,10 @@ The recovery test checks all four index types and compares the committed values 
 Full-text and vector tables use Paimon's corresponding index modules.
 
 Thin primary-key files, buffered append writes and per-level file formats use the same
-released writer lifecycle. The source uses Paimon's reader to resolve the omitted key
-columns in thin files. Paimon 2.0 can write Parquet data files and separate ORC input
-changelogs in the same job. Recovery tests verify the committed rows and native format
-markers after both restores.
+released writer lifecycle. Native Parquet and ORC split readers use the primary keys in the
+value columns when a thin file omits the duplicate key fields. Paimon 2.0 can write Parquet
+data files and separate ORC input changelogs in the same job. Recovery tests verify the
+committed rows and native format markers after both restores.
 The partial-update lookup writer uses the released merge to remove records on delete. The ORC
 fixture observes deletes and reinserts across both restores on Paimon 1.0 and 2.0.
 On Paimon 1.0, the captured reader applies sequence groups and field defaults before producing

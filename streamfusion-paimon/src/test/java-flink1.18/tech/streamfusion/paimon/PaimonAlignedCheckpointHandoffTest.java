@@ -629,20 +629,22 @@ class PaimonAlignedCheckpointHandoffTest {
 
   @ParameterizedTest
   @CsvSource({
-    "parquet,false,false,false",
-    "parquet,true,false,false",
-    "orc,false,false,false",
-    "orc,true,false,false",
-    "parquet,false,true,false",
-    "parquet,true,true,false",
-    "orc,false,true,false",
-    "orc,true,true,false",
-    "parquet,true,true,true",
-    "orc,true,true,true"
+    "parquet,false,false,false,false",
+    "parquet,true,false,false,false",
+    "orc,false,false,false,false",
+    "orc,true,false,false,false",
+    "parquet,false,true,false,false",
+    "parquet,true,true,false,false",
+    "orc,false,true,false,false",
+    "orc,true,true,false,false",
+    "parquet,true,true,true,false",
+    "orc,true,true,true,false",
+    "parquet,true,true,true,true",
+    "orc,true,true,true,true"
   })
   @Timeout(100)
   void sourceRestoresTheCheckpointOffsetAfterFilePrunesRowGroups(
-      String format, boolean multipleFiles, boolean primaryKey, boolean overlapping)
+      String format, boolean multipleFiles, boolean primaryKey, boolean overlapping, boolean thin)
       throws Exception {
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
@@ -653,6 +655,7 @@ class PaimonAlignedCheckpointHandoffTest {
             + format
             + "'"
             + (primaryKey ? ",'changelog-producer'='input'" : "")
+            + (thin ? ",'data-file.thin-mode'='true'" : "")
             + ")");
     var table = table("input_rows");
     var data = new GenericRow[4096];
@@ -697,7 +700,7 @@ class PaimonAlignedCheckpointHandoffTest {
       assertTrue(
           dataSplit.dataFiles().stream().allMatch(file -> file.deleteRowCount().isPresent()));
     }
-    if (overlapping && paimonOptionExists("SEQUENCE_SNAPSHOT_ORDERING")) {
+    if (overlapping && !thin && paimonOptionExists("SEQUENCE_SNAPSHOT_ORDERING")) {
       batch.executeSql(
           "CREATE TABLE sequence_rows(id BIGINT NOT NULL,payload STRING,"
               + "PRIMARY KEY(id) NOT ENFORCED) WITH ('bucket'='1','write-only'='true',"

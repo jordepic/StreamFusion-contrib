@@ -14,7 +14,6 @@ import org.apache.paimon.mergetree.compact.IntervalPartition;
 import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.table.PrimaryKeyTableUtils;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.RowType;
 import tech.streamfusion.arrow.ArrowConversion;
@@ -188,22 +187,23 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
     this.sections = sections;
     this.batchRows = batchRows;
     this.readMode = readMode;
-    RowType keys =
-        new RowType(
-            PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor.EXTRACTOR.keyFields(table.schema()));
     RowType values =
         (RowType) LogicalTypeConversion.toDataType(readMode.fileProjection(outputType));
     var valueFields = new ArrayList<>(values.getFields());
     if (readMode != NativePaimonSource.ReadMode.DATA)
       valueFields.removeIf(field -> !table.rowType().getFieldNames().contains(field.name()));
+    for (var key : table.schema().trimmedPrimaryKeysFields()) {
+      if (valueFields.stream().noneMatch(field -> field.name().equals(key.name())))
+        valueFields.add(key);
+    }
     for (String name : table.coreOptions().sequenceField()) {
-      if (!outputType.getFieldNames().contains(name)) {
+      if (valueFields.stream().noneMatch(field -> field.name().equals(name))) {
         valueFields.add(
             table.rowType().getFields().get(table.rowType().getFieldNames().indexOf(name)));
       }
     }
-    values = new RowType(valueFields);
-    RowType internal = KeyValue.schema(keys, values);
+    // The Rust merge projects keys from the value layout, which also exists in thin files.
+    RowType internal = KeyValue.schema(RowType.of(), new RowType(valueFields));
     input =
         tech.streamfusion.arrow.ArrowFileBatch.schema(
             ArrowConversion.toArrowSchema(LogicalTypeConversion.toLogicalType(internal)));
