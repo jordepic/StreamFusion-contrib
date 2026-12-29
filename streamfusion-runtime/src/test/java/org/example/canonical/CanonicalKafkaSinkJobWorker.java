@@ -112,7 +112,10 @@ public final class CanonicalKafkaSinkJobWorker {
       environment.setParallelism(sourceParallelism);
       environment.setMaxParallelism(128);
       if (Files.exists(root.resolve("disable-chaining"))) environment.disableOperatorChaining();
-      environment.enableCheckpointing(TimeUnit.HOURS.toMillis(1));
+      long checkpointInterval = TimeUnit.HOURS.toMillis(1);
+      environment.enableCheckpointing(checkpointInterval);
+      // Keep Flink's randomized first periodic checkpoint outside the fixture's runtime.
+      environment.getCheckpointConfig().setMinPauseBetweenCheckpoints(checkpointInterval);
       var table =
           StreamTableEnvironment.create(
               environment,
