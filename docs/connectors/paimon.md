@@ -1715,7 +1715,8 @@ can decode disjoint groups with compatible sequence types. The snapshot reader i
 sequence columns when a query projects them away. Overlapping groups, group delete options,
 custom field aggregation, and unsupported sequence comparators use the released decoder.
 Lookup partial updates with `partial-update.remove-record-on-delete=true` retain the released
-source and merge writer to preserve tombstone-file compatibility.
+merge writer. The aligned handoff can decode eligible changelog files natively at the original
+source vertex.
 Paimon 1.0 has no
 writer-metadata handoff; native Parquet floating bounds are omitted conservatively
 so NaNs cannot cause files to be incorrectly pruned.
@@ -2311,8 +2312,11 @@ released writer lifecycle. Native Parquet and ORC split readers use the primary 
 value columns when a thin file omits the duplicate key fields. Paimon 2.0 can write Parquet
 data files and separate ORC input changelogs in the same job. Recovery tests verify the
 committed rows and native format markers after both restores.
-The partial-update lookup writer uses the released merge to remove records on delete. The ORC
-fixture observes deletes and reinserts across both restores on Paimon 1.0 and 2.0.
+The partial-update lookup writer uses the released merge to remove records on delete. Recovery
+tests check native changelog rows, deletes, reinserts and native file encoding across both
+restores on Paimon 1.0 with ORC and on Paimon 2.0 with ORC and Parquet. The Paimon 1.0 Parquet
+fixture failed during released writer compaction after a delete, before reaching checkpoint
+handoff. That format and release combination remains unqualified.
 The native partial-update snapshot reader restores eligible sequence groups from Parquet and ORC.
 The cursor test projects away both sequence columns and resumes after the resulting merged rows.
 Separate continuation tests check native field defaults for historical append and deduplicate

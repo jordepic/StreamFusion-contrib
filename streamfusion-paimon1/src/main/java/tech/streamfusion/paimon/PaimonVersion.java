@@ -505,7 +505,10 @@ final class PaimonVersion {
 
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
     var options = table.coreOptions();
-    return PaimonCheckpointWriter.lookupDeletes(options)
+    return (PaimonCheckpointWriter.lookupDeletes(options)
+            && (!options.fileFormatString().equals("orc")
+                || options.fileFormatPerLevel().values().stream()
+                    .anyMatch(format -> !format.equals("orc"))))
         || (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
             && PaimonReadPreflight.partialUpdateSequenceFields(table) == null)
         || PaimonCheckpointWriter.isPrivilegeProtected(table);

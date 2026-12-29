@@ -2785,9 +2785,14 @@ class PaimonAlignedCheckpointHandoffTest {
     return rows;
   }
 
-  @Test
+  static List<String> lookupDeleteFormats() {
+    return paimonOptionExists("BLOB_FIELD") ? List.of("orc", "parquet") : List.of("orc");
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.MethodSource("lookupDeleteFormats")
   @Timeout(150)
-  void lookupDeletesContinueThroughTheReleasedPartialUpdateMerge() throws Exception {
+  void lookupDeletesContinueAcrossAlignedCheckpoints(String format) throws Exception {
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     for (String name : List.of("input_rows", "output_rows")) {
@@ -2795,13 +2800,17 @@ class PaimonAlignedCheckpointHandoffTest {
           "CREATE TABLE "
               + name
               + "(k BIGINT NOT NULL,v BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
-              + " WITH ('bucket'='1','file.format'='orc','merge-engine'='partial-update',"
+              + " WITH ('bucket'='1','file.format'='"
+              + format
+              + "','merge-engine'='partial-update',"
               + "'partial-update.remove-record-on-delete'='true','changelog-producer'='lookup')");
     }
     batch.executeSql("INSERT INTO input_rows VALUES (1,10),(2,20)").await();
     var output = table("output_rows");
     String query = "INSERT INTO output_rows SELECT k,v+1 FROM input_rows";
-    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    try (var fixture =
+        new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
       var stock = fixture.submit(query, this::openCatalog, null, false);
       await(stock, output, List.of("1:11", "2:21"));
       var graph = fixture.vertices(stock);
@@ -2820,6 +2829,8 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(handoff));
       await(handoff, output, List.of("2:21", "3:31"));
+      assertTrue(sourceMetric(metrics, handoff, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, handoff, "paimonSourceFallbackRows"));
       var next = fixture.checkpoint(handoff);
       fixture.cancelAndWait(handoff);
 
@@ -2835,9 +2846,14 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(resumed));
       await(resumed, output, List.of("1:41", "3:31"));
+      assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
       fixture.cancelAndWait(resumed);
+    } finally {
+      metrics.close();
     }
-    assertTrue(nativeOrcFiles(output) >= 2);
+    assertTrue(
+        (format.equals("parquet") ? nativeParquetFiles(output) : nativeOrcFiles(output)) >= 2);
   }
 
   @Test
