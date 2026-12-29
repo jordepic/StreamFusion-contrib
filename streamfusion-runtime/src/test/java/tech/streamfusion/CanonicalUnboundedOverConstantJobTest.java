@@ -9,6 +9,9 @@ import org.junit.jupiter.params.provider.Arguments;
 
 class CanonicalUnboundedOverConstantJobTest extends CanonicalUnboundedOverJobTest {
   static Stream<Arguments> continuedCases() {
+    if (Boolean.getBoolean(CanonicalCaseProvider.STOCK_CHECKPOINT)) {
+      return CanonicalUnboundedOverJobTest.continuedCases();
+    }
     return Stream.of("rows", "range")
         .flatMap(
             kind ->

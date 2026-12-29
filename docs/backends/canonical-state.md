@@ -230,6 +230,8 @@ Paimon source combined with a continuous source through `UNION ALL`.
 Full and incremental checkpoints also exercise grouped COUNT over binary and nested payloads
 in eager, one-phase mini-batch and two-phase mini-batch plans. OVER COUNT covers both ROWS
 and RANGE with processing time and event time, through ordinary SQL and compiled plans.
+The stock-first processing-time OVER cases exercise `COUNT(*)` and a literal sum in keyed and
+global plans. Grouped arithmetic also covers an `INT` key through both submission forms.
 Incremental controls also cover ROW-key OVER with string and DISTINCT accumulators, event-time
 OVER with wide decimal values, and event-time RANGE MIN/MAX across numeric and string types.
 They cover keyed outer TUMBLE joins, keyed and keyless inner TUMBLE, HOP and CUMULATE joins,
