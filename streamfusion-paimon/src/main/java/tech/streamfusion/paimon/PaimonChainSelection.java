@@ -53,8 +53,6 @@ final class PaimonChainSelection {
         fields.add(table.rowType().getFields().get(table.rowType().getFieldIndex(name)));
       }
     }
-    if (fields.stream().anyMatch(field -> !PaimonKeyValueLayout.comparableNatively(field.type())))
-      return null;
     fields.addAll(KeyValue.schema(RowType.of(), RowType.of()).getFields());
     var type = new RowType(fields);
     var flinkType =

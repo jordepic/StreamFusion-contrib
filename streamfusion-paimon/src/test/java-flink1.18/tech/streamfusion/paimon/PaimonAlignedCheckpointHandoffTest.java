@@ -1004,7 +1004,7 @@ class PaimonAlignedCheckpointHandoffTest {
   @Timeout(150)
   void chainTableContinuesFromSnapshotToDeltaAcrossHandoffs(String changelog, String format)
       throws Exception {
-    var batch = createChainTable(changelog, format);
+    var batch = createChainTable(changelog, format, "BIGINT");
     batch.executeSql(
         "CREATE TABLE output_rows(k BIGINT NOT NULL,total BIGINT,"
             + "PRIMARY KEY(k) NOT ENFORCED) WITH ('bucket'='1','write-only'='true')");
@@ -1114,16 +1114,18 @@ class PaimonAlignedCheckpointHandoffTest {
     }
   }
 
-  private TableEnvironment createChainTable(String changelog, String format) throws Exception {
+  private TableEnvironment createChainTable(String changelog, String format, String sequenceType)
+      throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(
         java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
             .anyMatch(field -> field.getName().equals("CHAIN_TABLE_ENABLED")));
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     batch.executeSql(
-        "CREATE TABLE input_rows(k BIGINT NOT NULL,seq BIGINT,v BIGINT,ds STRING NOT NULL,"
-            + "PRIMARY KEY(ds,k) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
-            + "'chain-table.enabled'='true','sequence.field'='seq','bucket-key'='k','bucket'='1',"
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,seq "
+            + sequenceType
+            + ",v BIGINT,ds STRING NOT NULL,PRIMARY KEY(ds,k) NOT ENFORCED) PARTITIONED BY(ds) WITH"
+            + " ('chain-table.enabled'='true','sequence.field'='seq','bucket-key'='k','bucket'='1',"
             + "'partition.timestamp-pattern'='$ds','partition.timestamp-formatter'='yyyyMMdd',"
             + "'scan.fallback-branch.read-fail-fast'='true','file.format'='"
             + format
@@ -1147,7 +1149,7 @@ class PaimonAlignedCheckpointHandoffTest {
   @CsvSource({"parquet,false", "orc,false", "parquet,true", "orc,true"})
   void restoresOverlappingChainTombstonesByStockSequenceOrder(String format, boolean tied)
       throws Exception {
-    var batch = createChainTable("none", format);
+    var batch = createChainTable("none", format, "BIGINT");
     batch
         .executeSql(
             "INSERT INTO `input_rows$branch_snapshot` VALUES"
@@ -1196,6 +1198,37 @@ class PaimonAlignedCheckpointHandoffTest {
       }
       assertNativeSplitSuffix(table, read, unmasked, 1, stockUnmasked);
     }
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"parquet", "orc"})
+  void restoresChainWinnersWithFloatingSequences(String format) throws Exception {
+    var batch = createChainTable("none", format, "DOUBLE");
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_snapshot` VALUES"
+                + " (1,1.0,10,'20261001'),(2,CAST('NaN' AS DOUBLE),200,'20261001'),"
+                + "(3,3.0,30,'20261001')")
+        .await();
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_delta` VALUES"
+                + " (1,2.0,20,'20261002'),(2,2.0,2000,'20261002'),(3,3.0,300,'20261002')")
+        .await();
+    var table =
+        table("input_rows").copy(java.util.Map.of("chain-table.streaming.merge-snapshot", "true"));
+    var read = table.newReadBuilder().withProjection(new int[] {0, 2});
+    var plan = read.newStreamScan().plan();
+    assertEquals(1, plan.splits().size());
+    var split = plan.splits().get(0);
+    var stockRows = new ArrayList<String>();
+    try (var reader = read.newRead().createReader(split)) {
+      reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getLong(1)));
+    }
+    assertEquals(3, stockRows.size());
+    assertEquals(List.of("1:20", "2:200"), stockRows.subList(0, 2));
+    assertNativeSplitSuffix(table, read, split, 0, stockRows);
+    assertNativeSplitSuffix(table, read, split, 2, stockRows);
   }
 
   private void assertNativeDisjointChainDeletion(FileStoreTable table, Split split)

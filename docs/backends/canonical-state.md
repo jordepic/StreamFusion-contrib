@@ -229,6 +229,8 @@ and RANGE with processing time and event time, through ordinary SQL and compiled
 Full checkpoint controls also cover deduplication on ROW keys, nested payloads in window
 deduplication and temporal sort, and rank with BIGINT and DECIMAL ordering across
 append-only, updating and retracting inputs.
+Grouped JVM UDFs cover wide DECIMAL, nanosecond timestamps, composite and nested ROW keys,
+DECIMAL arrays and binary keys in eager, one-phase and two-phase mini-batch plans.
 
 When Flink stores heap-backed timers in a separate raw handle, the importer
 reads it through Flink's released timer reader and checks the recorded key groups before installing
