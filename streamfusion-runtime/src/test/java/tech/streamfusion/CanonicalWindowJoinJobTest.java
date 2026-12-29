@@ -48,8 +48,11 @@ class CanonicalWindowJoinJobTest {
     return Stream.of(
         Arguments.of("SEMI", "TUMBLE", false, false, "rocksdb"),
         Arguments.of("ANTI", "TUMBLE", false, false, "hashmap"),
+        Arguments.of("ANTI", "TUMBLE", false, false, "rocksdb"),
         Arguments.of("SEMI", "HOP", true, true, "hashmap"),
-        Arguments.of("ANTI", "CUMULATE", true, true, "rocksdb"));
+        Arguments.of("SEMI", "HOP", true, false, "rocksdb"),
+        Arguments.of("ANTI", "CUMULATE", true, true, "rocksdb"),
+        Arguments.of("ANTI", "CUMULATE", true, false, "rocksdb"));
   }
 
   @ParameterizedTest
