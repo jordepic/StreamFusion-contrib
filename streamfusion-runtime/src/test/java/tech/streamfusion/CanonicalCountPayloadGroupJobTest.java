@@ -23,6 +23,7 @@ class CanonicalCountPayloadGroupJobTest extends CanonicalGroupArithmeticJobTest 
   private String phase, shape;
 
   static Stream<Arguments> cases() {
+    boolean stockCheckpoint = Boolean.getBoolean("streamfusion.test.stockRocksDBCheckpoint");
     return CanonicalTestMatrix.select(
         Stream.of("eager", "mini", "global")
             .flatMap(
@@ -31,6 +32,11 @@ class CanonicalCountPayloadGroupJobTest extends CanonicalGroupArithmeticJobTest 
                         .flatMap(
                             shape ->
                                 CanonicalGroupArithmeticJobTest.cases()
+                                    .filter(
+                                        args ->
+                                            !stockCheckpoint
+                                                || CanonicalJobRunner.canRestoreStockCheckpoint(
+                                                    args.get()[0]))
                                     .map(
                                         args ->
                                             Arguments.of(

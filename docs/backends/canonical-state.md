@@ -223,6 +223,9 @@ update-fast and retracting rank, First-N, fixed and session windows, window rank
 and materialization with and without an input upsert key. It also checks checkpointed joins and
 aggregates downstream of connector sources, including a bounded Paimon source combined with a
 continuous source through `UNION ALL`.
+Full and incremental checkpoints also exercise grouped COUNT over binary and nested payloads
+in eager, one-phase mini-batch and two-phase mini-batch plans. OVER COUNT covers both ROWS
+and RANGE with processing time and event time, through ordinary SQL and compiled plans.
 
 When Flink stores heap-backed timers in a separate raw handle, the importer
 reads it through Flink's released timer reader and checks the recorded key groups before installing
