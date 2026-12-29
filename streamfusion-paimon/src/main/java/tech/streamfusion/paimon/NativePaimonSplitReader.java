@@ -71,6 +71,7 @@ public final class NativePaimonSplitReader
   private NativePaimonSource.ReadMode readMode = NativePaimonSource.ReadMode.DATA;
   private boolean nativePredicateRead = true;
   private PaimonFileSelection fileSelection;
+  private final org.apache.paimon.types.RowType releasedReadType;
   private int[][] projectionPaths;
   private RowType projectedType;
   private RowType nativeDecodeType;
@@ -173,6 +174,7 @@ public final class NativePaimonSplitReader
       WatermarkExpression watermarkExpression) {
     this.table = table;
     this.stock = stock;
+    this.releasedReadType = readType;
     this.outputType = LogicalTypeConversion.toLogicalType(readType);
     this.nativeDecodeType = outputType;
     this.primaryKey = !table.primaryKeys().isEmpty();
@@ -231,16 +233,24 @@ public final class NativePaimonSplitReader
       // starting a split which already emitted rows.
       if (remainingRows != Long.MAX_VALUE) remainingRows = Math.max(0, remainingRows - skip);
       if (remainingRows == 0 && skip == 0) return finishSplit();
-      if (releasedSplitRead || !nativePredicateRead) {
+      var splitWithOrcDeletes =
+          readMode == NativePaimonSource.ReadMode.DATA
+              && current.split() instanceof DataSplit
+              && hasOrcDeletes((DataSplit) current.split());
+      if (releasedSplitRead || !nativePredicateRead || splitWithOrcDeletes) {
         // Apply the released file selection before counting rows against the saved cursor.
+        var selection =
+            nativePredicateRead && splitWithOrcDeletes
+                ? PaimonFileSelection.unfiltered(table, releasedReadType)
+                : fileSelection;
         if (!releasedSplitRead
             && readMode == NativePaimonSource.ReadMode.DATA
-            && fileSelection != null
+            && selection != null
             && current.split() instanceof DataSplit) {
           var data = (DataSplit) current.split();
           if (canDecode(current)) {
-            var ranges = fileSelection.ranges(data);
-            if (ranges != null) {
+            var ranges = selection.ranges(data);
+            if (ranges != null && orcSelectionWithinBudget(data, ranges)) {
               rust =
                   new PaimonRustReader(
                       table, data, nativeDecodeType, batchRows, true, readMode, ranges);
@@ -248,7 +258,7 @@ public final class NativePaimonSplitReader
           } else if (nativeSnapshotsEnabled) {
             snapshot =
                 NativePaimonSnapshotReader.create(
-                    table, data, nativeDecodeType, batchRows, readMode, fileSelection);
+                    table, data, nativeDecodeType, batchRows, readMode, selection);
             if (snapshot != null) nativeSnapshots++;
           }
         }
@@ -378,6 +388,29 @@ public final class NativePaimonSplitReader
       }
       throw failure;
     }
+  }
+
+  private static boolean hasOrcDeletes(DataSplit split) {
+    var deletes = split.deletionFiles().orElse(List.of());
+    for (int index = 0; index < Math.min(deletes.size(), split.dataFiles().size()); index++) {
+      if (deletes.get(index) != null && split.dataFiles().get(index).fileFormat().equals("orc")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private boolean orcSelectionWithinBudget(DataSplit split, PaimonFileSelection.Selection ranges)
+      throws IOException {
+    if (ranges.orcBatchRows <= batchRows) return true;
+    for (var file : split.dataFiles()) {
+      if (!file.fileFormat().equals("orc")) continue;
+      try (var reader = openFile(file, split)) {
+        // The estimate covers the whole decoded stripe, including the Arrow buffers.
+        if (reader.readerMemory() > table.coreOptions().sortSpillBufferSize() / 2) return false;
+      }
+    }
+    return true;
   }
 
   private boolean canDecode(FileStoreSourceSplit split) throws IOException {

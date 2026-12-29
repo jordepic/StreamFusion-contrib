@@ -228,15 +228,21 @@ class PaimonAlignedCheckpointHandoffTest {
 
   @ParameterizedTest
   @CsvSource({
-    "parquet,min,true,7",
-    "orc,last_non_null_value,false,9",
-    "parquet,deletion-vector,true,9",
-    "orc,deletion-vector,false,9"
+    "parquet,min,true,7,false",
+    "orc,last_non_null_value,false,9,false",
+    "parquet,deletion-vector,true,9,false",
+    "orc,deletion-vector,false,9,false",
+    "parquet,deletion-vector,true,9,true",
+    "orc,deletion-vector,false,9,true",
+    "parquet,deletion-vector-mixed,true,9,true",
+    "orc,deletion-vector-mixed,false,9,true"
   })
   @Timeout(150)
   void primaryKeySnapshotResumesFromAnEmptyStockCheckpoint(
-      String format, String function, boolean incremental, long merged) throws Exception {
-    boolean deletionVectors = function.equals("deletion-vector");
+      String format, String function, boolean incremental, long merged, boolean filtered)
+      throws Exception {
+    boolean deletionVectors = function.startsWith("deletion-vector");
+    boolean mergedDv = function.equals("deletion-vector-mixed");
     String bitmapOption =
         format.equals("orc") && paimonOptionExists("DELETION_VECTOR_BITMAP64")
             ? "'deletion-vectors.bitmap64'='true',"
@@ -248,6 +254,9 @@ class PaimonAlignedCheckpointHandoffTest {
             : "'write-only'='true','merge-engine'='aggregation','fields.v.aggregate-function'='"
                 + function
                 + "',";
+    int first = filtered ? 1500 : 1;
+    int last = filtered ? 4096 : 64;
+    int inserted = last + 1;
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     batch.executeSql(
@@ -262,7 +271,9 @@ class PaimonAlignedCheckpointHandoffTest {
             + " WITH ('bucket'='1','write-only'='true')");
     var input = table("input_rows");
     var output = table("output_rows");
-    var query = "INSERT INTO output_rows SELECT id,v FROM input_rows";
+    var query =
+        "INSERT INTO output_rows SELECT id,v FROM input_rows"
+            + (filtered ? " WHERE id >= " + first : "");
     var metrics = InMemoryReporter.createWithRetainedMetrics();
     try (var fixture =
         new CheckpointHandoffFixture(
@@ -272,17 +283,40 @@ class PaimonAlignedCheckpointHandoffTest {
       var checkpoint = fixture.checkpoint(stock);
       fixture.cancelAndWait(stock);
 
-      var snapshotRows = new ArrayList<>(List.of("1:" + merged, "2:20"));
+      var snapshotRows = new ArrayList<String>();
       if (deletionVectors) {
         // The small update run must be compacted independently of the larger base file.
-        var values = new StringBuilder("(1,7),(2,20)");
-        for (int key = 3; key <= 64; key++) {
-          values.append(",(").append(key).append(',').append(key * 10).append(')');
-          snapshotRows.add(key + ":" + key * 10);
+        if (filtered) {
+          var writer =
+              input.copy(
+                  format.equals("parquet")
+                      ? java.util.Map.of("parquet.block.size", "4096", "parquet.page.size", "1024")
+                      : java.util.Map.of(
+                          "orc.row.index.stride", "1000", "orc.stripe.size", "65536"));
+          var data = new GenericRow[last];
+          for (int key = 1; key <= last; key++) {
+            data[key - 1] = GenericRow.of((long) key, (long) key * 10);
+          }
+          commit(writer, 1, data);
+        } else {
+          var values = new StringBuilder("(1,7)");
+          for (int key = 2; key <= last; key++) {
+            values.append(",(").append(key).append(',').append(key * 10).append(')');
+          }
+          batch.executeSql("INSERT INTO input_rows VALUES " + values).await();
         }
-        batch.executeSql("INSERT INTO input_rows VALUES " + values).await();
-        batch.executeSql("INSERT INTO input_rows VALUES (1,9)").await();
+        for (int key = first; key <= last; key++) {
+          snapshotRows.add(key + ":" + (key == first ? merged : key * 10));
+        }
+        batch.executeSql("INSERT INTO input_rows VALUES (" + first + ",9)").await();
+        if (mergedDv) {
+          // Retain a level-zero update alongside the compacted files and their deletion vector.
+          var writeOnly = input.copy(java.util.Map.of("write-only", "true"));
+          int key = first + 1;
+          commit(writeOnly, 2, GenericRow.of((long) key, (long) key * 10));
+        }
       } else {
+        snapshotRows.addAll(List.of("1:" + merged, "2:20"));
         commit(input, 1, GenericRow.of(1L, 7L), GenericRow.of(2L, 20L));
         commit(input, 2, GenericRow.of(1L, 9L));
       }
@@ -300,7 +334,12 @@ class PaimonAlignedCheckpointHandoffTest {
         assertTrue(splits.stream().anyMatch(split -> !((DataSplit) split).rawConvertible()));
       }
       Collections.sort(snapshotRows);
-      assertEquals(snapshotRows, rows(input));
+      var completeRows = rows(input);
+      if (filtered) {
+        completeRows.removeIf(row -> Long.parseLong(row.substring(0, row.indexOf(':'))) < first);
+        assertDeletionVectorCursor(input, first, !mergedDv);
+      }
+      assertEquals(snapshotRows, completeRows);
       var nativeJob =
           fixture.submit(
               query,
@@ -317,7 +356,9 @@ class PaimonAlignedCheckpointHandoffTest {
       fixture.cancelAndWait(nativeJob);
 
       if (deletionVectors) {
-        batch.executeSql("INSERT INTO input_rows VALUES (1,3),(65,30)").await();
+        batch
+            .executeSql("INSERT INTO input_rows VALUES (" + first + ",3),(" + inserted + ",30)")
+            .await();
       } else {
         commit(input, 3, GenericRow.of(1L, 3L), GenericRow.of(65L, 30L));
       }
@@ -330,8 +371,8 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonSource",
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(resumed));
-      snapshotRows.remove("1:" + merged);
-      snapshotRows.addAll(List.of("1:3", "65:30"));
+      snapshotRows.remove(first + ":" + merged);
+      snapshotRows.addAll(List.of(first + ":3", inserted + ":30"));
       Collections.sort(snapshotRows);
       await(resumed, output, snapshotRows);
       assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
@@ -594,39 +635,7 @@ class PaimonAlignedCheckpointHandoffTest {
           "the value filter must stay above overlapping runs");
       assertTrue(stock.contains("3072:z-updated"), "the later version must win the merge");
     }
-    int offset = 7;
-    assertTrue(stock.size() > offset);
-    var serializer = new FileStoreSourceSplitSerializer();
-    var split = new FileStoreSourceSplit("pruned", splits.get(0), offset);
-    var restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(split));
-    var actual = new ArrayList<String>();
-    var nativeRows = new SimpleCounter();
-    var releasedRows = new SimpleCounter();
-    try (var reader = new NativePaimonSplitReader(table, read, read.newRead(), 256, -1)) {
-      reader.withExecutionCounters(nativeRows, releasedRows);
-      reader.handleSplitsChanges(new SplitsAddition<>(List.of(restored)));
-      while (true) {
-        var records = reader.fetch();
-        try {
-          if (!records.finishedSplits().isEmpty()) break;
-          assertEquals("pruned", records.nextSplit());
-          var record = records.nextRecordFromSplit();
-          try (var root = record.batch().root()) {
-            for (int index = 0; index < root.getRowCount(); index++) {
-              actual.add(
-                  root.getVector(0).getObject(index) + ":" + root.getVector(1).getObject(index));
-            }
-          }
-          assertEquals(offset + actual.size(), record.nextOffset());
-        } finally {
-          records.recycle();
-        }
-      }
-    }
-    assertEquals(stock.size() - offset, actual.size());
-    assertEquals(stock.subList(offset, stock.size()), actual);
-    assertEquals(actual.size(), nativeRows.getCount());
-    assertEquals(0, releasedRows.getCount());
+    assertNativeSplitSuffix(table, read, dataSplit, 7, stock);
 
     batch.executeSql(
         primaryKey
@@ -690,6 +699,108 @@ class PaimonAlignedCheckpointHandoffTest {
     } finally {
       metrics.close();
     }
+  }
+
+  private static void assertDeletionVectorCursor(
+      FileStoreTable table, int first, boolean rawConvertible) throws Exception {
+    var predicate = new PredicateBuilder(table.rowType()).greaterOrEqual(0, (long) first);
+    var read = table.newReadBuilder().withFilter(predicate);
+    var split =
+        read.newStreamScan().plan().splits().stream()
+            .map(DataSplit.class::cast)
+            .filter(
+                data ->
+                    data.deletionFiles().stream()
+                        .flatMap(List::stream)
+                        .anyMatch(
+                            file ->
+                                file != null
+                                    && file.cardinality() != null
+                                    && file.cardinality() > 0))
+            .findFirst()
+            .orElseThrow();
+    if (!rawConvertible && split.rawConvertible()) {
+      assertFalse(
+          paimonOptionExists("DELETION_VECTOR_BITMAP64"),
+          "the modern enumerator must produce a merge split for the mixed-level files");
+      // Paimon 1.0 still plans a raw snapshot for this fixture. Drive its released merge
+      // reader over the same persisted files and deletion vectors to exercise both cursors.
+      split =
+          DataSplit.builder()
+              .withSnapshot(split.snapshotId())
+              .withPartition(split.partition())
+              .withBucket(split.bucket())
+              .withBucketPath(split.bucketPath())
+              .withDataFiles(split.dataFiles())
+              .withDataDeletionFiles(split.deletionFiles().orElseThrow())
+              .rawConvertible(false)
+              .build();
+    }
+    assertEquals(rawConvertible, split.rawConvertible());
+    var stock = new ArrayList<String>();
+    var unpruned = new ArrayList<String>();
+    var unprunedRead = table.newReadBuilder();
+    try (var raw = unprunedRead.newRead().createReader(split);
+        var filtered = read.newRead().createReader(split)) {
+      raw.forEachRemaining(row -> unpruned.add(row.getLong(0) + ":" + row.getLong(1)));
+      filtered.forEachRemaining(row -> stock.add(row.getLong(0) + ":" + row.getLong(1)));
+    }
+    assertTrue(stock.size() < unpruned.size(), "stock Paimon must prune rows in the DV split");
+    if (table.coreOptions().fileFormatString().equals("orc")) {
+      assertNativeSplitSuffix(table, unprunedRead, split, unpruned.size() / 2, unpruned);
+    }
+    assertNativeSplitSuffix(table, read, split, 0, stock);
+    assertNativeSplitSuffix(table, read, split, stock.size() / 2, stock);
+  }
+
+  private static void assertNativeSplitSuffix(
+      FileStoreTable table,
+      org.apache.paimon.table.source.ReadBuilder read,
+      DataSplit dataSplit,
+      int offset,
+      List<String> stock)
+      throws Exception {
+    assertTrue(offset >= 0 && offset < stock.size());
+    boolean orcDeletes =
+        table.coreOptions().fileFormatString().equals("orc")
+            && dataSplit.deletionFiles().stream()
+                .flatMap(List::stream)
+                .anyMatch(
+                    file -> file != null && file.cardinality() != null && file.cardinality() > 0);
+    var serializer = new FileStoreSourceSplitSerializer();
+    var split = new FileStoreSourceSplit("pruned", dataSplit, offset);
+    var restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(split));
+    var actual = new ArrayList<String>();
+    var nativeRows = new SimpleCounter();
+    var releasedRows = new SimpleCounter();
+    try (var reader = new NativePaimonSplitReader(table, read, read.newRead(), 256, -1)) {
+      reader.withExecutionCounters(nativeRows, releasedRows);
+      reader.handleSplitsChanges(new SplitsAddition<>(List.of(restored)));
+      while (true) {
+        var records = reader.fetch();
+        try {
+          if (!records.finishedSplits().isEmpty()) break;
+          assertEquals("pruned", records.nextSplit());
+          var record = records.nextRecordFromSplit();
+          try (var root = record.batch().root()) {
+            if (orcDeletes) {
+              assertTrue(root.getRowCount() <= 256, "the source keeps its original batch size");
+            }
+            for (int index = 0; index < root.getRowCount(); index++) {
+              actual.add(
+                  root.getVector(0).getObject(index) + ":" + root.getVector(1).getObject(index));
+            }
+          }
+          assertEquals(offset + actual.size(), record.nextOffset());
+        } finally {
+          records.recycle();
+        }
+      }
+    }
+    assertEquals(stock.size() - offset, actual.size(), "restored split row count");
+    assertEquals(stock.subList(offset, stock.size()), actual);
+    assertEquals(actual.size(), nativeRows.getCount());
+    assertEquals(0, releasedRows.getCount());
   }
 
   @ParameterizedTest
@@ -2230,8 +2341,10 @@ class PaimonAlignedCheckpointHandoffTest {
   private static void commit(FileStoreTable table, long checkpoint, GenericRow... rows)
       throws Exception {
     var builder = table.newStreamWriteBuilder().withCommitUser("fixture-source");
-    try (var write = builder.newWrite();
+    try (var io = org.apache.paimon.disk.IOManager.create(System.getProperty("java.io.tmpdir"));
+        var write = builder.newWrite();
         var commit = builder.newCommit()) {
+      write.withIOManager(io);
       for (var row : rows) write.write(row);
       commit.commit(checkpoint, write.prepareCommit(true, checkpoint));
     }

@@ -31,7 +31,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
   private final int batchRows;
   private final NativePaimonSource.ReadMode readMode;
   private long peakBytes;
-  private List<long[]> ranges;
+  private PaimonFileSelection.Selection selectedRows;
 
   /** Returns null before emission when the split retains Java snapshot semantics. */
   static NativePaimonSnapshotReader create(
@@ -142,8 +142,8 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       return null;
     }
     if (selection != null) {
-      reader.ranges = selection.mergedRanges(split, sections);
-      if (reader.ranges == null) return null;
+      reader.selectedRows = selection.mergedRanges(split, sections);
+      if (reader.selectedRows == null) return null;
     }
     return reader;
   }
@@ -217,7 +217,8 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
 
   public VectorSchemaRoot next() throws IOException {
     if (reader == null)
-      reader = new PaimonRustReader(table, split, outputType, batchRows, false, readMode, ranges);
+      reader =
+          new PaimonRustReader(table, split, outputType, batchRows, false, readMode, selectedRows);
     VectorSchemaRoot result = reader.next();
     peakBytes = Math.max(peakBytes, reader.reservedBytes());
     return result;

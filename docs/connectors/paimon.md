@@ -2202,12 +2202,16 @@ for the new columns.
 For eligible append-only and primary-key Parquet and ORC scans with data predicates, the
 released reader selects row groups and Parquet pages from metadata. For primary-key
 snapshots with overlapping runs and for streaming changes, Paimon pushes only key
-predicates into the files. StreamFusion applies the same physical selection before
-decoding or merging rows in Arrow, then applies the checkpoint cursor. Filtered scans
-with incompatible schema changes, deletion vectors, file indexes, other formats, or
-ORC row-level filters use the released decoder. Primary-key merges that order updates
-by snapshot sequence also use the released decoder. Partition-only predicates still
-select whole splits.
+predicates into the files. StreamFusion intersects the selected physical rows with
+any deletion vectors before decoding or merging rows in Arrow, then applies the
+checkpoint cursor. The released ORC decoder needs a complete selected run within a
+stripe to advance to the next position range. StreamFusion sizes the native decode
+batch for that run and emits Arrow slices at the configured source batch size.
+ORC splits outside the native read memory budget use the released decoder.
+
+Scans with incompatible schema changes, file indexes, other formats, or ORC row-level
+filters use the released decoder. Primary-key merges that order updates by snapshot
+sequence also use the released decoder. Partition-only predicates select whole splits.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this

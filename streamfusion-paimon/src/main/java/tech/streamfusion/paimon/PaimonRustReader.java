@@ -106,9 +106,9 @@ final class PaimonRustReader implements AutoCloseable {
       int rows,
       boolean raw,
       ReadMode mode,
-      List<long[]> ranges)
+      PaimonFileSelection.Selection selection)
       throws IOException {
-    this(table, split, output, output, rows, raw, mode, null, false, null, ranges);
+    this(table, split, output, output, rows, raw, mode, null, false, null, selection);
   }
 
   static PaimonRustReader appendCompaction(
@@ -150,7 +150,7 @@ final class PaimonRustReader implements AutoCloseable {
       int[] physicalKeys,
       boolean dropDelete,
       PaimonCompactMemory memory,
-      List<long[]> ranges)
+      PaimonFileSelection.Selection selection)
       throws IOException {
     io = new Input(table.fileIO(), memory);
     boolean kinds = mode == ReadMode.DATA && !table.primaryKeys().isEmpty();
@@ -164,7 +164,7 @@ final class PaimonRustReader implements AutoCloseable {
       handle =
           NativePaimon.createReader(
               io,
-              descriptor(table, split, projection, raw, mode, physicalKeys, dropDelete, ranges),
+              descriptor(table, split, projection, raw, mode, physicalKeys, dropDelete, selection),
               schema.memoryAddress(),
               rows,
               memory == null ? table.coreOptions().sortSpillBufferSize() : memory.readerBytes,
@@ -205,7 +205,7 @@ final class PaimonRustReader implements AutoCloseable {
       ReadMode mode,
       int[] physicalKeys,
       boolean dropDelete,
-      List<long[]> ranges) {
+      PaimonFileSelection.Selection selection) {
     Map<String, Object> value = new LinkedHashMap<>();
     Map<String, Object> schema = JsonSerdeUtil.fromJson(table.schema().toString(), Map.class);
     schema.putIfAbsent("timeMillis", 0L);
@@ -230,7 +230,10 @@ final class PaimonRustReader implements AutoCloseable {
     value.put("bucketPath", split.bucketPath());
     value.put("streaming", split.isStreaming());
     value.put("raw", raw);
-    if (ranges != null) value.put("rowRanges", ranges);
+    if (selection != null) {
+      value.put("rowRanges", selection.ranges);
+      if (selection.orcBatchRows > 0) value.put("orcBatchRows", selection.orcBatchRows);
+    }
     if (mode == ReadMode.AUDIT_LOG) value.put("auditLog", true);
     if (mode == ReadMode.BINLOG) value.put("binlog", true);
     if (physicalKeys != null)

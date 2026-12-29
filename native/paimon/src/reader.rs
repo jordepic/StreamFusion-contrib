@@ -3,7 +3,7 @@ use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::{concat_batches, filter_record_batch, take};
 use arrow::datatypes::{DataType as ArrowType, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use futures::StreamExt;
+use futures::{stream, StreamExt, TryStreamExt};
 use paimon::catalog::Identifier;
 use paimon::io::FileIO;
 use paimon::resource::{MemoryPool, ResourceContext};
@@ -33,6 +33,7 @@ pub(crate) struct Task {
     files: Vec<File>,
     deletion_files: Option<Vec<Option<DeletionFile>>>,
     row_ranges: Option<Vec<[i64; 2]>>,
+    orc_batch_rows: Option<usize>,
     physical: Option<Physical>,
     #[serde(default)]
     audit_log: bool,
@@ -233,9 +234,20 @@ impl Reader {
             .enable_all()
             .build()
             .expect("Paimon reader runtime");
+        let decode_rows = rows.max(task.orc_batch_rows.unwrap_or(rows));
         let stream = runtime.block_on(async {
             let mut options = task.schema.options().clone();
-            options.insert("read.batch-size".into(), rows.to_string());
+            options.insert("read.batch-size".into(), decode_rows.to_string());
+            if kinds
+                && task.raw
+                && !task.streaming
+                && task.row_ranges.is_some()
+                && task.files.iter().any(|file| file.level == 0)
+            {
+                // The released planner admitted a delete-free raw snapshot file.
+                // The split still carries its deletion vectors for the positional reader.
+                options.insert("deletion-vectors.enabled".into(), "false".into());
+            }
             if compact {
                 options.insert("read.parquet.row-group.parallelism".into(), "1".into());
                 options.insert(
@@ -353,6 +365,19 @@ impl Reader {
             }
             .expect("Paimon Arrow stream")
         });
+        // Preserve the operator's batch sizes when ORC must decode a larger range at once.
+        let stream = if decode_rows > rows {
+            stream
+                .map_ok(move |batch| {
+                    stream::iter((0..batch.num_rows()).step_by(rows).map(move |offset| {
+                        Ok(batch.slice(offset, rows.min(batch.num_rows() - offset)))
+                    }))
+                })
+                .try_flatten()
+                .boxed()
+        } else {
+            stream
+        };
         Self {
             stream,
             runtime,

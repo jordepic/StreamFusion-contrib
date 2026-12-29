@@ -42,16 +42,19 @@ final class PaimonFileSelection {
     this.filters = filters;
   }
 
+  static final class Selection {
+    final List<long[]> ranges = new ArrayList<>();
+    int orcBatchRows;
+  }
+
+  static PaimonFileSelection unfiltered(FileStoreTable table, RowType projection) {
+    return supports(table, projection)
+        ? new PaimonFileSelection(table, projection, List.of())
+        : null;
+  }
+
   static PaimonFileSelection capture(FileStoreTable table, ReadBuilder read) {
-    if (read.getClass() != ReadBuilderImpl.class
-        || (!table.primaryKeys().isEmpty() && !supportsKeyedSelection(table))
-        || !supportedFormat(table.coreOptions().fileFormatString())
-        || PaimonVersion.requiresReleasedSplitRead(table)
-        || read.readType().getFields().stream().anyMatch(f -> !isFlat(f.type()))
-        || enabled(table, "row-tracking.enabled")
-        || enabled(table, "data-evolution.enabled")
-        || enabled(table, "scan.ignore-corrupt-files")
-        || enabled(table, "scan.ignore-lost-files")) return null;
+    if (read.getClass() != ReadBuilderImpl.class || !supports(table, read.readType())) return null;
 
     try {
       // Keep the captured predicate and projection, including Flink's source abilities.
@@ -64,6 +67,17 @@ final class PaimonFileSelection {
     } catch (ReflectiveOperationException incompatible) {
       return null;
     }
+  }
+
+  private static boolean supports(FileStoreTable table, RowType projection) {
+    return (table.primaryKeys().isEmpty() || supportsKeyedSelection(table))
+        && supportedFormat(table.coreOptions().fileFormatString())
+        && !PaimonVersion.requiresReleasedSplitRead(table)
+        && projection.getFields().stream().allMatch(f -> isFlat(f.type()))
+        && !enabled(table, "row-tracking.enabled")
+        && !enabled(table, "data-evolution.enabled")
+        && !enabled(table, "scan.ignore-corrupt-files")
+        && !enabled(table, "scan.ignore-lost-files");
   }
 
   private static boolean supportsKeyedSelection(FileStoreTable table) {
@@ -109,7 +123,7 @@ final class PaimonFileSelection {
     return false;
   }
 
-  List<long[]> ranges(DataSplit split) throws IOException {
+  Selection ranges(DataSplit split) throws IOException {
     if (!eligibleFiles(split)) return null;
 
     FormatReaderMapping.Builder mapping = null;
@@ -128,11 +142,9 @@ final class PaimonFileSelection {
     return collectRanges(split, file -> physicalMapping);
   }
 
-  List<long[]> mergedRanges(DataSplit split, List<List<SortedRun>> sections) throws IOException {
+  Selection mergedRanges(DataSplit split, List<List<SortedRun>> sections) throws IOException {
     var options = table.coreOptions();
-    if (!eligibleFiles(split)
-        || options.deletionVectorsEnabled()
-        || PaimonVersion.snapshotSequenceOrdering(options)) return null;
+    if (!eligibleFiles(split) || PaimonVersion.snapshotSequenceOrdering(options)) return null;
     try {
       var read = keyedRead();
       var mappingBySection = new HashMap<Boolean, FormatReaderMapping.Builder>();
@@ -159,22 +171,26 @@ final class PaimonFileSelection {
   }
 
   private static boolean eligibleFiles(DataSplit split) {
-    return split.deletionFiles().isEmpty()
-        && split.dataFiles().stream()
-            .allMatch(
-                file ->
-                    supportedFormat(file.fileFormat())
-                        && file.embeddedIndex() == null
-                        && file.extraFiles().isEmpty());
+    return split.dataFiles().stream()
+        .allMatch(
+            file ->
+                supportedFormat(file.fileFormat())
+                    && file.embeddedIndex() == null
+                    && file.extraFiles().isEmpty());
   }
 
-  private List<long[]> collectRanges(
+  private Selection collectRanges(
       DataSplit split, Function<DataFileMeta, FormatReaderMapping.Builder> mapping)
       throws IOException {
-    var selection = new ArrayList<long[]>();
+    var selection = new Selection();
+    var deletes = split.deletionFiles().orElse(List.of());
     long fileOffset = 0;
-    for (var file : split.dataFiles()) {
-      if (!appendRanges(split, file, mapping.apply(file), fileOffset, selection)) return null;
+    for (int index = 0; index < split.dataFiles().size(); index++) {
+      var file = split.dataFiles().get(index);
+      boolean hasDeletes = index < deletes.size() && deletes.get(index) != null;
+      if (!appendRanges(split, file, mapping.apply(file), fileOffset, hasDeletes, selection)) {
+        return null;
+      }
       fileOffset += file.rowCount();
     }
     return selection;
@@ -182,19 +198,25 @@ final class PaimonFileSelection {
 
   private boolean rawKeyedSnapshot(DataSplit split) {
     var options = table.coreOptions();
-    return split.rawConvertible()
-        && !options.deletionVectorsEnabled()
-        && (options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE
-            || options.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW)
+    if (!split.rawConvertible()) return false;
+    boolean rawEngine =
+        options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE
+            || options.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW;
+    if (options.deletionVectorsEnabled()) {
+      // The native reader can bypass a merge on materialized files for any merge engine.
+      // For level zero the released planner can mark a single delete-free file as raw.
+      return split.dataFiles().stream()
+          .allMatch(
+              file -> file.deleteRowCount().orElse(-1L) == 0L && (file.level() != 0 || rawEngine));
+    }
+    return rawEngine
         && split.dataFiles().stream().allMatch(file -> file.deleteRowCount().isPresent());
   }
 
   private MergeFileSplitRead keyedRead() {
     var metadataTable = table.copy(Map.of(CoreOptions.READ_BATCH_SIZE.key(), "1"));
-    return ((KeyValueFileStore) metadataTable.store())
-        .newRead()
-        .withFilter(PredicateBuilder.and(filters))
-        .withReadType(projection);
+    var read = ((KeyValueFileStore) metadataTable.store()).newRead().withReadType(projection);
+    return filters.isEmpty() ? read : read.withFilter(PredicateBuilder.and(filters));
   }
 
   private static FormatReaderMapping.Builder keyedMapping(
@@ -220,13 +242,14 @@ final class PaimonFileSelection {
       DataFileMeta file,
       FormatReaderMapping.Builder mapping,
       long fileOffset,
-      List<long[]> selection)
+      boolean hasDeletes,
+      Selection selection)
       throws IOException {
     try (var rows =
         PaimonVersion.metadataReader(table, split, file, projection, filters, mapping)) {
       return file.fileFormat().equals("orc")
-          ? appendOrcRanges(rows, file.rowCount(), fileOffset, selection)
-          : appendParquetRanges(rows, file.rowCount(), fileOffset, selection);
+          ? appendOrcRanges(rows, file.rowCount(), fileOffset, hasDeletes, selection)
+          : appendParquetRanges(rows, file.rowCount(), fileOffset, selection.ranges);
     } catch (ReflectiveOperationException incompatible) {
       return false;
     }
@@ -267,7 +290,11 @@ final class PaimonFileSelection {
   }
 
   private static boolean appendOrcRanges(
-      FileRecordReader<?> rows, long rowCount, long fileOffset, List<long[]> selection)
+      FileRecordReader<?> rows,
+      long rowCount,
+      long fileOffset,
+      boolean hasDeletes,
+      Selection selection)
       throws ReflectiveOperationException, IOException {
     Object delegate = field(rows.getClass(), rows, "orcReader");
     if (!(delegate instanceof RecordReaderImpl)) {
@@ -280,12 +307,8 @@ final class PaimonFileSelection {
     if (field(type, reader, "startReadPhase") != ReadPhase.ALL
         || (long) field(type, reader, "firstRow") != 0L) return false;
     var sarg = (RecordReaderImpl.SargApplier) field(type, reader, "sargApp");
-    if (sarg == null) {
-      if (rowCount > 0) selection.add(new long[] {fileOffset, fileOffset + rowCount - 1});
-      return true;
-    }
     long stride = (long) field(type, reader, "rowIndexStride");
-    if (stride <= 0) return false;
+    if (sarg != null && stride <= 0) return false;
     var columns = (boolean[]) field(type, reader, "fileIncluded");
     var filterColumns = (boolean[]) field(type, reader, "rowIndexColsToRead");
     boolean skipBloomFilters = (boolean) field(type, reader, "skipBloomFilters");
@@ -294,33 +317,48 @@ final class PaimonFileSelection {
     for (int index = 0; index < stripes.size(); index++) {
       var stripe = (StripeInformation) stripes.get(index);
       var groups =
-          PaimonVersion.orcRowGroups(
-              reader,
-              sarg,
-              stripe,
-              reader.readRowIndex(index, columns, filterColumns),
-              skipBloomFilters,
-              offset);
+          sarg == null
+              ? null
+              : PaimonVersion.orcRowGroups(
+                  reader,
+                  sarg,
+                  stripe,
+                  reader.readRowIndex(index, columns, filterColumns),
+                  skipBloomFilters,
+                  offset);
       long count = stripe.getNumberOfRows();
       if (groups == null) {
         if (count > 0)
-          selection.add(new long[] {fileOffset + offset, fileOffset + offset + count - 1});
+          selection.ranges.add(new long[] {fileOffset + offset, fileOffset + offset + count - 1});
+        if (hasDeletes && !requireOrcBatch(selection, count)) return false;
       } else if (groups.length > 0) {
         if (groups.length != (count + stride - 1) / stride) return false;
+        long run = 0;
         for (int group = 0; group < groups.length; group++) {
           if (groups[group]) {
             long first = group * stride;
-            selection.add(
-                new long[] {
-                  fileOffset + offset + first,
-                  fileOffset + offset + Math.min(first + stride, count) - 1
-                });
+            long last = Math.min(first + stride, count);
+            selection.ranges.add(
+                new long[] {fileOffset + offset + first, fileOffset + offset + last - 1});
+            run += last - first;
+          } else {
+            if (!requireOrcBatch(selection, run)) return false;
+            run = 0;
           }
         }
+        if (hasDeletes && !requireOrcBatch(selection, count)) return false;
       }
       offset += count;
     }
     return offset == rowCount;
+  }
+
+  private static boolean requireOrcBatch(Selection selection, long rows) {
+    // Released orc-rust advances to the next selector only after consuming the whole run.
+    // With a deletion vector there can be a hole anywhere in the stripe.
+    if (rows > Integer.MAX_VALUE) return false;
+    selection.orcBatchRows = Math.max(selection.orcBatchRows, (int) rows);
+    return true;
   }
 
   private static Object field(Class<?> type, Object target, String name)
