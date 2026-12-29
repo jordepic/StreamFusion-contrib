@@ -84,7 +84,7 @@ class LegacyPaimonReadBoundaryTest {
         .commitChanges(List.of(SchemaChange.renameColumn("v", "renamed")));
     table = FileStoreTableFactory.create(table.fileIO(), table.location());
     for (var split : table.newReadBuilder().newScan().plan().splits())
-      assertRead(table, split, false, false);
+      assertRead(table, split, true, false);
   }
 
   @ParameterizedTest
