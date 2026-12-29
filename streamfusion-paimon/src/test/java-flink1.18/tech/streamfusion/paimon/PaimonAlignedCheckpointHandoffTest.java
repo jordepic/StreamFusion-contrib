@@ -1190,6 +1190,50 @@ class PaimonAlignedCheckpointHandoffTest {
     assertEquals(2, attempts.size());
   }
 
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"parquet", "orc"})
+  void resumesChainFilesFromDifferentSchemaIdsWithTheSameRowLayout(String format) throws Exception {
+    var batch = createChainTable("none", format, "BIGINT");
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_snapshot` VALUES"
+                + " (1,1,10,'20261001'),(2,1,20,'20261001'),(3,1,30,'20261001')")
+        .await();
+    batch.executeSql(
+        "ALTER TABLE `input_rows$branch_snapshot` SET ('snapshot.num-retained.min'='3')");
+    batch.executeSql("INSERT INTO `input_rows$branch_snapshot` VALUES (5,1,50,'20261001')").await();
+    batch.executeSql("ALTER TABLE `input_rows$branch_delta` SET ('snapshot.num-retained.min'='4')");
+    batch.executeSql(
+        "ALTER TABLE `input_rows$branch_delta` SET ('snapshot.num-retained.max'='50')");
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_delta` VALUES (2,2,200,'20261002'),(4,2,40,'20261002')")
+        .await();
+
+    var table =
+        table("input_rows").copy(java.util.Map.of("chain-table.streaming.merge-snapshot", "true"));
+    var read = table.newReadBuilder().withProjection(new int[] {0, 2});
+    var splits = read.newStreamScan().plan().splits();
+    assertEquals(1, splits.size());
+    var split = splits.get(0);
+    @SuppressWarnings("unchecked")
+    var dataFiles =
+        (List<org.apache.paimon.io.DataFileMeta>)
+            split.getClass().getMethod("dataFiles").invoke(split);
+    assertEquals(
+        3,
+        dataFiles.stream()
+            .mapToLong(org.apache.paimon.io.DataFileMeta::schemaId)
+            .distinct()
+            .count());
+    var stockRows = new ArrayList<String>();
+    try (var reader = read.newRead().createReader(split)) {
+      reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getLong(1)));
+    }
+    assertEquals(List.of("1:10", "2:200", "3:30", "4:40", "5:50"), stockRows);
+    assertNativeSplitSuffix(table, read, split, 1, stockRows);
+  }
+
   private TableEnvironment createChainTable(String changelog, String format, String sequenceType)
       throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(

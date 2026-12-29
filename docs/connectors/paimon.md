@@ -2257,8 +2257,10 @@ disjoint. For eligible deduplicate merges with overlapping tombstones or sequenc
 reads the key, row kind and sequence columns natively. Paimon's loser tree selects the winning positions, including
 floating-point sequence values and ties, before the reader decodes the surviving payloads.
 The reader preserves the logical partition. Released Paimon requires deduplicate on the delta
-branch for streaming reads and on chain tables with deletion vectors. Incompatible branch schemas
-use the released reader.
+branch for streaming reads and on chain tables with deletion vectors. Files can have different
+branch schema IDs when their stored row, primary key and partition layouts match. The native
+reader resolves historical IDs on their originating branch and uses the shared layout for
+decoding. Incompatible layouts use the released reader.
 Tests restore inside the starting splits and compare the deployed vertices and
 committed results after stock and StreamFusion checkpoints.
 

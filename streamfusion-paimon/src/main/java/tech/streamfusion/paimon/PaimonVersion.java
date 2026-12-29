@@ -2,6 +2,7 @@ package tech.streamfusion.paimon;
 
 import java.io.IOException;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -14,6 +15,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.append.ForceSingleBatchReader;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fileindex.FileIndexResult;
@@ -30,6 +32,7 @@ import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.OrcOptions;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFileMetaSerializer;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.DataFileRecordReader;
 import org.apache.paimon.io.FileIndexEvaluator;
@@ -451,22 +454,45 @@ final class PaimonVersion {
         || !sameChainSchema(snapshot, delta)
         || (deletionFiles != null && deletionFiles.size() != chain.dataFiles().size())) return null;
     var files = new java.util.ArrayList<DataFileMeta>();
+    var snapshotSchemas = new HashMap<Long, TableSchema>();
+    var deltaSchemas = new HashMap<Long, TableSchema>();
+    var fileSerializer = new DataFileMetaSerializer();
     for (var file : chain.dataFiles()) {
       var branch = chain.fileBranchMapping().get(file.fileName());
       var origin =
           delta.coreOptions().branch().equalsIgnoreCase(branch)
               ? delta
               : snapshot.coreOptions().branch().equalsIgnoreCase(branch) ? snapshot : null;
-      if (origin == null
-          || file.schemaId() != origin.schema().id()
-          || file.schemaId() != delta.schema().id()) return null;
+      if (origin == null) return null;
+      var physicalSchema = origin.schema();
+      if (physicalSchema.id() != file.schemaId()) {
+        var schemas = origin == snapshot ? snapshotSchemas : deltaSchemas;
+        try {
+          physicalSchema = schemas.computeIfAbsent(file.schemaId(), origin.schemaManager()::schema);
+        } catch (RuntimeException unavailable) {
+          return null;
+        }
+        if (!sameChainSchema(physicalSchema, delta.schema())) return null;
+      }
+      if (file.fileFormat().equals("orc")
+          && legacyOrcTimestamp(Options.fromMap(physicalSchema.options()))
+              != legacyOrcTimestamp(delta.coreOptions().toConfiguration())) return null;
 
       var bucket = chain.fileBucketPathMapping().get(file.fileName());
       if (bucket == null && file.externalPath().isEmpty()) return null;
-      files.add(
+      var image =
           file.externalPath().isPresent()
               ? file
-              : file.newExternalPath(new Path(bucket, file.fileName()).toString()));
+              : file.newExternalPath(new Path(bucket, file.fileName()).toString());
+      if (image.schemaId() != delta.schema().id()) {
+        // Schema ids are branch-local. The file has the delta row layout, so its
+        // decoder metadata can use the delta id without resolving it in the wrong branch.
+        var meta = (GenericRow) fileSerializer.toRow(image);
+        meta.setField(
+            DataFileMeta.SCHEMA.getFieldIndex(DataFileMeta.SCHEMA_ID), delta.schema().id());
+        image = fileSerializer.fromRow(meta);
+      }
+      files.add(image);
     }
     boolean selectWinners = !chainDeletionRangesAreDisjoint(delta, files, deletionFiles);
     if (!selectWinners
@@ -519,7 +545,11 @@ final class PaimonVersion {
   }
 
   private static boolean sameChainSchema(FileStoreTable first, FileStoreTable second) {
-    return first.rowType().equals(second.rowType())
+    return sameChainSchema(first.schema(), second.schema());
+  }
+
+  private static boolean sameChainSchema(TableSchema first, TableSchema second) {
+    return first.logicalRowType().equals(second.logicalRowType())
         && first.partitionKeys().equals(second.partitionKeys())
         && first.primaryKeys().equals(second.primaryKeys());
   }
