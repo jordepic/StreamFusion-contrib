@@ -148,7 +148,7 @@ public final class NativePaimonSource
     var partitions =
         readMode == ReadMode.DATA ? table.partitionKeys() : java.util.List.<String>of();
     return !NativePaimonOverwriteReader.keepsStockOffsets(read, partitions)
-        && (readMode != ReadMode.DATA || PaimonParquetSelection.capture(table, read) == null);
+        && (readMode != ReadMode.DATA || PaimonFileSelection.capture(table, read) == null);
   }
 
   public static NativePaimonSource fromCheckpoint(

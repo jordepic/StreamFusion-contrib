@@ -2199,10 +2199,10 @@ before counting rows against the restored cursor.
 For append-only Parquet tables, native reads can resume files written before nullable columns
 were added without defaults. The reader matches the stored fields by ID and supplies nulls
 for the new columns.
-For eligible append-only Parquet scans with data predicates, the released reader selects row
-groups and pages from metadata. The native decoder reads those physical positions into Arrow.
-The checkpoint cursor is applied after selection, exactly as it is in Flink. Filtered scans with
-other formats, incompatible schema changes, deletion vectors, or file indexes keep the
+For eligible append-only Parquet and ORC scans with data predicates, the released reader
+selects row groups and Parquet pages from metadata. The native decoder reads those physical
+positions into Arrow, then applies the checkpoint cursor. Filtered scans with other formats,
+incompatible schema changes, deletion vectors, file indexes, or ORC row-level filters use the
 released decoder. Partition-only predicates still select whole splits.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.

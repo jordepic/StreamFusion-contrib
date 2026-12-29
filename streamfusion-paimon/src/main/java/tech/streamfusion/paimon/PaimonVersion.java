@@ -39,6 +39,9 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.shade.org.apache.orc.StripeInformation;
+import org.apache.paimon.shade.org.apache.orc.impl.OrcIndex;
+import org.apache.paimon.shade.org.apache.orc.impl.RecordReaderImpl;
 import org.apache.paimon.statistics.NoneSimpleColStatsCollector;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.stats.SimpleStats;
@@ -62,7 +65,7 @@ import org.apache.paimon.utils.StatsCollectorFactories;
 
 /** Released API differences used by the shared columnar reader and writer. */
 final class PaimonVersion {
-  static FileRecordReader<InternalRow> parquetMetadataReader(
+  static FileRecordReader<InternalRow> metadataReader(
       FileStoreTable table,
       DataSplit split,
       DataFileMeta file,
@@ -83,7 +86,7 @@ final class PaimonVersion {
                 filters,
                 null,
                 null)
-            .build("parquet", schema, fileSchema);
+            .build(file.fileFormat(), schema, fileSchema);
     return mapping
         .getReaderFactory()
         .createReader(
@@ -108,6 +111,25 @@ final class PaimonVersion {
                 return null;
               }
             });
+  }
+
+  static boolean[] orcRowGroups(
+      RecordReaderImpl reader,
+      RecordReaderImpl.SargApplier sarg,
+      StripeInformation stripe,
+      OrcIndex index,
+      boolean skipBloomFilters,
+      long offset)
+      throws java.io.IOException {
+    return sarg.pickRowGroups(
+        stripe,
+        index.getRowGroupIndex(),
+        skipBloomFilters ? null : index.getBloomFilterKinds(),
+        reader.readStripeFooter(stripe).getColumnsList(),
+        skipBloomFilters ? null : index.getBloomFilterIndex(),
+        false,
+        offset,
+        null);
   }
 
   private PaimonVersion() {}

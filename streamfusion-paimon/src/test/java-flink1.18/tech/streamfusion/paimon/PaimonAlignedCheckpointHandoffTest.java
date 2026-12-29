@@ -487,15 +487,22 @@ class PaimonAlignedCheckpointHandoffTest {
   }
 
   @ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  @org.junit.jupiter.params.provider.CsvSource({
+    "parquet,false",
+    "parquet,true",
+    "orc,false",
+    "orc,true"
+  })
   @Timeout(100)
-  void sourceRestoresTheCheckpointOffsetAfterParquetPrunesRowGroups(boolean multipleFiles)
-      throws Exception {
+  void sourceRestoresTheCheckpointOffsetAfterFilePrunesRowGroups(
+      String format, boolean multipleFiles) throws Exception {
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     batch.executeSql(
         "CREATE TABLE input_rows(id BIGINT NOT NULL,payload STRING)"
-            + " WITH ('bucket'='1','bucket-key'='id','write-only'='true','file.format'='parquet')");
+            + " WITH ('bucket'='1','bucket-key'='id','write-only'='true','file.format'='"
+            + format
+            + "')");
     var table = table("input_rows");
     var data = new GenericRow[4096];
     for (int index = 0; index < data.length; index++) {
@@ -505,7 +512,10 @@ class PaimonAlignedCheckpointHandoffTest {
     }
     // Only the fixture writer needs small row groups. The captured scan uses the catalog options.
     var writerTable =
-        table.copy(java.util.Map.of("parquet.block.size", "4096", "parquet.page.size", "1024"));
+        table.copy(
+            format.equals("parquet")
+                ? java.util.Map.of("parquet.block.size", "4096", "parquet.page.size", "1024")
+                : java.util.Map.of("orc.row.index.stride", "1000", "orc.stripe.size", "65536"));
     if (multipleFiles) {
       commit(writerTable, 1, java.util.Arrays.copyOfRange(data, 0, 3072));
       commit(writerTable, 2, java.util.Arrays.copyOfRange(data, 3072, data.length));
