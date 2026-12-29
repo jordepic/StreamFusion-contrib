@@ -1,43 +1,84 @@
 package tech.streamfusion;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.extension.AfterEachCallback;
+import org.junit.jupiter.api.extension.BeforeEachCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.ArgumentsProvider;
 
 public final class CanonicalCaseProvider implements ArgumentsProvider {
+  static final String STOCK_CHECKPOINT = "streamfusion.test.stockRocksDBCheckpoint";
+  static final String FULL_CHECKPOINT = "streamfusion.test.stockRocksDBFullCheckpoint";
+
   @Override
   public Stream<? extends Arguments> provideArguments(ExtensionContext context) throws Exception {
     var method = context.getRequiredTestMethod();
-    if (Boolean.getBoolean("streamfusion.test.stockRocksDBCheckpoint")) {
-      int[] axes = method.getAnnotation(CanonicalCases.class).recoveryAxes();
-      var candidates =
-          all(context.getRequiredTestClass(), method).stream()
-              .filter(
-                  args -> {
-                    var values = java.util.Arrays.asList(args.get());
-                    int backend = values.indexOf("rocksdb");
-                    int first = axes.length == 3 ? axes[1] : backend - 1;
-                    if (backend == -1 || first < 0 || !Boolean.FALSE.equals(values.get(first))) {
-                      return false;
-                    }
-                    return axes.length == 0
-                        || CanonicalJobRunner.canRestoreStockCheckpoint(values.get(axes[0]));
-                  })
-              .collect(Collectors.toList());
-      if (candidates.isEmpty()) {
+    if (Boolean.getBoolean(STOCK_CHECKPOINT)) {
+      var cases = all(context.getRequiredTestClass(), method);
+      var indices = stockIndices(cases, method);
+      if (indices.isEmpty()) {
         throw new IllegalArgumentException("No stock RocksDB continuation case for " + method);
       }
-      return candidates.stream();
+      return indices.stream().map(cases::get);
     }
     return selected(
         context.getRequiredTestClass(), method, System.getProperty("sf.canonical.coverage", "full"))
         .stream();
+  }
+
+  static List<Integer> stockIndices(List<Arguments> cases, Method method) {
+    var selection = method.getAnnotation(CanonicalCases.class);
+    int[] recovery = selection.recoveryAxes();
+    int[] continuation = selection.stockContinuationAxes();
+    if (recovery.length == 0 && continuation.length == 0) return List.of();
+    if ((recovery.length != 0 && recovery.length != 3)
+        || (continuation.length != 0 && (continuation.length != 2 || recovery.length != 0)))
+      throw new IllegalArgumentException("Invalid stock continuation axes for " + method);
+    int engine = recovery.length == 3 ? recovery[1] : continuation[0];
+    int backend = recovery.length == 3 ? recovery[2] : continuation[1];
+    return IntStream.range(0, cases.size())
+        .filter(
+            index -> {
+              var arguments = cases.get(index).get();
+              return "rocksdb".equals(arguments[backend])
+                  && Boolean.FALSE.equals(arguments[engine])
+                  && (recovery.length == 0
+                      || CanonicalJobRunner.canRestoreStockCheckpoint(arguments[recovery[0]]));
+            })
+        .boxed()
+        .collect(Collectors.toList());
+  }
+
+  static final class CheckpointEvidence implements BeforeEachCallback, AfterEachCallback {
+    private static final ThreadLocal<Boolean> VERIFIED = new ThreadLocal<>();
+
+    @Override
+    public void beforeEach(ExtensionContext context) {
+      if (Boolean.getBoolean(STOCK_CHECKPOINT)) VERIFIED.set(false);
+    }
+
+    static void verified() {
+      if (VERIFIED.get() != null) VERIFIED.set(true);
+    }
+
+    @Override
+    public void afterEach(ExtensionContext context) {
+      var verified = VERIFIED.get();
+      VERIFIED.remove();
+      if (verified != null && context.getExecutionException().isEmpty()) {
+        assertTrue(verified, "The selected invocation did not verify a stock RocksDB checkpoint");
+        System.out.println("Verified stock RocksDB checkpoint with graph parity");
+      }
+    }
   }
 
   static List<Arguments> selected(Class<?> type, Method test, String coverage) throws Exception {

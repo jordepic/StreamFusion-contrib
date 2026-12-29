@@ -37,7 +37,9 @@ class CanonicalBareUpdateDedupJobTest {
   }
 
   @ParameterizedTest
-  @CanonicalCases("cases")
+  @CanonicalCases(
+      value = "cases",
+      stockContinuationAxes = {2, 3})
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
   void upsertEffectsContinueWithoutInventedRetainedRows(
       boolean mini, boolean ttl, boolean nativeFirst, String backend) throws Exception {

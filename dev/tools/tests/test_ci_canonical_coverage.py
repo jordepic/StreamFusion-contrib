@@ -130,6 +130,43 @@ class CanonicalCoverageTest(unittest.TestCase):
         self.assertEqual(20, coverage.costs({name: 40}, data, 'representative')[name])
         self.assertEqual(40, coverage.costs({name: 40}, data, 'full')[name])
 
+    def test_stock_reports_require_the_selected_indices_mode_and_checkpoint_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = inventory()
+            data.update(line="1.18", stock_cases=1, full_cases=3, representative_cases=3)
+            fixture = data["classes"][NAME]
+            fixture.update(full=3, representative=3)
+            fixture["methods"]["handoff"].update(
+                full=3, representative=3, recovery_axes=[0, 1, 2], selected_indices=[0, 1, 2],
+                full_arguments=[["continue", False, "rocksdb"], ["no-input", False, "rocksdb"],
+                                ["continue", True, "rocksdb"]],
+                stock_indices=[0], stock_continuation_axes=[])
+            _, path, _ = self.fixture(root, data)
+            self.assertEqual({f"{NAME}#handoff": 1}, coverage.stock_methods(coverage.load_inventory(path)))
+            with self.assertRaises(ValueError):
+                coverage.stock_methods(data, [f"{NAME}#other"])
+            reports = self.reports(root, 1)
+            with self.assertRaisesRegex(ValueError, "requested stock full"):
+                coverage.audit_stock(path, reports, "full")
+            report = reports / "TEST-fixture.xml"
+            suite = ET.parse(report).getroot()
+            props = ET.SubElement(suite, "properties")
+            ET.SubElement(props, "property", name="streamfusion.test.stockRocksDBCheckpoint", value="true")
+            ET.SubElement(props, "property", name="streamfusion.test.stockRocksDBFullCheckpoint", value="true")
+            ET.ElementTree(suite).write(report)
+            with self.assertRaisesRegex(ValueError, "did not verify a stock RocksDB checkpoint"):
+                coverage.audit_stock(path, reports, "full")
+            ET.SubElement(suite.find("testcase"), "system-out").text = coverage.STOCK_MARKER
+            ET.ElementTree(suite).write(report)
+            self.assertEqual(1, coverage.audit_stock(path, reports, "full")["passed"])
+            with self.assertRaisesRegex(ValueError, "requested stock incremental"):
+                coverage.audit_stock(path, reports, "incremental")
+            fixture["methods"]["handoff"]["stock_indices"] = [1]
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "Stock RocksDB selection differs"):
+                coverage.load_inventory(path)
+
 
 if __name__ == '__main__':
     unittest.main()

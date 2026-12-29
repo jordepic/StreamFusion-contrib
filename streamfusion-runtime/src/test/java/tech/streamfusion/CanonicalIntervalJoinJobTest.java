@@ -46,7 +46,9 @@ class CanonicalIntervalJoinJobTest {
   }
 
   @ParameterizedTest
-  @CanonicalCases("cases")
+  @CanonicalCases(
+      value = "cases",
+      stockContinuationAxes = {1, 2})
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
   void cachedRowsContinueAcrossCleanEngineProcesses(
       String kind, boolean nativeFirst, String backend, boolean processingTime) throws Exception {
@@ -78,7 +80,9 @@ class CanonicalIntervalJoinJobTest {
   }
 
   @ParameterizedTest
-  @CanonicalCases("cases")
+  @CanonicalCases(
+      value = "cases",
+      stockContinuationAxes = {1, 2})
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
   void residualPredicatesRetainTheirLogicalInputPositions(
       String kind, boolean nativeFirst, String backend, boolean processingTime) throws Exception {

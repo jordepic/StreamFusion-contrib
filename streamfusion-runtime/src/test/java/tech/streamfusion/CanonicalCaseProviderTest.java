@@ -21,6 +21,43 @@ import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
 
 class CanonicalCaseProviderTest {
   @Test
+  void selectedStockCasesFailIfTheyNeverVerifyACheckpoint() throws Exception {
+    var method =
+        Parent.class.getDeclaredMethod(
+            "handoff", String.class, boolean.class, boolean.class, String.class);
+    var all = CanonicalCaseProvider.all(Control.class, method);
+    var stock = CanonicalCaseProvider.stockIndices(all, method);
+    assertEquals(
+        List.of(
+            List.of("continue", false, false, "rocksdb"),
+            List.of("continue", true, false, "rocksdb")),
+        stock.stream().map(all::get).map(a -> Arrays.asList(a.get())).collect(Collectors.toList()));
+    var property = CanonicalCaseProvider.STOCK_CHECKPOINT;
+    String previous = System.getProperty(property);
+    try {
+      System.setProperty(property, "true");
+      var summary = new SummaryGeneratingListener();
+      var request =
+          LauncherDiscoveryRequestBuilder.request()
+              .selectors(DiscoverySelectors.selectClass(Control.class))
+              .build();
+      LauncherFactory.create().execute(request, summary);
+      assertEquals(stock.size(), summary.getSummary().getTestsFailedCount());
+      assertEquals(0, summary.getSummary().getTestsSkippedCount());
+      assertTrue(
+          summary.getSummary().getFailures().stream()
+              .allMatch(
+                  f ->
+                      f.getException()
+                          .getMessage()
+                          .contains("did not verify a stock RocksDB checkpoint")));
+    } finally {
+      if (previous == null) System.clearProperty(property);
+      else System.setProperty(property, previous);
+    }
+  }
+
+  @Test
   void selectionUsesConcreteProvidersAndRetainsCriticalRecoveryInteractions() throws Exception {
     var method =
         Parent.class.getDeclaredMethod(

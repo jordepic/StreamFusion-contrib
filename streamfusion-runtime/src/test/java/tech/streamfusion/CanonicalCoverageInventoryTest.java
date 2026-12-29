@@ -27,6 +27,8 @@ class CanonicalCoverageInventoryTest {
     Path classes = Path.of(getClass().getProtectionDomain().getCodeSource().getLocation().toURI());
     var inventory = new TreeMap<String, Object>();
     int fullTotal = 0, representativeTotal = 0;
+    int stockTotal = 0;
+    boolean stock = Boolean.getBoolean(CanonicalCaseProvider.STOCK_CHECKPOINT);
     try (var paths = Files.list(classes.resolve("tech/streamfusion"))) {
       for (Path path : paths.sorted().collect(Collectors.toList())) {
         String name = path.getFileName().toString();
@@ -57,6 +59,12 @@ class CanonicalCoverageInventoryTest {
               selection.put("full_arguments", rows);
               selection.put("selected_indices", indices);
               selection.put("recovery_axes", source.recoveryAxes());
+              if (stock) {
+                var stockIndices = CanonicalCaseProvider.stockIndices(all, test);
+                selection.put("stock_continuation_axes", source.stockContinuationAxes());
+                selection.put("stock_indices", stockIndices);
+                stockTotal += stockIndices.size();
+              }
             } else if (test.isAnnotationPresent(ParameterizedTest.class)) {
               assertNull(
                   test.getAnnotation(MethodSource.class), "Unmanaged canonical provider: " + test);
@@ -96,19 +104,25 @@ class CanonicalCoverageInventoryTest {
     assertTrue(inventory.size() > 100, "The canonical inventory must not be empty or partial");
     assertTrue(representativeTotal < fullTotal, "Representative coverage must reduce the matrix");
     var result =
-        Map.of(
-            "schema_version",
-            1,
-            "line",
-            System.getProperty("sf.canonical.inventory.line"),
-            "jdk",
-            Runtime.version().feature(),
-            "full_cases",
-            fullTotal,
-            "representative_cases",
-            representativeTotal,
-            "classes",
-            inventory);
+        new LinkedHashMap<>(
+            Map.of(
+                "schema_version",
+                1,
+                "line",
+                System.getProperty("sf.canonical.inventory.line"),
+                "jdk",
+                Runtime.version().feature(),
+                "full_cases",
+                fullTotal,
+                "representative_cases",
+                representativeTotal,
+                "classes",
+                inventory));
+    if (stock) {
+      assertEquals("1.18", result.get("line"), "Stock handoff uses the Flink 1.18 workers");
+      assertTrue(stockTotal > 0, "No stock RocksDB continuation cases were selected");
+      result.put("stock_cases", stockTotal);
+    }
     Path output = Path.of(System.getProperty("sf.canonical.inventory.output"));
     Files.createDirectories(output.toAbsolutePath().getParent());
     new ObjectMapper().writerWithDefaultPrettyPrinter().writeValue(output.toFile(), result);

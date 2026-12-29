@@ -293,7 +293,7 @@ class CanonicalJobRunner {
 
   void useStockCheckpoint(Path root, boolean nativeFirst, String backend, String mode)
       throws Exception {
-    if (!Boolean.getBoolean("streamfusion.test.stockRocksDBCheckpoint")) return;
+    if (!Boolean.getBoolean(CanonicalCaseProvider.STOCK_CHECKPOINT)) return;
     if (tech.streamfusion.compat.CanonicalTestCompat.flink22()
         || nativeFirst
         || !backend.equals("rocksdb")
@@ -302,8 +302,7 @@ class CanonicalJobRunner {
       throw new IllegalArgumentException(
           "Stock checkpoint coverage requires a Flink 1.18 RocksDB continuation");
     }
-    configureStockCheckpoint(
-        root, !Boolean.getBoolean("streamfusion.test.stockRocksDBFullCheckpoint"));
+    configureStockCheckpoint(root, !Boolean.getBoolean(CanonicalCaseProvider.FULL_CHECKPOINT));
     if (Boolean.getBoolean("streamfusion.test.stockRocksDBHeapTimers"))
       Files.createFile(root.resolve("prefix-stock-heap-timers"));
   }
@@ -339,6 +338,12 @@ class CanonicalJobRunner {
     }
     String stockStage = stockCheckpoint ? "prefix" : nativeFirst ? "middle" : "suffix";
     assertTrue(Files.exists(switched.resolve(stockStage + "-stock-classpath-verified")));
+    if (stockCheckpoint && Boolean.getBoolean(CanonicalCaseProvider.STOCK_CHECKPOINT)) {
+      assertEquals(
+          Boolean.toString(!Boolean.getBoolean(CanonicalCaseProvider.FULL_CHECKPOINT)),
+          Files.readString(switched.resolve("stock-checkpoint-incremental")).trim());
+      CanonicalCaseProvider.CheckpointEvidence.verified();
+    }
     return stockStage;
   }
 

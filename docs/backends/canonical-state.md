@@ -247,6 +247,34 @@ window deduplication.
 Grouped JVM UDFs cover wide DECIMAL, nanosecond timestamps, composite and nested ROW keys,
 DECIMAL arrays and binary keys in eager, one-phase and two-phase mini-batch plans.
 
+To enumerate the stock RocksDB continuation cases on JDK 17, run the inventory test from
+the repository root after building the native library:
+
+```sh
+inventory="${TMPDIR:-/tmp}/sf-stock-inventory.json"
+stock="-Dstreamfusion.test.stockRocksDBCheckpoint=true"
+mvn test -Pflink-1.18,canonical-kafka -pl streamfusion-runtime -am \
+  -Dnative.build.skip=true -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dtest=CanonicalCoverageInventoryTest \
+  "-Dsf.extraJvmArgs=$stock -Dsf.canonical.inventory.line=1.18 -Dsf.canonical.inventory.output=$inventory"
+selector=$(python3 bin/ci_canonical_coverage.py --line 1.18 --jdk 17 \
+  --inventory "$inventory" --stock-tests)
+```
+
+Run the printed selectors with `-Dtest="$selector"` and `-Dsf.extraJvmArgs="$stock"`
+in the same reactor, starting with a fresh runtime Surefire reports directory. For a
+subset, repeat `--stock-method CLASS#METHOD` with the same fully qualified method names
+when generating the selector and auditing the results. The audit requires all selected
+invocations to pass and to report a verified stock checkpoint handoff with graph parity.
+
+```sh
+python3 bin/ci_canonical_coverage.py --line 1.18 --jdk 17 --inventory "$inventory" \
+  --stock-kind incremental --stock-reports streamfusion-runtime/target/surefire-reports
+```
+
+For full checkpoints, also pass `-Dstreamfusion.test.stockRocksDBFullCheckpoint=true`
+in `sf.extraJvmArgs` and audit with `--stock-kind full`.
+
 When Flink stores heap-backed timers in a separate raw handle, the importer
 reads it through Flink's released timer reader and checks the recorded key groups before installing
 the timers. A checkpoint with inconsistent timer keys is rejected. A stock Flink 1.18.1 control

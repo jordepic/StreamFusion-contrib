@@ -54,7 +54,9 @@ class CanonicalTemporalJoinJobTest {
   }
 
   @ParameterizedTest
-  @CanonicalCases("cases")
+  @CanonicalCases(
+      value = "cases",
+      stockContinuationAxes = {1, 2})
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
   void pendingProbesAndVersionsContinueAcrossCleanEngineProcesses(
       String kind, boolean nativeFirst, String backend, boolean residual) throws Exception {

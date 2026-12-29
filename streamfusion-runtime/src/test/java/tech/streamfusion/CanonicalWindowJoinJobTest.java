@@ -56,7 +56,9 @@ class CanonicalWindowJoinJobTest {
   }
 
   @ParameterizedTest
-  @CanonicalCases("existenceCases")
+  @CanonicalCases(
+      value = "existenceCases",
+      stockContinuationAxes = {3, 4})
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
   void pendingExistenceJoinsContinueAcrossCleanProcesses(
       String kind, String shape, boolean keyless, boolean nativeFirst, String backend)
@@ -65,7 +67,9 @@ class CanonicalWindowJoinJobTest {
   }
 
   @ParameterizedTest
-  @CanonicalCases("cases")
+  @CanonicalCases(
+      value = "cases",
+      stockContinuationAxes = {3, 4})
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
   void pendingWindowJoinsContinueAcrossCleanProcesses(
       String kind, String shape, boolean keyless, boolean nativeFirst, String backend)

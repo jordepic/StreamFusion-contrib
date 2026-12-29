@@ -48,7 +48,9 @@ class CanonicalCountPayloadGroupJobTest extends CanonicalGroupArithmeticJobTest 
 
   @Override
   @ParameterizedTest
-  @CanonicalCases("cases")
+  @CanonicalCases(
+      value = "cases",
+      stockContinuationAxes = {2, 3})
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
   void generatedArithmeticStateContinuesAcrossIsolatedEngines(
       String spec, boolean ordinary, boolean first, String backend) throws Exception {

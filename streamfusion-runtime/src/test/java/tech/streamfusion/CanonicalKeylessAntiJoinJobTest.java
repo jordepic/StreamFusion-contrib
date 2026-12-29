@@ -28,7 +28,9 @@ class CanonicalKeylessAntiJoinJobTest {
   }
 
   @ParameterizedTest
-  @CanonicalCases("cases")
+  @CanonicalCases(
+      value = "cases",
+      stockContinuationAxes = {0, 1})
   @Timeout(value = 8, unit = java.util.concurrent.TimeUnit.MINUTES)
   void nullAwareNotInRetractionsContinueAcrossCanonicalSwitches(boolean nativeFirst, String store)
       throws Exception {

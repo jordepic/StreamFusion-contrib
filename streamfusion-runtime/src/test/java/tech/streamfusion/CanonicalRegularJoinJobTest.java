@@ -41,7 +41,9 @@ class CanonicalRegularJoinJobTest {
   }
 
   @ParameterizedTest
-  @CanonicalCases("cases")
+  @CanonicalCases(
+      value = "cases",
+      stockContinuationAxes = {2, 3})
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
   void regularStateContinuesAcrossCleanEngineProcesses(
       String kind, String shape, boolean nativeFirst, String backend) throws Exception {
@@ -78,7 +80,9 @@ class CanonicalRegularJoinJobTest {
   }
 
   @ParameterizedTest
-  @CanonicalCases("handoffs")
+  @CanonicalCases(
+      value = "handoffs",
+      stockContinuationAxes = {0, 1})
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
   void sharedCalculatedInputResumesWithOneLogicalOwner(boolean nativeFirst, String backend)
       throws Exception {
@@ -86,7 +90,9 @@ class CanonicalRegularJoinJobTest {
   }
 
   @ParameterizedTest
-  @CanonicalCases("handoffs")
+  @CanonicalCases(
+      value = "handoffs",
+      stockContinuationAxes = {0, 1})
   @Timeout(value = 8, unit = TimeUnit.MINUTES)
   void keylessInnerJoinContinuesFromTheStockSingletonState(boolean nativeFirst, String backend)
       throws Exception {
