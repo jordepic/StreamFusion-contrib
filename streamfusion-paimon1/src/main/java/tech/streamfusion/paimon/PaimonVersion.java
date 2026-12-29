@@ -37,6 +37,7 @@ import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
@@ -237,6 +238,28 @@ final class PaimonVersion {
 
   static boolean hasBeforeFiles(DataSplit split) {
     return !split.beforeFiles().isEmpty() || split.beforeDeletionFiles().isPresent();
+  }
+
+  static List<DataSplit> overwriteImages(FileStoreTable table, Split split) {
+    if (!(split instanceof DataSplit)) return List.of();
+    var change = (DataSplit) split;
+    if (!change.isStreaming()
+        || change.beforeFiles().isEmpty()
+        || change.beforeDeletionFiles().isPresent()
+        || change.deletionFiles().isPresent()) return List.of();
+    return List.of(
+        NativePaimonOverwriteReader.image(
+            change.snapshotId() - 1,
+            change.partition(),
+            change.bucket(),
+            change.bucketPath(),
+            change.beforeFiles()),
+        NativePaimonOverwriteReader.image(
+            change.snapshotId(),
+            change.partition(),
+            change.bucket(),
+            change.bucketPath(),
+            change.dataFiles()));
   }
 
   static Object writerMetadata(FormatWriter writer) {

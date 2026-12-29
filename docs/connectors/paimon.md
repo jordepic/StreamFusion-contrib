@@ -2266,6 +2266,13 @@ Flink's changelog normalization and the downstream aggregate restore their state
 original operator IDs. Recovery tests move a row between groups and delete a prior row through
 Parquet with an incremental checkpoint and ORC with a full checkpoint on both Paimon releases.
 
+`streaming-read-overwrite` preserves the released primary-key overwrite splits and their
+logical row offsets on both Paimon releases. For unfiltered splits eligible for native snapshot
+reads, StreamFusion merges the two file sets and emits deletions before the replacement rows.
+Splits requiring Paimon's read policies, such as deletion vectors or unsupported file layouts,
+use the captured TableRead. With Paimon 2.0 append tables, `streaming-read-append-overwrite`
+emits the replacement files as new inserts through the native append reader.
+
 For file-store sources with a pushed-down SQL `LIMIT`, the native reader counts rows
 already emitted from a restored split toward Paimon's per-reader limit. Flink's
 downstream limit restores its separate global count. Tests cover both limits and the

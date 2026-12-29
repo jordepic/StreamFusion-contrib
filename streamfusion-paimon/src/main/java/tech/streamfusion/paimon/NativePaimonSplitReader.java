@@ -62,7 +62,9 @@ public final class NativePaimonSplitReader
   private RecordReader<InternalRow> rows;
   private RecordReader.RecordIterator<InternalRow> rowBatch;
   private NativePaimonSnapshotReader snapshot;
+  private NativePaimonOverwriteReader overwrite;
   private PaimonRustReader rust;
+  private boolean nativeOverwrites;
   private boolean nativeSnapshotsEnabled = true;
   private boolean carryRowKinds = true;
   private int[][] projectionPaths;
@@ -142,6 +144,10 @@ public final class NativePaimonSplitReader
       int rowtimeIndex,
       WatermarkExpression watermarkExpression) {
     this(table, read.readType(), stock, batchRows, rowtimeIndex, watermarkExpression);
+    nativeOverwrites =
+        primaryKey
+            && table.coreOptions().streamingReadOverwrite()
+            && NativePaimonOverwriteReader.unfiltered(read);
   }
 
   NativePaimonSplitReader(
@@ -214,6 +220,13 @@ public final class NativePaimonSplitReader
       if (releasedSplitRead) {
         // The captured TableRead owns authorization, schema resolution and wide timestamp decoding.
         rows = stock.createReader(current.split());
+      } else if (nativeSnapshotsEnabled
+          && nativeOverwrites
+          && (overwrite =
+                  NativePaimonOverwriteReader.create(
+                      table, current.split(), nativeDecodeType, batchRows))
+              != null) {
+        nativeSnapshots++;
       } else if (canDecode(current)) {
         rust =
             new PaimonRustReader(
@@ -233,8 +246,7 @@ public final class NativePaimonSplitReader
     }
     while (true) {
       if (remainingRows == 0 && skip == 0) return finishSplit();
-      VectorSchemaRoot root =
-          rust != null ? rust.next() : snapshot != null ? snapshot.next() : javaBatch();
+      VectorSchemaRoot root = nextBatch();
       if (root == null) {
         if (skip > 0) {
           throw new IOException(
@@ -263,7 +275,8 @@ public final class NativePaimonSplitReader
         skip = 0;
       }
       if (remainingRows != Long.MAX_VALUE) remainingRows -= count;
-      var decodedRows = rust != null || snapshot != null ? nativeRows : fallbackRows;
+      boolean decodedNatively = rust != null || snapshot != null || overwrite != null;
+      var decodedRows = decodedNatively ? nativeRows : fallbackRows;
       if (decodedRows != null) decodedRows.inc(root.getRowCount());
       var kinds = root.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
       if (!carryRowKinds && kinds != null) {
@@ -271,15 +284,20 @@ public final class NativePaimonSplitReader
         kinds.close();
       }
       if (projectionPaths != null)
-        root =
-            project(
-                root, rust != null || snapshot != null ? nativeProjectionPaths : projectionPaths);
+        root = project(root, decodedNatively ? nativeProjectionPaths : projectionPaths);
       position += root.getRowCount();
       return new Records(
           current.splitId(),
           NativeSourceRecord.fromRoot(root, position, rowtimeIndex, watermarkExpression),
           false);
     }
+  }
+
+  private VectorSchemaRoot nextBatch() throws IOException {
+    if (overwrite != null) return overwrite.next();
+    if (snapshot != null) return snapshot.next();
+    if (rust != null) return rust.next();
+    return javaBatch();
   }
 
   private Records finishSplit() throws IOException {
@@ -424,11 +442,12 @@ public final class NativePaimonSplitReader
         }
       } finally {
         rows = null;
-        try {
+        try (var overwriteReader = overwrite) {
           if (snapshot != null) {
             snapshot.close();
           }
         } finally {
+          overwrite = null;
           snapshot = null;
           current = null;
         }

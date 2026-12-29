@@ -1463,6 +1463,110 @@ class PaimonAlignedCheckpointHandoffTest {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource({"true,parquet", "true,orc", "false,parquet"})
+  @Timeout(150)
+  void overwriteScanRestoresSourceAndAggregateAcrossHandoff(boolean primaryKey, String format)
+      throws Exception {
+    if (!primaryKey) {
+      org.junit.jupiter.api.Assumptions.assumeTrue(
+          java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
+              .anyMatch(field -> field.getName().equals("STREAMING_READ_APPEND_OVERWRITE")));
+    }
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,v BIGINT,p STRING NOT NULL"
+            + (primaryKey ? ",PRIMARY KEY(k,p) NOT ENFORCED" : "")
+            + ") PARTITIONED BY(p) WITH ('bucket'='"
+            + (primaryKey ? 1 : -1)
+            + "','file.format'='"
+            + format
+            + "','write-only'='true','continuous.discovery-interval'='100 ms',"
+            + (primaryKey ? "'streaming-read-overwrite'" : "'streaming-read-append-overwrite'")
+            + "='true')");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,total BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','write-only'='true')");
+    batch.executeSql("INSERT INTO input_rows VALUES (1,10,'a'),(1,100,'b')").await();
+    var output = table("output_rows");
+    String query = "INSERT INTO output_rows SELECT k,SUM(v) FROM input_rows GROUP BY k";
+    var accelerated =
+        new ArrayList<>(
+            List.of(
+                "NativePaimonSource",
+                "NativeColumnarGroupAggregateOperator",
+                "NativePaimonWriteOperator"));
+    if (primaryKey) accelerated.add("NativeColumnarChangelogNormalizeOperator");
+    try (var fixture =
+        new CheckpointHandoffFixture(directory.resolve("checkpoints"), !format.equals("orc"))) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:110"));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      batch.executeSql("INSERT OVERWRITE input_rows PARTITION(p='a') VALUES (1,20),(2,5)").await();
+      if (primaryKey) assertNativeOverwriteOffset(table("input_rows"));
+      var handoff =
+          fixture.submit(
+              query,
+              tables -> {
+                openCatalog(tables);
+                if (primaryKey && format.equals("parquet")) {
+                  tables.getConfig().set("streamfusion.operator.paimonSource.enabled", "false");
+                  String explain = tables.explainSql(query);
+                  assertTrue(explain.contains("Flink fallback because"), explain);
+                  assertTrue(
+                      explain.contains("native Paimon source execution is disabled"), explain);
+                  tables.getConfig().set("streamfusion.operator.paimonSource.enabled", "true");
+                }
+              },
+              checkpoint,
+              true,
+              accelerated.toArray(String[]::new));
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of(primaryKey ? "1:120" : "1:130", "2:5"));
+      var next = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      batch.executeSql("INSERT OVERWRITE input_rows PARTITION(p='a') VALUES (3,30)").await();
+      var resumed =
+          fixture.submit(query, this::openCatalog, next, true, accelerated.toArray(String[]::new));
+      assertEquals(graph, fixture.vertices(resumed));
+      await(
+          resumed, output, primaryKey ? List.of("1:100", "3:30") : List.of("1:130", "2:5", "3:30"));
+      fixture.cancelAndWait(resumed);
+    }
+  }
+
+  private static void assertNativeOverwriteOffset(FileStoreTable input) throws Exception {
+    var read = input.newReadBuilder();
+    var scan = read.newStreamScan();
+    scan.restore(input.snapshotManager().latestSnapshotId());
+    var splits = scan.plan().splits();
+    assertEquals(1, splits.size());
+    var resumed = new FileStoreSourceSplit("overwrite", splits.get(0), 1);
+    try (var reader = new NativePaimonSplitReader(input, read, read.newRead(), 16, -1)) {
+      reader.handleSplitsChanges(new SplitsAddition<>(List.of(resumed)));
+      var records = reader.fetch();
+      try {
+        assertEquals("overwrite", records.nextSplit());
+        var record = records.nextRecordFromSplit();
+        assertEquals(3, record.nextOffset());
+        try (var root = record.batch().root()) {
+          assertEquals(2, root.getRowCount());
+          assertEquals(20L, root.getVector("v").getObject(0));
+          assertEquals(5L, root.getVector("v").getObject(1));
+        }
+      } finally {
+        records.recycle();
+      }
+      assertEquals(1, reader.nativeSnapshotsRead());
+      assertEquals(java.util.Set.of("overwrite"), reader.fetch().finishedSplits());
+    }
+  }
+
   private FileStoreTable table(String name) {
     return FileStoreTableFactory.create(
         LocalFileIO.create(),

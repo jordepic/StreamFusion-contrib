@@ -103,6 +103,7 @@ public final class PaimonSourceAdmission {
           .contains(key)) {
         continue;
       }
+      if (capturedEnumerator && key.equals(CoreOptions.STREAMING_READ_OVERWRITE.key())) continue;
       if (capturedEnumerator
           && (key.equals(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key())
               || key.equals(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()))) continue;

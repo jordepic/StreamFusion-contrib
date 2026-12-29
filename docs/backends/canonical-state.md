@@ -178,6 +178,8 @@ checkpoint. Stock operators in mixed plans retain their key
 selectors, state serializers and task boundaries. EXPLAIN lists the installed native operators
 and reports why an operator or job runs on Flink. Paimon and MaxCompute report connector
 admission reasons when the captured reader or writer stays on Flink.
+When graph lowering retains the complete Flink plan, EXPLAIN reports the reason for that decision
+and checkpoint restore uses Flink's state owners.
 
 Restore uses the checkpoint's original operator IDs. It opens full and incremental RocksDB
 checkpoints through Flink with the original key serializer and reuses the canonical state

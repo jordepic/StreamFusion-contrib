@@ -208,6 +208,9 @@ public final class NativeStreamPlanner extends StreamPlanner {
     boolean checkpointHandoff = checkpointHandoffEnabled();
     var lowering = new StockCompiledPlanLowering(this, stockStreamGraph, stockJobGraph);
     var runtimeGraph = lowering.lower(graph);
+    if (runtimeGraph == graph) {
+      return checkpointHandoff ? fallback(graph, lowering.checkpointFallbackReason()) : graph;
+    }
     boolean nativeNodes = StockCompiledPlanLowering.containsNativeNodes(runtimeGraph);
     if (!checkpointHandoff && !nativeNodes) return graph;
     var runtimeTransformations = super.translateToPlan(runtimeGraph);

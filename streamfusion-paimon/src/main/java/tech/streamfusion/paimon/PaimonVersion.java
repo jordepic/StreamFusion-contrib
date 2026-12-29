@@ -40,6 +40,8 @@ import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.IncrementalSplit;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BlobType;
@@ -235,6 +237,25 @@ final class PaimonVersion {
 
   static boolean hasBeforeFiles(DataSplit split) {
     return false;
+  }
+
+  static List<DataSplit> overwriteImages(FileStoreTable table, Split split) {
+    if (!(split instanceof IncrementalSplit)) return List.of();
+    var change = (IncrementalSplit) split;
+    if (!change.isStreaming()
+        || change.beforeDeletionFiles() != null
+        || change.afterDeletionFiles() != null) return List.of();
+    String path =
+        table.store().pathFactory().bucketPath(change.partition(), change.bucket()).toString();
+    return List.of(
+        NativePaimonOverwriteReader.image(
+            change.snapshotId() - 1,
+            change.partition(),
+            change.bucket(),
+            path,
+            change.beforeFiles()),
+        NativePaimonOverwriteReader.image(
+            change.snapshotId(), change.partition(), change.bucket(), path, change.afterFiles()));
   }
 
   static boolean partialUpdateDeleteRemovalNeedsJava() {
