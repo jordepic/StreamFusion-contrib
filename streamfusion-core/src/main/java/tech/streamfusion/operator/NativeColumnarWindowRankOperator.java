@@ -37,6 +37,7 @@ import tech.streamfusion.state.RocksDBNativeStateSupport;
  */
 public class NativeColumnarWindowRankOperator extends AbstractNativeStatefulOperator<ArrowBatch>
     implements OneInputStreamOperator<ArrowBatch, ArrowBatch>, ProcessingTimeCallback {
+  private static final long serialVersionUID = 1196532327575747727L;
 
   private final int windowStartColumn;
   private final int windowEndColumn;
@@ -54,7 +55,7 @@ public class NativeColumnarWindowRankOperator extends AbstractNativeStatefulOper
   private final boolean cumulative;
   private final RowType rowType;
   private final boolean keepLastOnTie;
-  private final int[] stockSortDescriptor;
+  private transient int[] stockSortDescriptor;
   private transient long canonicalInputWatermark;
 
   @Override
@@ -204,6 +205,10 @@ public class NativeColumnarWindowRankOperator extends AbstractNativeStatefulOper
     this.cumulative = cumulative;
     this.rowType = rowType;
     this.keepLastOnTie = keepLastOnTie;
+  }
+
+  @Override
+  protected void beforeHandleCreation() {
     this.stockSortDescriptor =
         usesReleasedSortGroups(rowType, sortIndices)
             ? FlinkKeyGroupUtils.stockKeyDescriptor(rowType, sortIndices)
