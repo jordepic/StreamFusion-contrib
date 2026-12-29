@@ -752,6 +752,29 @@ class MaxComputeSqlIT {
       boolean rowCount,
       @TempDir Path checkpoints)
       throws Exception {
+    sourceAndUpsertSinkContinueAcrossHandoff(
+        incremental, partitioned, cdc, storageApi, cached, rowCount, false, checkpoints);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void stockPartialColumnUpsertContinuesAcrossAlignedCheckpointHandoff(
+      boolean cached, @TempDir Path checkpoints) throws Exception {
+    // An append changes the aggregate without deleting its key between versions.
+    sourceAndUpsertSinkContinueAcrossHandoff(
+        !cached, true, false, false, cached, false, true, checkpoints);
+  }
+
+  private void sourceAndUpsertSinkContinueAcrossHandoff(
+      boolean incremental,
+      boolean partitioned,
+      boolean cdc,
+      boolean storageApi,
+      boolean cached,
+      boolean rowCount,
+      boolean partial,
+      Path checkpoints)
+      throws Exception {
     String endpoint = endpoint();
     var odps = client(endpoint);
     String source = "sf_" + UUID.randomUUID().toString().replace("-", "");
@@ -770,10 +793,14 @@ class MaxComputeSqlIT {
           "CREATE TABLE "
               + target
               + (storageApi ? "(id BIGINT NOT NULL,v STRING" : "(id BIGINT NOT NULL,total BIGINT")
+              + (partial ? ",retained STRING" : "")
               + ",PRIMARY KEY(id))"
               + (partitioned ? " PARTITIONED BY(ds STRING)" : "")
-              + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4')");
+              + " TBLPROPERTIES('transactional'='true','write.bucket.num'='4'"
+              + (partial ? ",'acid.partial.fields.update.enable'='true'" : "")
+              + ")");
       if (partitioned) sql(odps, "ALTER TABLE " + target + " ADD PARTITION(ds='out')");
+      if (partial) sql(odps, "INSERT INTO " + target + " PARTITION(ds='out') VALUES (1,0,'kept')");
       try (var storage =
               cdc
                   ? MaxComputeContinuousReadFixture.manualCdcDiscovery(endpoint, source)
@@ -794,6 +821,7 @@ class MaxComputeSqlIT {
               tables.executeSql(
                   "CREATE TABLE dst(id BIGINT NOT NULL,"
                       + (storageApi ? "v STRING" : "total BIGINT")
+                      + (partial ? ",retained STRING" : "")
                       + (partitioned ? ",ds STRING" : "")
                       + (storageApi ? ",PRIMARY KEY(id,ds)" : ",PRIMARY KEY(id)")
                       + " NOT ENFORCED)"
@@ -806,6 +834,9 @@ class MaxComputeSqlIT {
                       // This fixture sends one result per phase and waits for its wire write.
                       + (storageApi ? ",'insert.arrow-writer.batch-size'='1'" : "")
                       + (cached ? upsertSpillOptions(checkpoints.resolve("spill"), 3) : "")
+                      + (partial
+                          ? ",'upsert.partial-column.enable'='true','upsert.partial-column.name'='total'"
+                          : "")
                       + ")");
             };
         String query =
@@ -815,6 +846,7 @@ class MaxComputeSqlIT {
                     ? " SELECT CAST(1 AS BIGINT), COUNT(*) FROM src WHERE ds='west'"
                     : " SELECT MOD(id,CAST(16 AS BIGINT)), "
                         + (storageApi ? "CAST(SUM(quantity) AS STRING)" : "SUM(quantity)")
+                        + (partial ? ", 'ignored'" : "")
                         + " FROM src WHERE ds='west' GROUP BY MOD(id,CAST(16 AS BIGINT))");
         // Give the unmodified stock job an idle first scan. The next scan discovers the prefix.
         storage.publishFirstVersionAfterInitialProbe();
@@ -829,6 +861,8 @@ class MaxComputeSqlIT {
             storage,
             11,
             rowCount ? "1:1" : "1:10");
+        if (partial)
+          assertEquals(List.of("1:kept"), readKeyValues(odps, endpoint, target, partition, 2));
         var vertices = fixture.vertices(stock);
         var stockCheckpoint = fixture.checkpoint(stock);
         fixture.cancelAndWait(stock);
@@ -851,6 +885,8 @@ class MaxComputeSqlIT {
             storage,
             12,
             rowCount ? "1:2" : cdc ? "1:20" : "1:30");
+        if (partial)
+          assertEquals(List.of("1:kept"), readKeyValues(odps, endpoint, target, partition, 2));
         var nativeCheckpoint = fixture.checkpoint(nativeJob);
         fixture.cancelAndWait(nativeJob);
         assertEquals(stockReads, handoffReads(storage, 11), storage.dataRequests.toString());
@@ -869,6 +905,8 @@ class MaxComputeSqlIT {
             storage,
             13,
             rowCount ? "1:3" : cdc ? "1:30" : "1:60");
+        if (partial)
+          assertEquals(List.of("1:kept"), readKeyValues(odps, endpoint, target, partition, 2));
         fixture.cancelAndWait(resumed);
         assertEquals(stockReads, handoffReads(storage, 11), storage.dataRequests.toString());
         assertEquals(nativeReads, handoffReads(storage, 12), storage.dataRequests.toString());
@@ -3700,6 +3738,12 @@ class MaxComputeSqlIT {
 
   private static List<String> readKeyValues(
       Odps odps, String endpoint, String table, String partition) throws Exception {
+    return readKeyValues(odps, endpoint, table, partition, 1);
+  }
+
+  private static List<String> readKeyValues(
+      Odps odps, String endpoint, String table, String partition, int valueColumn)
+      throws Exception {
     var tunnel = new TableTunnel(odps);
     tunnel.setEndpoint(endpoint);
     var session =
@@ -3711,7 +3755,7 @@ class MaxComputeSqlIT {
     try (var reader = session.openRecordReader(0, session.getRecordCount())) {
       flink.connector.odps.com.aliyun.odps.data.Record row;
       while ((row = reader.read()) != null) {
-        Object value = row.get(1);
+        Object value = row.get(valueColumn);
         if (value instanceof byte[]) value = new String((byte[]) value, StandardCharsets.UTF_8);
         result.add(row.getBigint(0) + ":" + value);
       }

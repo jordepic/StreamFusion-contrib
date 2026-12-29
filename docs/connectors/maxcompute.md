@@ -625,6 +625,7 @@ guarantees are the same as in the Flink job. The streaming Tunnel SDK accepts re
 Emulator tests check native installation, append and CDC source progress, count-only scans,
 coordinated and streaming Tunnel inserts, coordinated and file-cached Tunnel upserts, and Storage
 API appends across a stock checkpoint and a subsequent StreamFusion checkpoint.
+Both Tunnel upsert modes also preserve columns omitted from a partial update across both restores.
 A wire fixture checks Storage API real-time upserts through the same handoff.
 
 The latest-partition emulator test restores the stock epoch, switches to a newer partition,
