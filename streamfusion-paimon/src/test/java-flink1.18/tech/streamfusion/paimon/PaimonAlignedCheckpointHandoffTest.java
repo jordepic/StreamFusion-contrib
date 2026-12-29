@@ -941,7 +941,9 @@ class PaimonAlignedCheckpointHandoffTest {
             }
             for (int index = 0; index < root.getRowCount(); index++) {
               actual.add(
-                  root.getVector(0).getObject(index) + ":" + root.getVector(1).getObject(index));
+                  root.getVector(0).getObject(index)
+                      + ":"
+                      + splitValue(root.getVector(1).getObject(index)));
             }
           }
           assertEquals(offset + actual.size(), record.nextOffset());
@@ -954,6 +956,25 @@ class PaimonAlignedCheckpointHandoffTest {
     assertEquals(stock.subList(offset, stock.size()), actual);
     assertEquals(actual.size(), nativeRows.getCount());
     assertEquals(0, releasedRows.getCount());
+  }
+
+  private static String splitValue(Object value) {
+    if (value instanceof byte[])
+      return java.util.Base64.getEncoder().encodeToString((byte[]) value);
+    if (value instanceof List<?>) {
+      return ((List<?>) value)
+          .stream()
+              .map(PaimonAlignedCheckpointHandoffTest::splitValue)
+              .collect(java.util.stream.Collectors.joining(", ", "[", "]"));
+    }
+    if (value instanceof java.util.Map<?, ?>) {
+      return ((java.util.Map<?, ?>) value)
+          .entrySet().stream()
+              .map(entry -> entry.getKey() + "=" + splitValue(entry.getValue()))
+              .sorted()
+              .collect(java.util.stream.Collectors.joining(", ", "{", "}"));
+    }
+    return String.valueOf(value);
   }
 
   @ParameterizedTest
@@ -1605,7 +1626,14 @@ class PaimonAlignedCheckpointHandoffTest {
 
   @ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(
-      strings = {"raw", "staged-descriptor", "inline-parquet", "inline-orc"})
+      strings = {
+        "raw",
+        "raw-orc",
+        "staged-descriptor",
+        "staged-descriptor-orc",
+        "inline-parquet",
+        "inline-orc"
+      })
   @Timeout(150)
   void blobPayloadAndNativeDataFilesSurviveAlignedCheckpointHandoff(String mode) throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(
@@ -1613,9 +1641,9 @@ class PaimonAlignedCheckpointHandoffTest {
             .anyMatch(field -> field.getName().equals("BLOB_FIELD")));
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
-    boolean descriptors = !mode.equals("raw");
+    boolean descriptors = !mode.startsWith("raw");
     boolean inline = mode.startsWith("inline");
-    boolean orc = mode.equals("inline-orc");
+    boolean orc = mode.endsWith("orc");
     for (String name : List.of("input_rows", "output_rows")) {
       batch.executeSql(
           "CREATE TABLE "
@@ -1629,17 +1657,62 @@ class PaimonAlignedCheckpointHandoffTest {
               + descriptors
               + "')");
     }
-    writeBlobInput(batch, 1, 10, descriptors);
+    String first = blobInput(1, 10, descriptors);
+    String extra = inline ? "" : "(-1," + first + "),";
+    batch
+        .executeSql(
+            "INSERT INTO input_rows VALUES "
+                + extra
+                + "(0,CAST(NULL AS BYTES)),(1,"
+                + first
+                + "),(4,"
+                + first
+                + ")")
+        .await();
+    var input = table("input_rows");
+    var read = input.newReadBuilder();
+    if (!inline) read.withFilter(new PredicateBuilder(input.rowType()).greaterOrEqual(0, 0L));
+    var splits = read.newScan().plan().splits();
+    assertEquals(1, splits.size());
+    var split = splits.get(0);
+    var stockRows = new ArrayList<String>();
+    var stockRow = PaimonVersion.releasedRowView(input, read.readType());
+    try (var reader = read.newRead().createReader(split)) {
+      reader.forEachRemaining(
+          row ->
+              stockRows.add(
+                  row.getLong(0)
+                      + ":"
+                      + splitValue(row.isNullAt(1) ? null : stockRow.replace(row).getBinary(1))));
+    }
+    assertEquals(inline ? 3 : 4, stockRows.size());
+    assertNativeSplitSuffix(input, read, split, 0, stockRows);
+    assertNativeSplitSuffix(input, read, split, 1, stockRows);
+
     var output = table("output_rows").copy(java.util.Map.of("blob-as-descriptor", "false"));
-    String query = "INSERT INTO output_rows SELECT k,picture FROM input_rows";
-    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+    String query =
+        "INSERT INTO output_rows SELECT k,picture FROM input_rows"
+            + (inline ? "" : " WHERE k >= 0");
+    var expected = new ArrayList<>(List.of("0:null", blobOutput(1, 10), blobOutput(4, 10)));
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    try (var fixture =
+        new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
       var stock = fixture.submit(query, this::openCatalog, null, false);
-      awaitBlobRows(stock, output, List.of("1:10"));
+      awaitBlobRows(stock, output, expected);
       var graph = fixture.vertices(stock);
       var checkpoint = fixture.checkpoint(stock);
       fixture.cancelAndWait(stock);
 
-      writeBlobInput(batch, 2, 20, descriptors);
+      String second = blobInput(2, 20, descriptors);
+      batch
+          .executeSql(
+              "INSERT INTO input_rows VALUES "
+                  + (inline ? "" : "(-2," + second + "),")
+                  + "(2,"
+                  + second
+                  + ")")
+          .await();
+      expected.add(2, blobOutput(2, 20));
       var handoff =
           fixture.submit(
               query,
@@ -1649,11 +1722,16 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonSource",
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(handoff));
-      awaitBlobRows(handoff, output, List.of("1:10", "2:20"));
+      awaitBlobRows(handoff, output, expected);
+      assertTrue(sourceMetric(metrics, handoff, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, handoff, "paimonSourceFallbackRows"));
       var nativeCheckpoint = fixture.checkpoint(handoff);
       fixture.cancelAndWait(handoff);
 
-      writeBlobInput(batch, 3, 30, descriptors);
+      batch
+          .executeSql("INSERT INTO input_rows VALUES (3," + blobInput(3, 30, descriptors) + ")")
+          .await();
+      expected.add(3, blobOutput(3, 30));
       var resumed =
           fixture.submit(
               query,
@@ -1663,8 +1741,12 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonSource",
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(resumed));
-      awaitBlobRows(resumed, output, List.of("1:10", "2:20", "3:30"));
+      awaitBlobRows(resumed, output, expected);
+      assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
       fixture.cancelAndWait(resumed);
+    } finally {
+      metrics.close();
     }
     assertEquals(2L, orc ? nativeOrcFiles(output) : nativeParquetFiles(output));
     try (var files = java.nio.file.Files.walk(Path.of(output.location().toUri()))) {
@@ -1673,15 +1755,104 @@ class PaimonAlignedCheckpointHandoffTest {
     }
   }
 
-  private void writeBlobInput(TableEnvironment batch, int id, int value, boolean descriptors)
-      throws Exception {
-    String bytes = "X'" + String.format("%02X", value) + "'";
-    if (descriptors) {
-      var payload =
-          java.nio.file.Files.write(directory.resolve("picture-" + id), new byte[] {(byte) value});
-      bytes = "sys.path_to_descriptor('" + payload.toUri() + "')";
+  @ParameterizedTest
+  @CsvSource({"array,parquet,false", "array,orc,true", "map,parquet,true", "map,orc,false"})
+  void nestedBlobPayloadsResumeAtTheStockSplitCursor(
+      String shape, String format, boolean descriptors) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(paimonOptionExists("BLOB_FIELD"));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    boolean array = shape.equals("array");
+    String type = array ? "ARRAY<BYTES>" : "MAP<STRING,BYTES>";
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT,picture "
+            + type
+            + ") WITH ('bucket'='-1','file.format'='"
+            + format
+            + "','row-tracking.enabled'='true','data-evolution.enabled'='true',"
+            + "'blob-field'='picture','write-only'='true','blob-as-descriptor'='"
+            + descriptors
+            + "')");
+    var table = table("input_rows");
+    // Flink 1.18 cannot generate the array literal of binary values. Write the same rows
+    // using the released Paimon writer.
+    var blob =
+        Class.forName("org.apache.paimon.data.Blob")
+            .getMethod("fromData", byte[].class)
+            .invoke(null, blobPayload(10));
+    Object collection;
+    if (array) {
+      collection = new org.apache.paimon.data.GenericArray(new Object[] {blob, null});
+    } else {
+      var entries = new java.util.LinkedHashMap<BinaryString, Object>();
+      entries.put(BinaryString.fromString("a"), blob);
+      entries.put(BinaryString.fromString("b"), null);
+      collection = new org.apache.paimon.data.GenericMap(entries);
     }
-    batch.executeSql("INSERT INTO input_rows VALUES (" + id + "," + bytes + ")").await();
+    commit(
+        table,
+        1,
+        GenericRow.of(0L, null),
+        GenericRow.of(1L, collection),
+        GenericRow.of(2L, collection));
+
+    var read =
+        table
+            .newReadBuilder()
+            .withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 1L));
+    var splits = read.newScan().plan().splits();
+    assertEquals(1, splits.size());
+    var split = splits.get(0);
+    var stockRows = new ArrayList<String>();
+    var view = PaimonVersion.releasedRowView(table, read.readType());
+    try (var reader = read.newRead().createReader(split)) {
+      reader.forEachRemaining(
+          row ->
+              stockRows.add(
+                  row.getLong(0)
+                      + ":"
+                      + splitValue(
+                          row.isNullAt(1) ? null : nestedBlobValue(view.replace(row), array))));
+    }
+    assertEquals(3, stockRows.size());
+    assertNativeSplitSuffix(table, read, split, 0, stockRows);
+    assertNativeSplitSuffix(table, read, split, 1, stockRows);
+  }
+
+  private static List<?> nestedBlobValue(org.apache.flink.table.data.RowData row, boolean array) {
+    if (array) {
+      var values = row.getArray(1);
+      var result = new ArrayList<byte[]>();
+      for (int i = 0; i < values.size(); i++)
+        result.add(values.isNullAt(i) ? null : values.getBinary(i));
+      return result;
+    }
+    var map = row.getMap(1);
+    var keys = map.keyArray();
+    var values = map.valueArray();
+    var entries = new ArrayList<java.util.Map<String, Object>>();
+    for (int i = 0; i < map.size(); i++) {
+      var entry = new java.util.LinkedHashMap<String, Object>();
+      entry.put("key", keys.getString(i).toString());
+      // Arrow's Java map object view omits null children of the entry struct.
+      if (!values.isNullAt(i)) entry.put("value", values.getBinary(i));
+      entries.add(entry);
+    }
+    return entries;
+  }
+
+  private String blobInput(int id, int value, boolean descriptors) throws Exception {
+    if (!descriptors) return "X'" + String.format("%02X00FF", value) + "'";
+    var payload = java.nio.file.Files.write(directory.resolve("picture-" + id), blobPayload(value));
+    return "sys.path_to_descriptor('" + payload.toUri() + "')";
+  }
+
+  private static byte[] blobPayload(int value) {
+    return new byte[] {(byte) value, 0, (byte) 255};
+  }
+
+  private static String blobOutput(int id, int value) {
+    return id + ":" + splitValue(blobPayload(value));
   }
 
   private static void awaitBlobRows(JobClient job, FileStoreTable output, List<String> expected)
@@ -1696,7 +1867,11 @@ class PaimonAlignedCheckpointHandoffTest {
       actual.clear();
       try (var rows = read.newRead().createReader(read.newScan().plan())) {
         rows.forEachRemaining(
-            row -> actual.add(row.getLong(0) + ":" + view.replace(row).getBinary(1)[0]));
+            row ->
+                actual.add(
+                    row.getLong(0)
+                        + ":"
+                        + splitValue(row.isNullAt(1) ? null : view.replace(row).getBinary(1))));
       }
       actual.sort(String::compareTo);
       if (expected.equals(actual)) return;

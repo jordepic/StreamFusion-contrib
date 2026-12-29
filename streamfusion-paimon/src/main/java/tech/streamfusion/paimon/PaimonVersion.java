@@ -38,6 +38,7 @@ import org.apache.paimon.mergetree.compact.aggregate.FieldAggregator;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
+import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.TableSchema;
@@ -53,6 +54,7 @@ import org.apache.paimon.table.FallbackReadFileStoreTable.FallbackSplit;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.table.source.ChainSplit;
+import org.apache.paimon.table.source.DataEvolutionTableRead;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.Split;
@@ -462,7 +464,7 @@ final class PaimonVersion {
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
     var options = table.coreOptions();
     return options.queryAuthEnabled()
-        || hasBlobColumns(table)
+        || (hasBlobColumns(table) && !readsBlobFilesNatively(table))
         || hasVectorColumns(table)
         || PaimonCheckpointWriter.isPrivilegeProtected(table);
   }
@@ -474,6 +476,35 @@ final class PaimonVersion {
   static boolean hasBlobColumns(FileStoreTable table) {
     return table.rowType().getFieldTypes().stream()
         .anyMatch(org.apache.paimon.types.BlobType::isBlobFileField);
+  }
+
+  static boolean readsBlobFilesNatively(FileStoreTable table) {
+    return table.primaryKeys().isEmpty()
+        && table.coreOptions().dataEvolutionEnabled()
+        && table.coreOptions().blobViewField().isEmpty()
+        && hasBlobColumns(table);
+  }
+
+  static boolean isDataEvolutionRead(TableRead read) {
+    return read.getClass() == DataEvolutionTableRead.class;
+  }
+
+  static boolean mergedEvolutionKeepsOffsets(FileStoreTable table, DataSplit split) {
+    var files = split.dataFiles();
+    if (files.isEmpty()
+        || files.stream().anyMatch(file -> file.firstRowId() == null)
+        || (table.coreOptions().fileIndexReadEnabled()
+            && files.stream()
+                .anyMatch(file -> file.embeddedIndex() != null || !file.extraFiles().isEmpty())))
+      return false;
+    // The released reader pushes file predicates only for a single-file row group.
+    // For merged groups it can skip an entire group through a file index.
+    return DataEvolutionSplitRead.mergeRangesAndSort(files).stream()
+        .allMatch(group -> group.size() > 1);
+  }
+
+  static List<String> writtenColumns(DataFileMeta file) {
+    return file.writeCols();
   }
 
   static boolean hasVectorColumns(FileStoreTable table) {

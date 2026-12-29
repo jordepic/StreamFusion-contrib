@@ -381,6 +381,22 @@ final class PaimonVersion {
     return false;
   }
 
+  static boolean readsBlobFilesNatively(FileStoreTable table) {
+    return false;
+  }
+
+  static boolean isDataEvolutionRead(TableRead read) {
+    return false;
+  }
+
+  static boolean mergedEvolutionKeepsOffsets(FileStoreTable table, DataSplit split) {
+    return false;
+  }
+
+  static List<String> writtenColumns(DataFileMeta file) {
+    return null;
+  }
+
   static boolean hasVectorColumns(FileStoreTable table) {
     return false;
   }

@@ -71,6 +71,7 @@ public final class NativePaimonSplitReader
   private boolean carryRowKinds = true;
   private NativePaimonSource.ReadMode readMode = NativePaimonSource.ReadMode.DATA;
   private boolean nativePredicateRead = true;
+  private boolean metadataOnlyEvolution;
   private PaimonFileSelection fileSelection;
   private final org.apache.paimon.types.RowType releasedReadType;
   private int[][] projectionPaths;
@@ -162,7 +163,10 @@ public final class NativePaimonSplitReader
     this(table, read.readType(), stock, batchRows, rowtimeIndex, watermarkExpression);
     nativePredicateRead =
         NativePaimonOverwriteReader.keepsStockOffsets(read, table.partitionKeys());
-    if (!nativePredicateRead) fileSelection = PaimonFileSelection.capture(table, read);
+    if (!nativePredicateRead) {
+      fileSelection = PaimonFileSelection.capture(table, read);
+      metadataOnlyEvolution = PaimonFileSelection.metadataOnlyEvolution(read, stock);
+    }
     nativeOverwrites =
         primaryKey
             && table.coreOptions().streamingReadOverwrite()
@@ -392,7 +396,13 @@ public final class NativePaimonSplitReader
       throws IOException {
     var data = split instanceof DataSplit ? (DataSplit) split : null;
     boolean splitWithOrcDeletes = data != null && hasOrcDeletes(data);
-    if (!nativePredicateRead || splitWithOrcDeletes) {
+    var mergedEvolutionKeepsOffsets =
+        !nativePredicateRead
+            && metadataOnlyEvolution
+            && data != null
+            && readMode == NativePaimonSource.ReadMode.DATA
+            && PaimonVersion.mergedEvolutionKeepsOffsets(fileTable, data);
+    if ((!nativePredicateRead && !mergedEvolutionKeepsOffsets) || splitWithOrcDeletes) {
       // Apply the released file selection before counting rows against the saved cursor.
       var selection =
           readMode == NativePaimonSource.ReadMode.DATA && nativePredicateRead && splitWithOrcDeletes
@@ -492,6 +502,17 @@ public final class NativePaimonSplitReader
     if (primaryKey && split.isStreaming()) {
       fields.add(Field.nullable(RowDataArrowConverter.ROW_KIND_COLUMN, new ArrowType.Int(8, true)));
       names.add("_VALUE_KIND");
+    }
+    var written = PaimonVersion.writtenColumns(file);
+    if (written != null && !primaryKey) {
+      // The ORC memory estimate must project only columns stored in this part of the row.
+      for (int i = names.size() - 1; i >= 0; i--) {
+        String name = names.get(i);
+        if (written.stream().noneMatch(path -> path.equals(name) || path.startsWith(name + "."))) {
+          names.remove(i);
+          fields.remove(i);
+        }
+      }
     }
     return new NativePaimonFileReader(
         PaimonCodecs.reader(

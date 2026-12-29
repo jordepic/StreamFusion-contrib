@@ -45,7 +45,8 @@ final class PaimonRustReader implements AutoCloseable {
   private long handle;
 
   static boolean supports(FileStoreTable table, DataFileMeta file) {
-    return PaimonCodecs.available(file.fileFormat())
+    return (PaimonCodecs.available(file.fileFormat())
+            || ("blob".equals(file.fileFormat()) && PaimonVersion.readsBlobFilesNatively(table)))
         && file.externalPath().map(path -> path.endsWith("." + file.fileFormat())).orElse(true)
         && (!file.fileFormat().equals("orc")
             || (!hasChar(LogicalTypeConversion.toLogicalType(table.rowType()))

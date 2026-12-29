@@ -145,6 +145,9 @@ public final class NativePaimonSource
   }
 
   public String checkpointPredicateFallback() {
+    if (PaimonVersion.hasBlobColumns(table) && !PaimonVersion.readsBlobFilesNatively(table)) {
+      return "Paimon uses the released split decoder for unsupported BLOB layouts or BLOB views";
+    }
     var partitions =
         readMode == ReadMode.DATA ? table.partitionKeys() : java.util.List.<String>of();
     var chainReason =
@@ -158,6 +161,12 @@ public final class NativePaimonSource
             ? PaimonFileSelection.capture(table, read)
             : PaimonFileSelection.captureSystem(table, read.newRead(), readMode);
     if (selection == null) {
+      if (readMode == ReadMode.DATA
+          && Boolean.parseBoolean(table.options().get("data-evolution.enabled"))
+          && PaimonFileSelection.metadataOnlyEvolution(read, read.newRead())) {
+        return "Paimon uses the released split decoder where Data Evolution predicates change"
+            + " checkpoint offsets";
+      }
       return "Paimon uses the released split decoder for predicate-pruned checkpoint offsets";
     }
     if (chainReason != null) return chainReason;

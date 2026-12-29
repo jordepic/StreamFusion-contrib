@@ -165,6 +165,18 @@ final class PaimonFileSelection {
     return Boolean.parseBoolean(table.options().get(key));
   }
 
+  static boolean metadataOnlyEvolution(ReadBuilder read, TableRead stock) {
+    if (read.getClass() != ReadBuilderImpl.class
+        || read.readType().getFieldCount() == 0
+        || !PaimonVersion.isDataEvolutionRead(stock)) return false;
+    try {
+      return !hasReaderSelection(read)
+          && !(boolean) field(AbstractDataTableRead.class, stock, "executeFilter");
+    } catch (ReflectiveOperationException incompatible) {
+      return false;
+    }
+  }
+
   private static boolean hasReaderSelection(ReadBuilder read) throws IllegalAccessException {
     for (var field : ReadBuilderImpl.class.getDeclaredFields()) {
       switch (field.getName()) {
