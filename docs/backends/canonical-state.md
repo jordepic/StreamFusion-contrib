@@ -184,6 +184,9 @@ checkpoints through Flink with the original key serializer and reuses the canoni
 contracts to load compatible native state. Operators that keep Flink-managed state restore it
 through Flink. JVM-backed OVER uses the original accumulators, frame state and timers, and an async
 lookup replays probes and watermarks from the released operator's queue before reading new input.
+The async lookup SQL fixture takes a stock checkpoint with two outstanding probes and checks
+INNER and LEFT lookups, retry-on-miss, unchanged vertices and committed output after a second
+restore. The operator fixture also checks the relative order of replayed probes and watermarks.
 Native LAG restores Flink's running history for fixed and variable offsets.
 Global LIMIT and ordered LIMIT use the released rank state, including append-only OFFSET. A
 processing-time OFFSET keeps the original First-N counter. COLLECT and COLLECT(DISTINCT) restore

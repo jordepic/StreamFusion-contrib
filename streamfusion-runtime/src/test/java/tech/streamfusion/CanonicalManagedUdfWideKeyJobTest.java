@@ -52,6 +52,10 @@ abstract class CanonicalManagedUdfWideKeyJobTest extends CanonicalManagedUdfGrou
                                     "rocksdb"))))
         .filter(
             args ->
+                !Boolean.getBoolean("streamfusion.test.stockRocksDBCheckpoint")
+                    || ((String) args.get()[0]).endsWith("/continue"))
+        .filter(
+            args ->
                 !Boolean.getBoolean("sf.canonical.wideKeys.job.nested-smoke")
                     || ((String) args.get()[0]).startsWith("NESTED_ROW/")
                         && ((String) args.get()[0]).endsWith("/continue")
