@@ -20,11 +20,14 @@ import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.VarCharType;
 import org.apache.flink.types.RowKind;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.operator.ArrowBatch;
 import tech.streamfusion.operator.ArrowToRowDataOperator;
 import tech.streamfusion.operator.RowDataArrowConverter;
+import tech.streamfusion.operator.RowDataToArrowOperator;
 
 class HandoffBufferedInputTest {
   @ParameterizedTest
@@ -72,6 +75,46 @@ class HandoffBufferedInputTest {
               index == 1 ? null : "值" + index,
               row.isNullAt(1) ? null : row.getString(1).toString());
       }
+    }
+  }
+
+  @Test
+  void nativeProducerDrainsItsFusedOutputBeforeTheCheckpointBarrier() throws Exception {
+    var type = RowType.of(new BigIntType());
+    var buffered =
+        new RowDataToArrowOperator(
+            type,
+            8,
+            true,
+            null,
+            false,
+            ArrowConversion.toArrowSchema(type).serializeAsMessage(),
+            true);
+    var producer = new ForwardingProducer();
+    producer.fuseHandoffOutput(List.of(buffered, new ArrowToRowDataOperator(type)));
+    try (var harness = new OneInputStreamOperatorTestHarness<>(producer)) {
+      harness.setup(new RowDataSerializer(type));
+      harness.open();
+      harness.processElement(new StreamRecord<>(GenericRowData.ofKind(RowKind.UPDATE_AFTER, 42L)));
+      assertEquals(List.of(), harness.extractOutputValues());
+
+      harness.prepareSnapshotPreBarrier(1);
+      var output = harness.extractOutputValues();
+      assertEquals(1, output.size());
+      var row = output.get(0);
+      assertEquals(42L, row.getLong(0));
+      assertEquals(RowKind.UPDATE_AFTER, row.getRowKind());
+
+      harness.prepareSnapshotPreBarrier(2);
+      assertEquals(1, harness.extractOutputValues().size());
+    }
+  }
+
+  private static final class ForwardingProducer extends FlinkStreamOperator<RowData>
+      implements OneInputStreamOperator<RowData, RowData> {
+    @Override
+    public void processElement(StreamRecord<RowData> record) {
+      output.collect(record);
     }
   }
 

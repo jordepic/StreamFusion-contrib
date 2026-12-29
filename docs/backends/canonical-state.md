@@ -174,8 +174,9 @@ implementations on the existing nodes. Native Paimon and MaxCompute readers and 
 restore the released connector state and use the original coordinator protocols. Existing operators
 perform the row and Arrow conversions and split Arrow batches across the stock routes. Fused
 boundaries give Flink consumers owned rows, including when a writer buffers input until a
-checkpoint. Stock operators in mixed plans retain their key
-selectors, state serializers and task boundaries. EXPLAIN lists the installed native operators
+checkpoint. A native operator drains its fused output adapters before Flink forwards the checkpoint
+barrier, so a downstream stateful operator receives all updates covered by the checkpoint.
+Stock operators in mixed plans retain their key selectors, state serializers and task boundaries. EXPLAIN lists the installed native operators
 and reports why an operator or job runs on Flink. Paimon and MaxCompute report connector
 admission reasons when the captured reader or writer stays on Flink.
 When byte-backed strings require the Flink sink upsert materializer, EXPLAIN identifies the
@@ -202,7 +203,9 @@ partial expiration. Fast Top-1 restores the released winner for single or compou
 orders, with or without TTL. Wider append, update-fast and retracting ranks import released
 floating-point state and use Flink's comparison and tie-group ordering in the native operator.
 Append and retract preserve the individual sort keys of RocksDB row lists. Update-fast
-preserves the stored positions within each sort group.
+preserves the stored positions within each sort group. The ROW-key update-fast continuation
+checks the committed changelog after both full and incremental stock checkpoints and a second
+restore.
 Window Top-N imports the original serialized sort keys and the ordered lists under those keys
 when its ordering includes a floating-point column. Native firing preserves Flink's list
 replacement rules for comparator ties involving signed zero or NaN.
@@ -220,9 +223,10 @@ for full checkpoints. In particular, the Flink 1.18 continuation coverage exerci
 with each of the six join kinds and three input uniqueness layouts, event-time and processing-time
 interval joins, event-time temporal joins, and window semi and anti joins. It exercises append,
 update-fast and retracting rank, First-N, fixed and session windows, window rank and deduplication,
-and materialization with and without an input upsert key. It also checks checkpointed joins and
-aggregates downstream of connector sources, including a bounded Paimon source combined with a
-continuous source through `UNION ALL`.
+and materialization with and without an input upsert key. It also checks append and retract rank
+with nested payloads, floating-point accumulators in fixed and session windows, and checkpointed
+joins and aggregates downstream of connector sources. The connector coverage includes a bounded
+Paimon source combined with a continuous source through `UNION ALL`.
 Full and incremental checkpoints also exercise grouped COUNT over binary and nested payloads
 in eager, one-phase mini-batch and two-phase mini-batch plans. OVER COUNT covers both ROWS
 and RANGE with processing time and event time, through ordinary SQL and compiled plans.

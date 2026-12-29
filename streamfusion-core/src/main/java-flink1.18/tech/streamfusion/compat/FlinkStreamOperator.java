@@ -74,6 +74,12 @@ public abstract class FlinkStreamOperator<OUT> extends AbstractStreamOperator<OU
   }
 
   @Override
+  public void prepareSnapshotPreBarrier(long checkpointId) throws Exception {
+    super.prepareSnapshotPreBarrier(checkpointId);
+    if (handoffOutput != null) HandoffOutput.checkpoint(handoffOutput, checkpointId);
+  }
+
+  @Override
   public void finish() throws Exception {
     super.finish();
     if (handoffOutput != null) HandoffOutput.finish(handoffOutput);
