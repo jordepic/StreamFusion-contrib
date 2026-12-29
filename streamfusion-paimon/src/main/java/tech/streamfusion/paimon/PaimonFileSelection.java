@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -11,6 +12,7 @@ import java.util.function.Function;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.KeyValueFileReaderFactory;
 import org.apache.paimon.mergetree.SortedRun;
 import org.apache.paimon.operation.MergeFileSplitRead;
@@ -33,6 +35,7 @@ import org.apache.paimon.table.system.AuditLogTable;
 import org.apache.paimon.table.system.BinlogTable;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FormatReaderMapping;
+import org.apache.paimon.utils.RoaringBitmap32;
 
 /** Uses the released file reader's metadata selection before native payload decoding. */
 final class PaimonFileSelection {
@@ -49,6 +52,21 @@ final class PaimonFileSelection {
   static final class Selection {
     final List<long[]> ranges = new ArrayList<>();
     int orcBatchRows;
+  }
+
+  static final class MetadataRead implements AutoCloseable {
+    final FileRecordReader<?> rows;
+    final RoaringBitmap32 index;
+
+    MetadataRead(FileRecordReader<?> rows, RoaringBitmap32 index) {
+      this.rows = rows;
+      this.index = index;
+    }
+
+    @Override
+    public void close() throws IOException {
+      if (rows != null) rows.close();
+    }
   }
 
   static PaimonFileSelection unfiltered(FileStoreTable table, RowType projection) {
@@ -205,8 +223,8 @@ final class PaimonFileSelection {
         .allMatch(
             file ->
                 supportedFormat(file.fileFormat())
-                    && file.embeddedIndex() == null
-                    && file.extraFiles().isEmpty());
+                    && file.extraFiles().stream()
+                        .allMatch(name -> name.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX)));
   }
 
   private Selection collectRanges(
@@ -275,14 +293,50 @@ final class PaimonFileSelection {
       boolean hasDeletes,
       Selection selection)
       throws IOException {
-    try (var rows =
+    try (var fileRead =
         PaimonVersion.metadataReader(table, split, file, projection, filters, mapping)) {
-      return file.fileFormat().equals("orc")
-          ? appendOrcRanges(rows, file.rowCount(), fileOffset, hasDeletes, selection)
-          : appendParquetRanges(rows, file.rowCount(), fileOffset, selection.ranges);
+      if (fileRead.rows == null) return true;
+      var selected = fileRead.index == null ? selection : new Selection();
+      boolean valid =
+          file.fileFormat().equals("orc")
+              ? appendOrcRanges(
+                  fileRead.rows,
+                  file.rowCount(),
+                  fileOffset,
+                  hasDeletes || fileRead.index != null,
+                  selected)
+              : appendParquetRanges(fileRead.rows, file.rowCount(), fileOffset, selected.ranges);
+      if (valid && fileRead.index != null) {
+        selection.orcBatchRows = Math.max(selection.orcBatchRows, selected.orcBatchRows);
+        appendIndexRanges(fileRead.index, fileOffset, selected.ranges, selection.ranges);
+      }
+      return valid;
     } catch (ReflectiveOperationException incompatible) {
       return false;
     }
+  }
+
+  private static void appendIndexRanges(
+      RoaringBitmap32 index, long offset, List<long[]> groups, List<long[]> selected) {
+    // The released raw reader intersects physical index hits with its format selection.
+    var positions = index.iterator();
+    long next = nextIndexPosition(positions, offset);
+    for (var group : groups) {
+      while (next < group[0]) next = nextIndexPosition(positions, offset);
+      while (next <= group[1]) {
+        long first = next;
+        long last;
+        do {
+          last = next;
+          next = nextIndexPosition(positions, offset);
+        } while (next == last + 1 && next <= group[1]);
+        selected.add(new long[] {first, last});
+      }
+    }
+  }
+
+  private static long nextIndexPosition(Iterator<Integer> positions, long offset) {
+    return positions.hasNext() ? offset + Integer.toUnsignedLong(positions.next()) : Long.MAX_VALUE;
   }
 
   private static boolean appendParquetRanges(

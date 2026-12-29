@@ -14,6 +14,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fileindex.FileIndexResult;
+import org.apache.paimon.fileindex.bitmap.BitmapIndexResult;
 import org.apache.paimon.flink.sink.StoreCompactOperator;
 import org.apache.paimon.flink.sink.StoreSinkWrite;
 import org.apache.paimon.flink.sink.StoreSinkWriteState;
@@ -25,6 +26,7 @@ import org.apache.paimon.format.SimpleColStats;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
+import org.apache.paimon.io.FileIndexEvaluator;
 import org.apache.paimon.io.RollingFileWriter;
 import org.apache.paimon.io.RowDataRollingFileWriter;
 import org.apache.paimon.io.SingleFileWriter;
@@ -36,7 +38,6 @@ import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.AppendOnlyFileStoreWrite;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
-import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.shade.org.apache.orc.StripeInformation;
 import org.apache.paimon.shade.org.apache.orc.impl.OrcIndex;
@@ -57,7 +58,7 @@ import org.apache.paimon.utils.StatsCollectorFactories;
 
 /** Released API differences used by the shared columnar reader and writer. */
 final class PaimonVersion {
-  static FileRecordReader<InternalRow> metadataReader(
+  static PaimonFileSelection.MetadataRead metadataReader(
       FileStoreTable table,
       DataSplit split,
       DataFileMeta file,
@@ -69,7 +70,8 @@ final class PaimonVersion {
     var schema = table.schema();
     var fileSchema =
         file.schemaId() == schema.id() ? schema : table.schemaManager().schema(file.schemaId());
-    if (builder == null) {
+    boolean rawRead = builder == null;
+    if (rawRead) {
       var options = table.coreOptions().toConfiguration();
       options.set(CoreOptions.READ_BATCH_SIZE, 1);
       builder =
@@ -80,9 +82,26 @@ final class PaimonVersion {
               filters);
     }
     var mapping = builder.build(file.fileFormat(), schema, fileSchema);
-    return mapping
-        .getReaderFactory()
-        .createReader(new FormatReaderContext(table.fileIO(), path, file.fileSize()));
+    FileIndexResult index = FileIndexResult.REMAIN;
+    if (rawRead && table.coreOptions().fileIndexReadEnabled()) {
+      index =
+          FileIndexEvaluator.evaluate(
+              table.fileIO(),
+              mapping.getDataSchema(),
+              mapping.getDataFilters(),
+              table
+                  .store()
+                  .pathFactory()
+                  .createDataFilePathFactory(split.partition(), split.bucket()),
+              file);
+    }
+    if (!index.remain()) return new PaimonFileSelection.MetadataRead(null, null);
+    var bitmap = index instanceof BitmapIndexResult ? ((BitmapIndexResult) index).get() : null;
+    var rows =
+        mapping
+            .getReaderFactory()
+            .createReader(new FormatReaderContext(table.fileIO(), path, file.fileSize(), index));
+    return new PaimonFileSelection.MetadataRead(rows, bitmap);
   }
 
   static StoreSinkWrite checkpointKeyValueWrite(

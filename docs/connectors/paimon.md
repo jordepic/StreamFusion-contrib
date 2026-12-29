@@ -2211,8 +2211,10 @@ stripe to advance to the next position range. StreamFusion sizes the native deco
 batch for that run and emits Arrow slices at the configured source batch size.
 ORC splits outside the native read memory budget use the released decoder.
 
-Scans with incompatible schema changes, file indexes, other formats, or ORC row-level
-filters use the released decoder. Primary-key merges that order updates by snapshot
+For raw file scans with pushed predicates, StreamFusion also applies the released Paimon file
+index decision and intersects any per-file bitmap hits with the selected physical rows.
+Scans with incompatible schema changes, other formats, or unsupported ORC row-level filters
+use the released decoder. Primary-key merges that order updates by snapshot
 sequence also use the released decoder. Partition-only predicates select whole splits.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
