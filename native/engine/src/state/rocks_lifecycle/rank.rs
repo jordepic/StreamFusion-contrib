@@ -205,6 +205,7 @@ pub(crate) fn create_update_fast_top_n_ranker(
 
 pub(crate) struct WindowRankOptions {
     pub(crate) sort: Vec<SortColumn>,
+    pub(crate) stock_sort: Vec<i32>,
     pub(crate) window_start_col: i32,
     pub(crate) window_end_col: i32,
     pub(crate) partition_columns: Vec<usize>,
@@ -222,6 +223,7 @@ pub(crate) fn create_window_ranker(
 ) -> Result<WindowRanker, DataFusionError> {
     let WindowRankOptions {
         sort,
+        stock_sort,
         window_start_col,
         window_end_col,
         partition_columns,
@@ -249,6 +251,7 @@ pub(crate) fn create_window_ranker(
             limit,
             output_rank_number,
         )
+        .with_stock_sort(stock_sort)
         .with_key_timestamp_precisions(key_timestamp_precisions)
         .with_store(store, schema)
         .with_memory_budget(memory_budget_bytes)

@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.RowType;
@@ -18,6 +19,96 @@ import tech.streamfusion.state.AlignedCheckpointEvidence;
 
 class AlignedCheckpointRetainedStateTest {
   @TempDir Path directory;
+
+  @ParameterizedTest
+  @CsvSource({
+    "FLOAT,false,-0.0,-0.0,handoff",
+    "DOUBLE,true,NaN,0.0,handoff",
+    "FLOAT,false,-0.0,-0.0,native",
+    "DOUBLE,true,NaN,0.0,native",
+    "DOUBLE,true,NaN,0.0,canonical"
+  })
+  @Timeout(value = 4, unit = TimeUnit.MINUTES)
+  void windowRankRestoresComparatorEqualSortKeys(
+      String type, boolean incremental, String tiedScore, String resumedScore, String route)
+      throws Exception {
+    boolean handoff = route.equals("handoff");
+    boolean canonical = route.equals("canonical");
+    var rank = new CanonicalWindowRankJobTest();
+    rank.directory = directory;
+    var baseline = rank.prepare("baseline", "continue", false);
+    var switched = rank.prepare("switched", "continue", false);
+    for (var root : List.of(baseline, switched)) {
+      Files.writeString(
+          root.resolve("input-columns.sql"),
+          "k BIGINT,score "
+              + type
+              + ",t BIGINT,rt TIMESTAMP(3),WATERMARK FOR rt AS SOURCE_WATERMARK()");
+      Files.writeString(
+          root.resolve("query.sql"),
+          "INSERT INTO output_table SELECT k,t,rn FROM (SELECT k,t,ROW_NUMBER() OVER"
+              + " (PARTITION BY window_start,window_end,k ORDER BY score ASC NULLS LAST)"
+              + " AS rn FROM TABLE(TUMBLE(TABLE input_table,DESCRIPTOR(rt),INTERVAL '3' SECOND)))"
+              + " WHERE rn<=3");
+      Files.write(
+          root.resolve("input.csv"),
+          List.of(
+              "INSERT,1,0.0,101,1000",
+              "INSERT,1," + tiedScore + ",102,1001",
+              "INSERT,1,2.0,103,1002",
+              "INSERT,2,1.0,201,1003",
+              "INSERT,1," + resumedScore + ",104,1004",
+              "INSERT,1,-2.0,105,1005",
+              "INSERT,1,1.0,106,1006",
+              "INSERT,2,null,202,1007",
+              "WATERMARK,2999",
+              "INSERT,1,4.0,107,3100",
+              "INSERT,1,3.0,108,3200",
+              "WATERMARK,5999"));
+    }
+    Files.createFile(baseline.resolve("prefix-native-checkpoint"));
+    Files.createFile(baseline.resolve("middle-native-checkpoint"));
+    Files.writeString(
+        baseline.resolve("stock-checkpoint-incremental"), Boolean.toString(incremental));
+    if (handoff) {
+      CanonicalJobRunner.configureStockCheckpoint(switched, incremental);
+    } else {
+      Files.createFile(switched.resolve("prefix-native-checkpoint"));
+      if (!canonical) Files.createFile(switched.resolve("middle-native-checkpoint"));
+    }
+    var runner = new CanonicalJobRunner(directory);
+    var fixture = runner.fixtureJar();
+    for (var root : List.of(baseline, switched)) {
+      boolean nativeRun = root.equals(switched);
+      runner.run(fixture, nativeRun && !handoff, root, 4, "none", "prefix", 3, "rocksdb");
+      runner.run(fixture, nativeRun, root, 8, "prefix", "middle", 3, "rocksdb");
+      runner.run(
+          fixture,
+          nativeRun && !canonical,
+          root,
+          Integer.MAX_VALUE,
+          "middle",
+          "suffix",
+          3,
+          "rocksdb");
+    }
+    if (handoff) runner.verifyHandoffFiles(switched, false);
+    var output = RowType.of(new BigIntType(), new BigIntType(), new BigIntType());
+    var expected = CanonicalFixtureFactory.committedRows(baseline.resolve("committed"), output);
+    assertEquals(
+        tiedScore.equals("NaN")
+            ? List.of("+I|1|101|2", "+I|1|102|3", "+I|1|105|1")
+            : List.of("+I|1|104|2", "+I|1|105|1", "+I|1|106|3"),
+        expected.stream()
+            .filter(row -> row.startsWith("+I|1|10") && !row.matches(".*\\|10[78]\\|.*"))
+            .sorted()
+            .collect(java.util.stream.Collectors.toList()));
+    assertEquals(
+        expected.stream().sorted().collect(java.util.stream.Collectors.toList()),
+        CanonicalFixtureFactory.committedRows(switched.resolve("committed"), output).stream()
+            .sorted()
+            .collect(java.util.stream.Collectors.toList()));
+  }
 
   @ParameterizedTest
   @CsvSource({"append,FLOAT,false", "update,DOUBLE,true", "retract,FLOAT,true"})

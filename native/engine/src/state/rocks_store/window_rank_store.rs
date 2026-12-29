@@ -20,6 +20,7 @@ use std::sync::Arc;
 /// to complete the group identity.
 const KEY_PREFIX_LEN: usize = 20;
 const WINDOW_END_SIGN_FLIP: u64 = 1 << 63;
+const SORT_KEYS_PRESENT: u32 = 1 << 31;
 
 /// The window-rank watermark, persisted at checkpoint under a reserved key whose leading bytes can
 /// never be a subtask's key group (the snapshot-timer key's convention).
@@ -46,6 +47,8 @@ pub(crate) struct StoredRankGroup {
 /// `[n_rows: u32 LE]` then one length-framed arrow-row per buffered row, in rank order. The ranker
 /// hydrates the groups a bundle touches through batched point reads, writes the touched groups
 /// back at the bundle boundary, and a watermark firing range-scans each key group's closed prefix.
+/// When the high bit of the row count is set, each row frame also carries a length-framed
+/// Flink map sort key. Those buffers hold released sort groups in RocksDB key order.
 /// Windows close by watermark, so values carry no TTL prefix.
 pub(crate) struct RocksWindowRankStore {
     db: StateDb,
@@ -248,11 +251,26 @@ impl RocksWindowRankStore {
         let mut writes = FlinkWriteBatch::new(&self.db, self.write_batch_size);
         let mut next = 0;
         for (db_key, buffer) in &entries {
-            let mut value = (buffer.len() as u32).to_le_bytes().to_vec();
-            for _ in 0..buffer.len() {
+            let tagged = buffer.iter().any(|row| row.len() > self.row_types.len());
+            let mut count = u32::try_from(buffer.len())
+                .ok()
+                .filter(|count| *count < SORT_KEYS_PRESENT)
+                .ok_or_else(invalid_rank_value)?;
+            if tagged {
+                count |= SORT_KEYS_PRESENT;
+            }
+            let mut value = count.to_le_bytes().to_vec();
+            for row in buffer {
                 let bytes = rows.row(next).data();
-                value.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                value.extend_from_slice(bytes);
+                write_frame(&mut value, bytes)?;
+                if tagged {
+                    let key = match row.get(self.row_types.len()) {
+                        Some(ScalarValue::Binary(key)) => key.as_deref().unwrap_or(&[]),
+                        None => &[],
+                        _ => return Err(invalid_rank_value()),
+                    };
+                    write_frame(&mut value, key)?;
+                }
                 next += 1;
             }
             writes.put(db_key, value)?;
@@ -390,23 +408,31 @@ impl RocksWindowRankStore {
     /// preserving each buffer's stored (rank) order.
     fn decode_buffers(&self, values: &[&[u8]]) -> Result<Vec<Vec<JoinRow>>, DataFusionError> {
         let mut counts = Vec::with_capacity(values.len());
-        let mut row_slices: Vec<&[u8]> = Vec::new();
+        let mut frames = Vec::new();
         for value in values {
-            let mut cursor = *value;
-            let count = read_u32(&mut cursor);
-            counts.push(count);
-            for _ in 0..count {
-                let len = read_u32(&mut cursor);
-                let (row, rest) = cursor.split_at(len);
-                row_slices.push(row);
-                cursor = rest;
+            let mut buffer = RankValue::open(value)?;
+            counts.push(buffer.count);
+            for _ in 0..buffer.count {
+                frames.push(buffer.row()?);
             }
+            buffer.finish()?;
         }
-        let mut decoded = self.decode_rows(&row_slices)?.into_iter();
+        let mut decoded = self.decode_frames(&frames)?.into_iter();
         Ok(counts
             .into_iter()
             .map(|count| decoded.by_ref().take(count).collect())
             .collect())
+    }
+
+    fn decode_frames(&self, frames: &[RankFrame<'_>]) -> Result<Vec<JoinRow>, DataFusionError> {
+        let payloads = frames.iter().map(|frame| frame.payload).collect::<Vec<_>>();
+        let mut rows = self.decode_rows(&payloads)?;
+        for (row, frame) in rows.iter_mut().zip(frames) {
+            if let Some(key) = frame.sort_key {
+                row.push(ScalarValue::Binary(Some(key.to_vec())));
+            }
+        }
+        Ok(rows)
     }
 
     fn decode_rows(&self, rows: &[&[u8]]) -> Result<Vec<JoinRow>, DataFusionError> {
@@ -444,19 +470,8 @@ impl RocksWindowRankStore {
         chunk_rows: usize,
         mut accept: impl FnMut(Vec<JoinRow>) -> Result<(), DataFusionError>,
     ) -> Result<(), DataFusionError> {
-        fn invalid() -> DataFusionError {
-            DataFusionError::Execution("invalid persisted window-rank buffer".into())
-        }
-        fn count(cursor: &mut &[u8]) -> Result<usize, DataFusionError> {
-            if cursor.len() < 4 {
-                return Err(invalid());
-            }
-            let value = u32::from_le_bytes(cursor[..4].try_into().unwrap()) as usize;
-            *cursor = &cursor[4..];
-            Ok(value)
-        }
         if chunk_rows == 0 {
-            return Err(invalid());
+            return Err(invalid_rank_value());
         }
         let db = self.db.read_snapshot();
         let mut reader = db.raw_iterator();
@@ -470,21 +485,18 @@ impl RocksWindowRankStore {
                 continue;
             }
             let value = reader.value().unwrap();
-            if key.len() < KEY_PREFIX_LEN || value.len() < 4 {
-                return Err(invalid());
+            if key.len() < KEY_PREFIX_LEN {
+                return Err(invalid_rank_value());
             }
-            let mut cursor = value;
-            let length = count(&mut cursor)?;
+            let mut buffer = RankValue::open(value)?;
             let mut rows = Vec::new();
             let mut bytes = 0usize;
-            for _ in 0..length {
+            for _ in 0..buffer.count {
                 super::database::check_cancelled()?;
-                let length = count(&mut cursor)?;
-                if length == 0 || length > cursor.len() {
-                    return Err(invalid());
-                }
+                let frame = buffer.row()?;
+                let length = frame.payload.len() + frame.sort_key.map_or(0, <[u8]>::len);
                 if !rows.is_empty() && bytes.saturating_add(length) > 4 * 1024 * 1024 {
-                    accept(self.decode_rows(&rows)?)?;
+                    accept(self.decode_frames(&rows)?)?;
                     rows.clear();
                     bytes = 0;
                 }
@@ -498,7 +510,9 @@ impl RocksWindowRankStore {
                         bytes
                             .saturating_add(length)
                             .saturating_mul(4)
-                            .saturating_add(capacity.saturating_mul(std::mem::size_of::<&[u8]>()))
+                            .saturating_add(
+                                capacity.saturating_mul(std::mem::size_of::<RankFrame>()),
+                            )
                             .saturating_add((rows.len() + 1).saturating_mul(
                                 self.row_types.len() * 2 * std::mem::size_of::<ScalarValue>(),
                             )),
@@ -508,20 +522,17 @@ impl RocksWindowRankStore {
                     rows.try_reserve_exact(capacity - rows.len())
                         .map_err(|error| DataFusionError::ResourcesExhausted(error.to_string()))?;
                 }
-                rows.push(&cursor[..length]);
+                rows.push(frame);
                 bytes = bytes.saturating_add(length);
-                cursor = &cursor[length..];
                 if rows.len() == chunk_rows || bytes >= 4 * 1024 * 1024 {
-                    accept(self.decode_rows(&rows)?)?;
+                    accept(self.decode_frames(&rows)?)?;
                     rows.clear();
                     bytes = 0;
                 }
             }
-            if !cursor.is_empty() {
-                return Err(invalid());
-            }
+            buffer.finish()?;
             if !rows.is_empty() {
-                accept(self.decode_rows(&rows)?)?;
+                accept(self.decode_frames(&rows)?)?;
             }
             if let Some(work) = &mut work {
                 work.resize(0);
@@ -553,10 +564,74 @@ impl RocksWindowRankStore {
     }
 }
 
-fn read_u32(cursor: &mut &[u8]) -> usize {
-    let (head, rest) = cursor.split_at(4);
-    *cursor = rest;
-    u32::from_le_bytes(head.try_into().expect("u32 field")) as usize
+fn invalid_rank_value() -> DataFusionError {
+    DataFusionError::Execution("invalid persisted window-rank buffer".into())
+}
+
+fn write_frame(target: &mut Vec<u8>, bytes: &[u8]) -> Result<(), DataFusionError> {
+    let length = u32::try_from(bytes.len()).map_err(|_| invalid_rank_value())?;
+    target.extend_from_slice(&length.to_le_bytes());
+    target.extend_from_slice(bytes);
+    Ok(())
+}
+
+struct RankValue<'a> {
+    cursor: &'a [u8],
+    count: usize,
+    tagged: bool,
+}
+
+struct RankFrame<'a> {
+    payload: &'a [u8],
+    sort_key: Option<&'a [u8]>,
+}
+
+impl<'a> RankValue<'a> {
+    fn open(mut cursor: &'a [u8]) -> Result<Self, DataFusionError> {
+        let size = Self::length(&mut cursor)?;
+        Ok(Self {
+            cursor,
+            count: (size & !SORT_KEYS_PRESENT) as usize,
+            tagged: (size & SORT_KEYS_PRESENT) != 0,
+        })
+    }
+
+    fn length(cursor: &mut &[u8]) -> Result<u32, DataFusionError> {
+        let (head, rest) = cursor.split_at_checked(4).ok_or_else(invalid_rank_value)?;
+        *cursor = rest;
+        Ok(u32::from_le_bytes(head.try_into().unwrap()))
+    }
+
+    fn frame(&mut self) -> Result<&'a [u8], DataFusionError> {
+        let size = Self::length(&mut self.cursor)? as usize;
+        let (bytes, rest) = self
+            .cursor
+            .split_at_checked(size)
+            .ok_or_else(invalid_rank_value)?;
+        self.cursor = rest;
+        Ok(bytes)
+    }
+
+    fn row(&mut self) -> Result<RankFrame<'a>, DataFusionError> {
+        let payload = self.frame()?;
+        if payload.is_empty() {
+            return Err(invalid_rank_value());
+        }
+        let sort_key = if self.tagged {
+            let key = self.frame()?;
+            (!key.is_empty()).then_some(key)
+        } else {
+            None
+        };
+        Ok(RankFrame { payload, sort_key })
+    }
+
+    fn finish(self) -> Result<(), DataFusionError> {
+        if !self.cursor.is_empty() {
+            return Err(invalid_rank_value());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

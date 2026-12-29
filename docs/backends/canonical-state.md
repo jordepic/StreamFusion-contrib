@@ -200,6 +200,9 @@ orders, with or without TTL. Wider append, update-fast and retracting ranks impo
 floating-point state and use Flink's comparison and tie-group ordering in the native operator.
 Append and retract preserve the individual sort keys of RocksDB row lists. Update-fast
 preserves the stored positions within each sort group.
+Window Top-N imports the original serialized sort keys and the ordered lists under those keys
+when its ordering includes a floating-point column. Native firing preserves Flink's list
+replacement rules for comparator ties involving signed zero or NaN.
 The path rejects in-flight channel state and unaligned checkpointing. StreamFusion writes its own
 regular checkpoints after the handoff.
 

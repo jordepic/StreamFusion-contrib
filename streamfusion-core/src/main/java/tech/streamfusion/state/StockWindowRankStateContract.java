@@ -1,6 +1,7 @@
 package tech.streamfusion.state;
 
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -14,16 +15,23 @@ import org.apache.flink.api.common.state.ValueStateDescriptor;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.api.common.typeutils.base.ListSerializer;
 import org.apache.flink.api.common.typeutils.base.LongSerializer;
+import org.apache.flink.core.memory.MemorySegmentFactory;
 import org.apache.flink.runtime.state.CheckpointableKeyedStateBackend;
 import org.apache.flink.runtime.state.KeyGroupedInternalPriorityQueue;
 import org.apache.flink.streaming.api.operators.TimerHeapInternalTimer;
 import org.apache.flink.streaming.api.operators.TimerSerializer;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.binary.BinaryRowData;
+import org.apache.flink.table.data.binary.BinarySegmentUtils;
+import org.apache.flink.table.data.utils.JoinedRowData;
+import org.apache.flink.table.runtime.generated.GeneratedRecordComparator;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.runtime.util.TimeWindowUtil;
 import org.apache.flink.table.types.logical.BigIntType;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.VarBinaryType;
 import org.apache.flink.types.RowKind;
 import tech.streamfusion.Native;
 import tech.streamfusion.arrow.ArrowConversion;
@@ -52,6 +60,8 @@ public final class StockWindowRankStateContract implements StockStateContract {
   private final ZoneId zone;
   private final StockWindowRankStateContract.WindowStart windowStart;
   private final boolean deduplicate;
+  private final RowType bridgeType;
+  private GeneratedRecordComparator sortComparator;
   private transient StockWindowWatermark watermark;
   private transient CheckpointableKeyedStateBackend<RowData> timerBackend;
   private transient KeyGroupedInternalPriorityQueue<TimerHeapInternalTimer<RowData, Long>> events;
@@ -135,6 +145,17 @@ public final class StockWindowRankStateContract implements StockStateContract {
     this.zone = ZoneId.of(zone);
     this.windowStart = Objects.requireNonNull(windowStart);
     this.deduplicate = deduplicate;
+    if (!deduplicate
+        && sortType.getChildren().stream()
+            .anyMatch(type -> type.is(LogicalTypeRoot.FLOAT) || type.is(LogicalTypeRoot.DOUBLE))) {
+      var fields = new ArrayList<>(rowType.getFields());
+      String name = "__window_rank_sort_key";
+      while (rowType.getFieldNames().contains(name)) name = "$" + name;
+      fields.add(new RowType.RowField(name, new VarBinaryType(VarBinaryType.MAX_LENGTH)));
+      bridgeType = new RowType(fields);
+    } else {
+      bridgeType = rowType;
+    }
     if (keyColumns.length != keyType.getFieldCount()
         || (!deduplicate && sortColumns.length != sortType.getFieldCount())
         || startColumn < 0
@@ -142,6 +163,35 @@ public final class StockWindowRankStateContract implements StockStateContract {
         || startColumn >= rowType.getFieldCount()
         || endColumn >= rowType.getFieldCount())
       throw new IllegalArgumentException("Invalid stock window-rank layout");
+  }
+
+  public StockWindowRankStateContract withSortComparator(GeneratedRecordComparator comparator) {
+    if (preservesSortKeys()) sortComparator = Objects.requireNonNull(comparator);
+    return this;
+  }
+
+  private boolean preservesSortKeys() {
+    return bridgeType.getFieldCount() > rowType.getFieldCount();
+  }
+
+  private BinaryRowData storedSortKey(RowData row, StockKeyProjection projection) {
+    int extra = rowType.getFieldCount();
+    if (!preservesSortKeys() || row.isNullAt(extra)) {
+      return projection.project(project(row, sortColumns));
+    }
+    var bytes = row.getBinary(extra);
+    var sort = new BinaryRowData(sortType.getFieldCount());
+    sort.pointTo(MemorySegmentFactory.wrap(bytes), 0, bytes.length);
+    return sort;
+  }
+
+  private RowData payload(RowData row) {
+    if (!preservesSortKeys()) return row;
+    var value = new GenericRowData(row.getRowKind(), rowType.getFieldCount());
+    for (int i = 0; i < rowType.getFieldCount(); i++) {
+      value.setField(i, RowData.createFieldGetter(rowType.getTypeAt(i), i).getFieldOrNull(row));
+    }
+    return value;
   }
 
   private String stateName() {
@@ -291,7 +341,7 @@ public final class StockWindowRankStateContract implements StockStateContract {
                 var root =
                     Data.importVectorSchemaRoot(
                         NativeAllocator.SHARED, array, schema, NativeAllocator.DICTIONARIES)) {
-              var reader = ArrowConversion.createArrowReader(root, rowType);
+              var reader = ArrowConversion.createArrowReader(root, bridgeType);
               for (int i = 0; i < root.getRowCount(); i++) {
                 var row = reader.read(i);
                 long end = millis(row, endColumn);
@@ -306,8 +356,8 @@ public final class StockWindowRankStateContract implements StockStateContract {
                         "Multiple retained rows for stock window deduplication");
                   state.update(rows.copy(row));
                 } else {
-                  var sort = sortProjection.project(project(row, sortColumns));
-                  staged.append(GenericRowData.of(key, end), sort, row);
+                  var sort = storedSortKey(row, sortProjection);
+                  staged.append(GenericRowData.of(key, end), sort, payload(row));
                 }
                 events.add(new TimerHeapInternalTimer<>(deadline(end), key, end));
               }
@@ -345,6 +395,11 @@ public final class StockWindowRankStateContract implements StockStateContract {
     var keyProjection = new StockKeyProjection(keyType);
     var sortProjection = deduplicate ? null : new StockKeyProjection(sortType);
     var sortRows = deduplicate ? null : new RowDataSerializer(sortType);
+    var comparator =
+        preservesSortKeys()
+            ? Objects.requireNonNull(sortComparator, "Released window rank comparator")
+                .newInstance(Thread.currentThread().getContextClassLoader())
+            : null;
     try (var inventory = new StockStateSpool(keyRows)) {
       long scheduled = 0, observed = 0;
       try (var iterator = StockTimerSnapshot.<RowData, Long>iterator(backend, EVENTS)) {
@@ -392,13 +447,18 @@ public final class StockWindowRankStateContract implements StockStateContract {
                 throw new IllegalStateException("Stock window-rank state has no matching timer");
               if (StockMapListSnapshot.size(encoded) <= 0)
                 throw new IllegalStateException("Empty stock window-rank list");
+              var representative = sortRows.toBinaryRow(sort);
+              boolean first = true;
               for (var row : StockMapListSnapshot.decode(encoded, new RowDataSerializer(rowType))) {
                 validate(row, end);
+                var projected = sortProjection.project(project(row, sortColumns));
                 if (!key.equals(keyProjection.project(project(row, keyColumns)))
-                    || !sortRows
-                        .toBinaryRow(sort)
-                        .equals(sortProjection.project(project(row, sortColumns))))
+                    || (!representative.equals(projected)
+                        && (first
+                            || comparator == null
+                            || comparator.compare(sort, projected) != 0)))
                   throw new IllegalStateException("Stock window-rank row disagrees with its key");
+                first = false;
               }
               inventory.add(3, key, end);
             });
@@ -414,7 +474,11 @@ public final class StockWindowRankStateContract implements StockStateContract {
         }
       }
     }
-    var batch = new StockRowBatch(rowType, (rows, a, s) -> importBatch(rows, handle, a, s));
+    var batch =
+        new StockRowBatch(
+            bridgeType,
+            (array, schema) ->
+                Native.importWindowRankerCanonical(handle, array, schema, preservesSortKeys()));
     if (deduplicate) {
       try (var entries = backend.<Long>getKeysAndNamespaces(stateName())) {
         var iterator = entries.iterator();
@@ -433,15 +497,20 @@ public final class StockWindowRankStateContract implements StockStateContract {
           sortKeys,
           new RowDataSerializer(rowType),
           (owner, end, sort, encoded) -> {
+            byte[] rawKey = null;
+            if (preservesSortKeys()) {
+              var key = sortRows.toBinaryRow(sort);
+              rawKey =
+                  BinarySegmentUtils.copyToBytes(
+                      key.getSegments(), key.getOffset(), key.getSizeInBytes());
+            }
             for (var row : StockMapListSnapshot.decode(encoded, new RowDataSerializer(rowType)))
-              batch.append(row);
+              batch.append(
+                  rawKey == null ? row : new JoinedRowData(row, GenericRowData.of(rawKey)));
           });
     }
     batch.flush();
     clear(backend);
   }
 
-  private void importBatch(List<RowData> rows, long handle, long array, long schema) {
-    Native.importWindowRankerCanonical(handle, array, schema);
-  }
 }

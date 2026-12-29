@@ -1978,17 +1978,20 @@ final class StockCompiledPlanLowering {
                 zone,
                 assigner::start)
             : new tech.streamfusion.state.StockWindowRankStateContract(
-                keySerializer,
-                selectors.getProducedType().toRowType(),
-                sortSerializer,
-                sortSelector.getProducedType().toRowType(),
-                inputType,
-                partitions,
-                sortColumns,
-                attached.getWindowStart(),
-                attached.getWindowEnd(),
-                zone,
-                assigner::start);
+                    keySerializer,
+                    selectors.getProducedType().toRowType(),
+                    sortSerializer,
+                    sortSelector.getProducedType().toRowType(),
+                    inputType,
+                    partitions,
+                    sortColumns,
+                    attached.getWindowStart(),
+                    attached.getWindowEnd(),
+                    zone,
+                    assigner::start)
+                .withSortComparator(
+                    (org.apache.flink.table.runtime.generated.GeneratedRecordComparator)
+                        releasedField(processor, "generatedSortKeyComparator"));
     var exchange =
         (NativeColumnarExchangeExecNode)
             canonicalJoinInput(input, config, inputType, partitions, false);

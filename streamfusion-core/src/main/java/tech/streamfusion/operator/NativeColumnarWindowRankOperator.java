@@ -1,5 +1,7 @@
 package tech.streamfusion.operator;
 
+import java.util.Arrays;
+import java.util.stream.IntStream;
 import org.apache.arrow.c.ArrowArray;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
@@ -10,7 +12,10 @@ import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
+import org.apache.flink.core.memory.ManagedMemoryUseCase;
 import tech.streamfusion.Native;
+import tech.streamfusion.planner.FlinkKeyGroupUtils;
 import tech.streamfusion.operator.window.stream.FlinkWindowMetrics;
 import tech.streamfusion.operator.window.stream.WindowTimeDomain;
 import tech.streamfusion.state.RocksDBNativeStateSupport;
@@ -49,6 +54,7 @@ public class NativeColumnarWindowRankOperator extends AbstractNativeStatefulOper
   private final boolean cumulative;
   private final RowType rowType;
   private final boolean keepLastOnTie;
+  private final int[] stockSortDescriptor;
   private transient long canonicalInputWatermark;
 
   @Override
@@ -198,6 +204,16 @@ public class NativeColumnarWindowRankOperator extends AbstractNativeStatefulOper
     this.cumulative = cumulative;
     this.rowType = rowType;
     this.keepLastOnTie = keepLastOnTie;
+    this.stockSortDescriptor =
+        usesReleasedSortGroups(rowType, sortIndices)
+            ? FlinkKeyGroupUtils.stockKeyDescriptor(rowType, sortIndices)
+            : new int[0];
+  }
+
+  public static boolean usesReleasedSortGroups(RowType rowType, int[] sortIndices) {
+    return Arrays.stream(sortIndices)
+        .mapToObj(rowType::getTypeAt)
+        .anyMatch(type -> type.is(LogicalTypeRoot.FLOAT) || type.is(LogicalTypeRoot.DOUBLE));
   }
 
   public NativeColumnarWindowRankOperator withCalendarZone(String zoneId) {
@@ -255,7 +271,8 @@ public class NativeColumnarWindowRankOperator extends AbstractNativeStatefulOper
                 rocksdb.keyGroupEnd(),
                 rocksdb.aligned(),
                 restoredPartitions,
-                restoredProcessingTimeTimerDeadline()));
+                restoredProcessingTimeTimerDeadline(),
+                stockSortDescriptor));
   }
 
   @Override
@@ -289,7 +306,8 @@ public class NativeColumnarWindowRankOperator extends AbstractNativeStatefulOper
         sortNullsFirst,
         limit,
         outputRankNumber,
-        memoryBudgetBytes());
+        memoryBudgetBytes(),
+        stockSortDescriptor);
   }
 
   @Override
@@ -304,7 +322,14 @@ public class NativeColumnarWindowRankOperator extends AbstractNativeStatefulOper
         limit,
         outputRankNumber,
         snapshots,
-        memoryBudgetBytes());
+        memoryBudgetBytes(),
+        stockSortDescriptor);
+  }
+
+  @Override
+  public void prepareSnapshotPreBarrier(long checkpointId) throws Exception {
+    if (stockSortDescriptor.length != 0) Native.prepareWindowRankerCheckpoint(handle);
+    super.prepareSnapshotPreBarrier(checkpointId);
   }
 
   @Override
@@ -343,6 +368,26 @@ public class NativeColumnarWindowRankOperator extends AbstractNativeStatefulOper
   @Override
   public void open() throws Exception {
     super.open();
+    if (stockSortDescriptor.length != 0) {
+      var environment = getContainingTask().getEnvironment();
+      var manager = environment.getMemoryManager();
+      long bytes =
+          manager.computeMemorySize(
+              getOperatorConfig()
+                  .getManagedMemoryFractionOperatorUseCaseOfSlot(
+                      ManagedMemoryUseCase.OPERATOR,
+                      environment.getTaskManagerInfo().getConfiguration(),
+                      environment.getUserCodeClassLoader().asClassLoader()));
+      if (bytes > 0) {
+        Native.configureWindowRankerPages(
+            handle,
+            FlinkKeyGroupUtils.timestampPrecisions(
+                rowType, IntStream.range(0, rowType.getFieldCount()).toArray()),
+            FlinkKeyGroupUtils.stockKeyDescriptor(rowType, partitionColumns),
+            bytes,
+            manager.getPageSize());
+      }
+    }
     flinkWindowMetrics = new FlinkWindowMetrics(getMetricGroup(), getProcessingTimeService());
     registeredTimer = Long.MIN_VALUE;
     maxOpenEnd = restoredProcessingTimeTimerDeadline();

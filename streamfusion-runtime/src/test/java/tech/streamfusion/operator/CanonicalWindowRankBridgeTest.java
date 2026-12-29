@@ -263,7 +263,16 @@ class CanonicalWindowRankBridgeTest {
   private long create(boolean persistent) {
     if (!persistent)
       return Native.createWindowRanker(
-          3, 4, new int[] {0}, new int[] {1}, new int[] {1}, new int[] {1}, 3000, true, 1 << 24);
+          3,
+          4,
+          new int[] {0},
+          new int[] {1},
+          new int[] {1},
+          new int[] {1},
+          3000,
+          true,
+          1 << 24,
+          new int[0]);
     try (var root = RowDataArrowConverter.write(List.of(), ROW, NativeAllocator.SHARED);
         var schema = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
       Data.exportSchema(
@@ -290,7 +299,8 @@ class CanonicalWindowRankBridgeTest {
           127,
           false,
           new byte[0][],
-          Long.MIN_VALUE);
+          Long.MIN_VALUE,
+          new int[0]);
     }
   }
 
@@ -300,7 +310,8 @@ class CanonicalWindowRankBridgeTest {
         var schema = ArrowSchema.allocateNew(NativeAllocator.SHARED)) {
       Data.exportVectorSchemaRoot(
           NativeAllocator.SHARED, root, NativeAllocator.DICTIONARIES, array, schema);
-      Native.importWindowRankerCanonical(handle, array.memoryAddress(), schema.memoryAddress());
+      Native.importWindowRankerCanonical(
+          handle, array.memoryAddress(), schema.memoryAddress(), false);
     }
   }
 

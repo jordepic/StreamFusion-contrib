@@ -1,9 +1,10 @@
 use crate::state::heap_checkpoint::HeapCheckpointView;
 use crate::*;
-use arrow::array::{Float32Array, Float64Array, Int32Builder, Int8Builder};
+use arrow::array::{BinaryArray, Float32Array, Float64Array, Int32Builder, Int8Builder};
 
 mod window_canonical;
 mod window_output;
+mod window_stock_order;
 
 mod append_top1;
 mod canonical;
@@ -5093,6 +5094,10 @@ pub(crate) struct WindowRanker {
     pub(crate) late_drops: u64,
     /// Bounded, sorted top-N buffer per (window_end, window_start, partition key).
     groups: HashMap<(i64, i64, GroupKey), Vec<JoinRow>>,
+    pending: HashMap<(i64, i64, GroupKey), Vec<JoinRow>>,
+    pending_deadline: i64,
+    stock_sort_descriptor: Vec<i32>,
+    stock_pages: Option<window_stock_order::WindowBufferPages>,
     schema: Option<SchemaRef>,
     pub(crate) memory: OperatorMemory,
     /// Persistent-state mode: committed (window, key) buffers live in the persistent store; the
@@ -5144,6 +5149,10 @@ impl WindowRanker {
             current_watermark: i64::MIN,
             late_drops: 0,
             groups: HashMap::default(),
+            pending: HashMap::default(),
+            pending_deadline: i64::MAX,
+            stock_sort_descriptor: Vec::new(),
+            stock_pages: None,
             schema: None,
             memory: OperatorMemory::unaccounted(),
             #[cfg(feature = "rocksdb-state")]
@@ -5155,6 +5164,11 @@ impl WindowRanker {
             #[cfg(feature = "rocksdb-state")]
             key_timestamp_precisions: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_stock_sort(mut self, descriptor: Vec<i32>) -> Self {
+        self.stock_sort_descriptor = descriptor;
+        self
     }
 
     /// Attaches the persistent (window, key) store, seeding the row schema (a firing may need to
@@ -5194,6 +5208,7 @@ impl WindowRanker {
         timer_deadline: i64,
         snapshot_dir: &str,
     ) -> Result<crate::state::RocksCheckpointManifest, DataFusionError> {
+        self.commit_stock_pending()?;
         let watermark = self.current_watermark;
         self.store
             .as_mut()
@@ -5246,7 +5261,7 @@ impl WindowRanker {
                 continue;
             }
             for batch in read_ipc_if_present(&bytes[8..]) {
-                self.push(&batch)?;
+                self.push_restored(&batch)?;
             }
         }
         self.current_watermark = watermark;
@@ -5276,8 +5291,51 @@ impl WindowRanker {
     }
 
     pub(crate) fn push(&mut self, batch: &RecordBatch) -> Result<(), DataFusionError> {
-        let arity = data_arity(batch);
-        self.schema = Some(data_schema(batch));
+        if let Some(mut pages) = self.stock_pages.take() {
+            let result = window_stock_order::push_with_pages(self, batch, &mut pages);
+            self.stock_pages = Some(pages);
+            result
+        } else {
+            self.push_window_rows(batch, false)
+        }
+    }
+
+    fn push_restored(&mut self, batch: &RecordBatch) -> Result<(), DataFusionError> {
+        let tagged = batch
+            .schema_ref()
+            .metadata()
+            .contains_key(window_stock_order::SORT_KEY_FIELD);
+        self.push_window_rows(batch, tagged)?;
+        self.commit_stock_pending()
+    }
+
+    fn push_window_rows(
+        &mut self,
+        batch: &RecordBatch,
+        tagged: bool,
+    ) -> Result<(), DataFusionError> {
+        let arity = data_arity(batch) - usize::from(tagged);
+        self.schema = Some(if tagged {
+            Arc::new(Schema::new(batch.schema_ref().fields()[..arity].to_vec()))
+        } else {
+            data_schema(batch)
+        });
+        let stock_sort = !self.stock_sort_descriptor.is_empty();
+        let deferred = stock_sort && !tagged;
+        if tagged && (!stock_sort || !self.pending.is_empty()) {
+            return Err(DataFusionError::Execution(
+                "unexpected released sort keys in window rank".into(),
+            ));
+        }
+        let mut sort_keys = deferred.then(|| {
+            let sort_indices = self
+                .sort_columns
+                .iter()
+                .map(|column| column.index)
+                .collect::<Vec<_>>();
+            BinaryRowBatchEncoder::new(batch, &sort_indices, &self.stock_sort_descriptor)
+                .projected()
+        });
         let ws = rt_to_millis(batch.column(self.window_start_col));
         let we = rt_to_millis(batch.column(self.window_end_col));
         let deadlines = self
@@ -5290,7 +5348,14 @@ impl WindowRanker {
             .map(|&i| batch.column(i))
             .collect();
         #[cfg(feature = "rocksdb-state")]
-        self.hydrate_store_groups(batch, &ws, &we, &partition_arrays, deadlines.as_ref())?;
+        self.hydrate_store_groups(
+            batch,
+            &ws,
+            &we,
+            &partition_arrays,
+            deadlines.as_ref(),
+            deferred,
+        )?;
         let data_arrays: Vec<&ArrayRef> = (0..arity).map(|i| batch.column(i)).collect();
         let timestamps = data_arrays
             .iter()
@@ -5317,7 +5382,7 @@ impl WindowRanker {
             }
             let window_start = ws.value(row);
             let key = read_key(&partition_arrays, row);
-            let full: JoinRow = data_arrays
+            let mut full: JoinRow = data_arrays
                 .iter()
                 .zip(&timestamps)
                 .map(|(array, timestamp)| match timestamp {
@@ -5327,17 +5392,41 @@ impl WindowRanker {
                     }
                 })
                 .collect();
+            if let Some(keys) = &mut sort_keys {
+                full.push(ScalarValue::Binary(Some(keys.encode(row).to_vec())));
+            } else if tagged {
+                let key = ScalarValue::try_from_array(batch.column(arity), row)?;
+                if !matches!(&key, ScalarValue::Binary(_)) {
+                    return Err(DataFusionError::Execution(
+                        "invalid released window rank sort key".into(),
+                    ));
+                }
+                if !key.is_null() {
+                    full.push(key);
+                }
+            }
             if track {
                 delta += (scalar_row_bytes(&full) + GROUP_ENTRY_OVERHEAD) as isize;
             }
             let key_bytes = if track { group_key_bytes(&key) } else { 0 };
-            let buffer = self
-                .groups
-                .entry((window_end, window_start, key))
-                .or_default();
+            let groups = if deferred {
+                self.pending_deadline = self.pending_deadline.min(
+                    deadlines
+                        .as_ref()
+                        .map_or(window_end, |values| values[&window_end]),
+                );
+                &mut self.pending
+            } else {
+                &mut self.groups
+            };
+            let buffer = groups.entry((window_end, window_start, key)).or_default();
             // An empty buffer means the (window, key) entry was just created (never emptied by push).
             if track && buffer.is_empty() {
                 delta += key_bytes as isize;
+            }
+            if stock_sort {
+                buffer.push(full);
+                continue;
             }
             // General Top-N preserves arrival order; window dedup keep-last replaces equal times.
             let pos = buffer.partition_point(|r| {
@@ -5359,8 +5448,83 @@ impl WindowRanker {
         self.memory.record(delta);
         self.memory.account()?;
         #[cfg(feature = "rocksdb-state")]
-        self.write_through_store()?;
+        if !deferred {
+            self.write_through_store()?;
+        }
         Ok(())
+    }
+
+    fn commit_stock_pending(&mut self) -> Result<(), DataFusionError> {
+        if let Some(pages) = &mut self.stock_pages {
+            pages.reset();
+        }
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        self.pending_deadline = i64::MAX;
+        let arity = self
+            .schema
+            .as_ref()
+            .expect("window rank input schema")
+            .fields()
+            .len();
+        let cost = |rows: &[JoinRow]| {
+            rows.iter()
+                .map(|row| scalar_row_bytes(row) + GROUP_ENTRY_OVERHEAD)
+                .sum::<usize>()
+        };
+        let track = self.memory.tracking();
+        for (group, incoming) in pending {
+            let key_bytes = if track { group_key_bytes(&group.2) } else { 0 };
+            let input_bytes = if track {
+                cost(&incoming) + key_bytes
+            } else {
+                0
+            };
+            #[cfg(feature = "rocksdb-state")]
+            if let Some(store) = &mut self.store {
+                let key = self
+                    .store_groups
+                    .remove(&group)
+                    .expect("pending window rank store key");
+                let keys = [key];
+                let stored = store.get(&keys)?.pop().flatten().unwrap_or_default();
+                let mut work = self.memory.temporary_reservation();
+                if let Some(work) = &mut work {
+                    work.try_resize(cost(&stored).saturating_add(input_bytes).saturating_mul(2))?;
+                }
+                let committed = window_stock_order::commit_rows(
+                    stored,
+                    incoming,
+                    arity,
+                    self.limit as usize,
+                    &self.sort_columns,
+                );
+                store.put(keys.into_iter().zip([committed]).collect())?;
+                self.memory.forget(input_bytes);
+                continue;
+            }
+            let retained = self.groups.entry(group).or_default();
+            let old_bytes = if track && !retained.is_empty() {
+                cost(retained) + key_bytes
+            } else {
+                0
+            };
+            *retained = window_stock_order::commit_rows(
+                std::mem::take(retained),
+                incoming,
+                arity,
+                self.limit as usize,
+                &self.sort_columns,
+            );
+            if track {
+                self.memory.record(
+                    (cost(retained) + key_bytes) as isize - (old_bytes + input_bytes) as isize,
+                );
+            }
+        }
+        self.memory.account()
     }
 
     /// Persistent-state hydration: point-reads every touched (window, key) group not yet resident
@@ -5376,6 +5540,7 @@ impl WindowRanker {
         we: &Int64Array,
         partition_arrays: &[&ArrayRef],
         deadlines: Option<&BTreeMap<i64, i64>>,
+        register_only: bool,
     ) -> Result<(), DataFusionError> {
         if self.store.is_none() {
             return Ok(());
@@ -5416,9 +5581,11 @@ impl WindowRanker {
                 .map(|rows| rows.row(row).data())
                 .unwrap_or(&[]);
             let db_key = store.db_key(key_group, group.0, group.1, key_bytes);
-            db_keys.push(db_key.clone());
-            self.store_groups.insert(group.clone(), db_key);
-            probes.push(group);
+            if !register_only {
+                db_keys.push(db_key.clone());
+                probes.push(group.clone());
+            }
+            self.store_groups.insert(group, db_key);
         }
         if probes.is_empty() {
             return Ok(());
@@ -5504,6 +5671,9 @@ impl WindowRanker {
         watermark: i64,
         consume: &mut dyn FnMut(RecordBatch) -> Result<(), DataFusionError>,
     ) -> Result<(), DataFusionError> {
+        if self.pending_deadline <= watermark {
+            self.commit_stock_pending()?;
+        }
         self.current_watermark = watermark;
         #[cfg(feature = "rocksdb-state")]
         if self.store.is_some() {
@@ -5549,6 +5719,40 @@ impl WindowRanker {
                 self.memory.forget(group_key_bytes(&key));
             }
             drop(key);
+            if !self.stock_sort_descriptor.is_empty() {
+                let arity = self
+                    .schema
+                    .as_ref()
+                    .expect("window rank input schema")
+                    .fields()
+                    .len();
+                let selected = window_stock_order::selected_rows(
+                    &buffer,
+                    arity,
+                    self.limit as usize,
+                    &self.sort_columns,
+                );
+                let mut rows = buffer.into_iter().map(Some).collect::<Vec<_>>();
+                for (rank, index) in selected.into_iter().enumerate() {
+                    let row = rows[index].take().unwrap();
+                    if self.memory.tracking() {
+                        self.memory
+                            .forget(scalar_row_bytes(&row) + GROUP_ENTRY_OVERHEAD);
+                    }
+                    self.memory.account_shrink();
+                    output.push(self, row, rank as i64 + 1, consume)?;
+                }
+                if self.memory.tracking() {
+                    self.memory.forget(
+                        rows.iter()
+                            .flatten()
+                            .map(|row| scalar_row_bytes(row) + GROUP_ENTRY_OVERHEAD)
+                            .sum(),
+                    );
+                    self.memory.account_shrink();
+                }
+                continue;
+            }
             for (rank, row) in buffer.into_iter().enumerate() {
                 if self.memory.tracking() {
                     self.memory
@@ -5570,12 +5774,21 @@ impl WindowRanker {
         let schema = self.schema.clone().expect("window-rank schema");
         let output_rank_number = self.output_rank_number;
         let store = self.store.as_mut().expect("window-rank rocksdb store");
-        store.visit_closed_batches(
+        let select = |rows: &[JoinRow]| {
+            Ok(window_stock_order::selected_rows(
+                rows,
+                schema.fields().len(),
+                self.limit as usize,
+                &self.sort_columns,
+            ))
+        };
+        store.visit_closed_ranked_batches(
             watermark,
             self.calendar.as_ref(),
             self.memory.temporary_reservation(),
             window_output::OUTPUT_ROWS,
             window_output::OUTPUT_BYTES,
+            (!self.stock_sort_descriptor.is_empty()).then_some(&select),
             &mut |columns, ranks| {
                 consume(window_output::ranked_batch(
                     &schema,
@@ -5635,8 +5848,9 @@ impl WindowRanker {
 
     fn rows_batch(&self, rows: &[&JoinRow]) -> RecordBatch {
         let schema = self.schema.as_ref().expect("window-rank schema");
-        let fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
-        let columns: Vec<ArrayRef> = (0..fields.len())
+        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let arity = fields.len();
+        let mut columns: Vec<ArrayRef> = (0..arity)
             .map(|j| {
                 scalars_to_array(
                     rows.iter().map(|r| r[j].clone()).collect(),
@@ -5644,7 +5858,21 @@ impl WindowRanker {
                 )
             })
             .collect();
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("window-rank snapshot")
+        let mut metadata = std::collections::HashMap::new();
+        if !self.stock_sort_descriptor.is_empty() {
+            let name = window_stock_order::SORT_KEY_FIELD;
+            fields.push(Field::new(name, DataType::Binary, true));
+            columns.push(Arc::new(BinaryArray::from_iter(
+                rows.iter()
+                    .map(|row| window_stock_order::sort_key(row, arity)),
+            )));
+            metadata.insert(name.into(), "1".into());
+        }
+        RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(fields, metadata)),
+            columns,
+        )
+        .expect("window-rank snapshot")
     }
 
     /// Canonical savepoint from the persistent store: every committed buffer re-partitioned by its
@@ -5883,6 +6111,7 @@ pub extern "system" fn Java_tech_streamfusion_Native_createWindowRanker<'local>(
     limit: jlong,
     output_rank_number: jboolean,
     memory_budget_bytes: jlong,
+    stock_sort: JIntArray<'local>,
 ) -> jlong {
     crate::bridge::jni_guard(env, move |mut env| {
         let partitions = read_columns(&env, &partition_columns);
@@ -5895,9 +6124,45 @@ pub extern "system" fn Java_tech_streamfusion_Native_createWindowRanker<'local>(
             limit,
             output_rank_number != 0,
         )
+        .with_stock_sort(read_i32_array(&env, &stock_sort))
         .with_memory_budget(memory_budget_bytes);
         boxed_or_throw(&mut env, ranker)
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_prepareWindowRankerCheckpoint<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) {
+    crate::bridge::jni_guard(env, move |mut env| {
+        let ranker = unsafe { &mut *(handle as *mut WindowRanker) };
+        if let Err(error) = ranker.commit_stock_pending() {
+            throw_memory_limit(&mut env, &error.to_string());
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tech_streamfusion_Native_configureWindowRankerPages<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    descriptor: JIntArray<'local>,
+    partition_descriptor: JIntArray<'local>,
+    memory_bytes: jlong,
+    page_size: jint,
+) {
+    crate::bridge::jni_guard(env, move |env| {
+        let ranker = unsafe { &mut *(handle as *mut WindowRanker) };
+        ranker.stock_pages = Some(window_stock_order::WindowBufferPages::new(
+            read_i32_array(&env, &descriptor),
+            read_i32_array(&env, &partition_descriptor),
+            memory_bytes as usize,
+            page_size as usize,
+        ));
+    });
 }
 
 /// Applies the plan's window-dedup tie rule after creation or state restoration.
@@ -5997,7 +6262,11 @@ pub extern "system" fn Java_tech_streamfusion_Native_snapshotWindowRankerPartiti
     timestamp_precisions: JIntArray<'local>,
 ) -> jni::sys::jobjectArray {
     crate::bridge::jni_guard(env, move |mut env| {
-        let ranker = unsafe { &*(handle as *const WindowRanker) };
+        let ranker = unsafe { &mut *(handle as *mut WindowRanker) };
+        if let Err(error) = ranker.commit_stock_pending() {
+            throw_memory_limit(&mut env, &error.to_string());
+            return std::ptr::null_mut();
+        }
         let precisions = read_i32_array(&env, &timestamp_precisions);
         keyed_state_partition_array(
             &mut env,
@@ -6021,6 +6290,7 @@ pub extern "system" fn Java_tech_streamfusion_Native_restoreWindowRankerPartitio
     output_rank_number: jboolean,
     snapshots: JObjectArray<'local>,
     memory_budget_bytes: jlong,
+    stock_sort: JIntArray<'local>,
 ) -> jlong {
     crate::bridge::jni_guard(env, move |mut env| {
         let partitions = read_columns(&env, &partition_columns);
@@ -6039,16 +6309,40 @@ pub extern "system" fn Java_tech_streamfusion_Native_restoreWindowRankerPartitio
                     .expect("read window-rank raw partition bytes"),
             );
         }
-        let ranker = WindowRanker::restore_partitions(
-            window_start_col as usize,
-            window_end_col as usize,
-            partitions,
-            sort,
-            limit,
-            output_rank_number != 0,
-            &restored,
-        )
-        .with_memory_budget(memory_budget_bytes);
+        let descriptor = read_i32_array(&env, &stock_sort);
+        let ranker = if descriptor.is_empty() {
+            Ok(WindowRanker::restore_partitions(
+                window_start_col as usize,
+                window_end_col as usize,
+                partitions,
+                sort,
+                limit,
+                output_rank_number != 0,
+                &restored,
+            ))
+        } else {
+            let mut ranker = WindowRanker::new(
+                window_start_col as usize,
+                window_end_col as usize,
+                partitions,
+                sort,
+                limit,
+                output_rank_number != 0,
+            )
+            .with_stock_sort(descriptor);
+            (|| {
+                let mut watermark = i64::MIN;
+                for bytes in restored.iter().filter(|bytes| bytes.len() >= 8) {
+                    watermark = watermark.max(i64::from_le_bytes(bytes[..8].try_into().unwrap()));
+                    for batch in read_ipc_if_present(&bytes[8..]) {
+                        ranker.push_restored(&batch)?;
+                    }
+                }
+                ranker.current_watermark = watermark;
+                Ok(ranker)
+            })()
+        }
+        .and_then(|ranker| ranker.with_memory_budget(memory_budget_bytes));
         boxed_or_throw(&mut env, ranker)
     })
 }

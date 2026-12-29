@@ -396,7 +396,14 @@ Recovery regressions cover string sort keys with a secondary sort, NULL ordering
 ties, exact payloads and rank numbers across raw memory restoration. Persistent recovery also
 covers a smaller restored rank limit: the next input trims an oversized retained buffer even
 when that input loses. A NaN-tail regression preserves the existing partition-point admission
-behavior; it is not a general claim of floating-point ordering parity with Flink.
+behavior in older untagged native state.
+
+Window Top-N with a floating-point sort column keeps Flink's comparator groups and their original
+serialized sort keys. The Flink 1.18 aligned RocksDB importer preserves these groups when their
+rows include NaN or signed zero. The native operator commits pending groups at checkpoint barriers,
+when a watermark reaches a pending window, and when the released managed-buffer page model fills.
+At firing it visits the retained groups in Flink's RocksDB key order and applies the released
+comparator and tie replacement rules. Native checkpoints carry that state into subsequent restarts.
 
 A proposed admission check before full-row extraction was rejected after its common-case
 regressions: unique-key ingestion slowed 3–13%, and retained-row updates slowed 19–24%, despite

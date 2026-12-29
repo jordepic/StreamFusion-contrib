@@ -20,6 +20,9 @@ impl WindowRanker {
         &self,
         mut accept: impl FnMut(RecordBatch) -> Result<(), DataFusionError>,
     ) -> Result<(), DataFusionError> {
+        if !self.pending.is_empty() {
+            return Err(invalid("window rank has an uncommitted flush"));
+        }
         #[cfg(feature = "rocksdb-state")]
         if let Some(store) = &self.store {
             if !self.groups.is_empty() || !self.store_groups.is_empty() {
@@ -43,8 +46,12 @@ impl WindowRanker {
         Ok(())
     }
 
-    fn import_canonical_rows(&mut self, batch: &RecordBatch) -> Result<(), DataFusionError> {
-        let arity = data_arity(batch);
+    fn import_canonical_rows(
+        &mut self,
+        batch: &RecordBatch,
+        tagged: bool,
+    ) -> Result<(), DataFusionError> {
+        let arity = data_arity(batch) - usize::from(tagged);
         if self.limit <= 0
             || self.window_start_col >= arity
             || self.window_end_col >= arity
@@ -103,7 +110,7 @@ impl WindowRanker {
                 return Err(invalid("retained window is already fired"));
             }
         }
-        self.push(batch)
+        self.push_window_rows(batch, tagged)
     }
 }
 
@@ -131,12 +138,13 @@ pub extern "system" fn Java_tech_streamfusion_Native_importWindowRankerCanonical
     handle: jlong,
     array: jlong,
     schema: jlong,
+    tagged: jboolean,
 ) {
     crate::bridge::jni_guard(env, move |mut env| {
         let ranker = unsafe { &mut *(handle as *mut WindowRanker) };
         let result = {
             let batch = import_record_batch(array, schema);
-            ranker.import_canonical_rows(&batch)
+            ranker.import_canonical_rows(&batch, tagged != 0)
         };
         if let Err(error) = result {
             report_error(&mut env, error);
@@ -164,6 +172,7 @@ mod tests;
 
 impl crate::state::canonical_memory::CanonicalMemoryState for WindowRanker {
     fn copy_state(&mut self, target: &mut Self) -> Result<(), DataFusionError> {
+        self.commit_stock_pending()?;
         target.memory.set(self.memory.state_bytes);
         target.memory.account()?;
         target.groups = self.groups.clone();

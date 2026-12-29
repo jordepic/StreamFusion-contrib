@@ -261,7 +261,7 @@ public final class Native {
   public static native void exportWindowRankerCanonical(long handle, BatchReceiver receiver);
 
   public static native void importWindowRankerCanonical(
-      long handle, long arrayAddress, long schemaAddress);
+      long handle, long arrayAddress, long schemaAddress, boolean hasSortKeys);
 
   public static native void restoreWindowRankerCanonicalFrontier(long handle, long frontier);
 
@@ -1930,7 +1930,13 @@ public final class Native {
       int[] sortNullsFirst,
       long limit,
       boolean outputRankNumber,
-      long memoryBudgetBytes);
+      long memoryBudgetBytes,
+      int[] stockSortDescriptor);
+
+  public static native void prepareWindowRankerCheckpoint(long handle);
+
+  public static native void configureWindowRankerPages(
+      long handle, int[] rowDescriptor, int[] partitionDescriptor, long bytes, int pageSize);
 
   /**
    * Selects the window dedup keep-last tie rule before accepting input, including after restore.
@@ -1967,7 +1973,8 @@ public final class Native {
       long limit,
       boolean outputRankNumber,
       byte[][] snapshots,
-      long memoryBudgetBytes);
+      long memoryBudgetBytes,
+      int[] stockSortDescriptor);
 
   /**
    * Creates a non-windowed {@code GROUP BY} aggregator and returns an opaque handle. Each input
@@ -3031,7 +3038,8 @@ public final class Native {
       int keyGroupEnd,
       boolean aligned,
       byte[][] restoredPartitions,
-      long restoredTimerDeadline);
+      long restoredTimerDeadline,
+      int[] stockSortDescriptor);
 
   public static native void pushRocksDBWindowRanker(
       long handle, long inArrayAddress, long inSchemaAddress);

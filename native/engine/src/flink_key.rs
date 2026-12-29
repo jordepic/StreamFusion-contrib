@@ -1115,6 +1115,29 @@ impl<'a> BinaryRowBatchEncoder<'a> {
         self
     }
 
+    /// Returns a constant payload size when every field fits in its fixed BinaryRow slot.
+    pub(crate) fn fixed_encoded_length(&self) -> Option<usize> {
+        self.columns
+            .iter()
+            .zip(&self.schemas)
+            .all(|(array, schema)| match array.data_type() {
+                DataType::Null
+                | DataType::Boolean
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Date32
+                | DataType::Time32(_)
+                | DataType::Time64(_) => true,
+                DataType::Decimal128(precision, _) => *precision <= 18,
+                data_type => is_timestamp(data_type) && schema.timestamp_precision <= 3,
+            })
+            .then_some(self.writer.fixed_size)
+    }
+
     /// The encoded key of one row, valid until the next call.
     pub(crate) fn encode(&mut self, row: usize) -> &[u8] {
         self.writer.reset();

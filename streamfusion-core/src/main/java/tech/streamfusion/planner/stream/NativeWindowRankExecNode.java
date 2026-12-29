@@ -115,6 +115,10 @@ public class NativeWindowRankExecNode extends ExecNodeBase<ArrowBatch>
         stateMaxParallelism > 0
             ? stateMaxParallelism
             : FlinkKeyGroupUtils.maxParallelism(planner.getExecEnv(), input.getParallelism());
+    var inputType =
+        (org.apache.flink.table.types.logical.RowType) getInputEdges().get(0).getOutputType();
+    long managedWeight =
+        NativeColumnarWindowRankOperator.usesReleasedSortGroups(inputType, sortIndices) ? 100 : 0;
     OneInputTransformation<ArrowBatch, ArrowBatch> transformation =
         ExecNodeUtil.createOneInputTransformation(
             input,
@@ -134,13 +138,13 @@ public class NativeWindowRankExecNode extends ExecNodeBase<ArrowBatch>
                     windowMillis,
                     slideMillis,
                     cumulative,
-                    (org.apache.flink.table.types.logical.RowType)
-                        getInputEdges().get(0).getOutputType(),
+                    inputType,
                     maxParallelism,
                     keepLastOnTie)
                 .withCalendarZone(calendarZoneId),
             ArrowBatchTypeInformation.INSTANCE,
             input.getParallelism(),
+            managedWeight,
             false);
     FlinkKeyGroupUtils.applyColumnarKeying(transformation, maxParallelism);
     return transformation;

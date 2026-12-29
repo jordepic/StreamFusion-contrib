@@ -122,7 +122,7 @@ fn pending_windows_and_tie_order_continue_between_memory_and_typed_store() {
                 }
                 source.push(&batch(&rows)).unwrap();
                 source
-                    .visit_canonical_rows(|batch| target.import_canonical_rows(&batch))
+                    .visit_canonical_rows(|batch| target.import_canonical_rows(&batch, false))
                     .unwrap();
                 let suffix = batch(&[
                     (Some(-1), Some(5), 999, 0, 1000),
@@ -186,11 +186,13 @@ fn live_visitors_are_bounded_and_receiver_failure_leaves_tie_order_untouched() {
 fn malformed_or_expired_rows_are_rejected_before_mutating_the_ranker() {
     let mut ranker = memory(false, 3);
     let invalid_bounds = batch(&[(Some(1), Some(10), 1, 1000, 1000)]);
-    assert!(ranker.import_canonical_rows(&invalid_bounds).is_err());
+    assert!(ranker
+        .import_canonical_rows(&invalid_bounds, false)
+        .is_err());
     assert!(ranker.groups.is_empty());
     ranker.current_watermark = 1000;
     assert!(ranker
-        .import_canonical_rows(&batch(&[(Some(1), Some(10), 1, 0, 1000)]))
+        .import_canonical_rows(&batch(&[(Some(1), Some(10), 1, 0, 1000)]), false)
         .is_err());
     assert!(ranker.groups.is_empty());
     ranker.current_watermark = i64::MIN;
@@ -209,9 +211,9 @@ fn malformed_or_expired_rows_are_rejected_before_mutating_the_ranker() {
     ));
     columns.push(Arc::new(Int8Array::from(vec![2])));
     let retract = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
-    assert!(ranker.import_canonical_rows(&retract).is_err());
+    assert!(ranker.import_canonical_rows(&retract, false).is_err());
     assert!(ranker.groups.is_empty());
-    ranker.import_canonical_rows(&valid).unwrap();
+    ranker.import_canonical_rows(&valid, false).unwrap();
     let columns = vec![
         valid.column(0).clone(),
         Arc::new(StringArray::from(vec!["wrong"])) as ArrayRef,
@@ -233,6 +235,6 @@ fn malformed_or_expired_rows_are_rejected_before_mutating_the_ranker() {
         })
         .collect::<Vec<_>>();
     let changed = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
-    assert!(ranker.import_canonical_rows(&changed).is_err());
+    assert!(ranker.import_canonical_rows(&changed, false).is_err());
     assert_eq!(ranker.flush(1000).unwrap().num_rows(), 1);
 }

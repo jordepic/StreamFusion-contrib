@@ -2,18 +2,7 @@ use super::super::ordered_scan::MergedKeyGroups;
 use super::*;
 use std::collections::BTreeSet;
 
-fn invalid() -> DataFusionError {
-    DataFusionError::Execution("invalid persisted window-rank buffer".into())
-}
-
-fn count(cursor: &mut &[u8]) -> Result<usize, DataFusionError> {
-    if cursor.len() < 4 {
-        return Err(invalid());
-    }
-    let length = u32::from_le_bytes(cursor[..4].try_into().unwrap()) as usize;
-    *cursor = &cursor[4..];
-    Ok(length)
-}
+type SelectRanks<'a> = &'a dyn Fn(&[JoinRow]) -> Result<Vec<usize>, DataFusionError>;
 
 #[derive(Default)]
 struct RankFrames {
@@ -32,6 +21,7 @@ fn compare_start_partition(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
 impl RocksWindowRankStore {
     /// Values remain pinned in the store's iterators; only bounded copied row frames are
     /// converted to Arrow. Per-group ranks survive both coalescing and splitting across chunks.
+    #[cfg(test)]
     pub(crate) fn visit_closed_batches(
         &mut self,
         watermark: i64,
@@ -39,6 +29,21 @@ impl RocksWindowRankStore {
         work: Option<MemoryReservation>,
         max_rows: usize,
         max_bytes: usize,
+        consume: &mut dyn FnMut(Vec<ArrayRef>, Vec<i64>) -> Result<(), DataFusionError>,
+    ) -> Result<(), DataFusionError> {
+        self.visit_closed_ranked_batches(
+            watermark, calendar, work, max_rows, max_bytes, None, consume,
+        )
+    }
+
+    pub(crate) fn visit_closed_ranked_batches(
+        &mut self,
+        watermark: i64,
+        calendar: Option<&crate::window_calendar::WindowCalendar>,
+        work: Option<MemoryReservation>,
+        max_rows: usize,
+        max_bytes: usize,
+        select: Option<SelectRanks<'_>>,
         consume: &mut dyn FnMut(Vec<ArrayRef>, Vec<i64>) -> Result<(), DataFusionError>,
     ) -> Result<(), DataFusionError> {
         if max_rows == 0 || max_bytes == 0 {
@@ -114,6 +119,7 @@ impl RocksWindowRankStore {
                     metadata_bytes,
                     max_rows,
                     max_bytes,
+                    select,
                     &mut frames,
                     consume,
                 )?;
@@ -130,21 +136,54 @@ impl RocksWindowRankStore {
 
     fn visit_ranked_value(
         &self,
-        mut cursor: &[u8],
+        value: &[u8],
         work: &Option<MemoryReservation>,
         metadata_bytes: usize,
         max_rows: usize,
         max_bytes: usize,
+        select: Option<SelectRanks<'_>>,
         frames: &mut RankFrames,
         consume: &mut dyn FnMut(Vec<ArrayRef>, Vec<i64>) -> Result<(), DataFusionError>,
     ) -> Result<(), DataFusionError> {
-        let length = count(&mut cursor)?;
-        for rank in 1..=length {
-            super::super::database::check_cancelled()?;
-            let length = count(&mut cursor)?;
-            if length == 0 || length > cursor.len() {
-                return Err(invalid());
+        let mut value_reader = RankValue::open(value)?;
+        let mut selected = Vec::new();
+        let mut prepared = Vec::new();
+        if value_reader.tagged {
+            let select = select.ok_or_else(invalid_rank_value)?;
+            if let Some(reservation) = work {
+                let decode_bytes = value.len().saturating_mul(4).saturating_add(
+                    value_reader
+                        .count
+                        .saturating_mul(self.row_types.len())
+                        .saturating_mul(128),
+                );
+                reservation.try_resize(
+                    metadata_bytes
+                        .saturating_add(decode_bytes)
+                        .saturating_add(frames.bytes),
+                )?;
             }
+            for _ in 0..value_reader.count {
+                prepared.push(value_reader.row()?);
+            }
+            selected = select(&self.decode_frames(&prepared)?)?;
+        }
+        let count = if value_reader.tagged {
+            selected.len()
+        } else {
+            value_reader.count
+        };
+        for ordinal in 0..count {
+            super::super::database::check_cancelled()?;
+            let payload = if value_reader.tagged {
+                prepared
+                    .get(selected[ordinal])
+                    .ok_or_else(invalid_rank_value)?
+                    .payload
+            } else {
+                value_reader.row()?.payload
+            };
+            let length = payload.len();
             // Covers the bounded encoded copy, Arrow capacity rounding, offsets/validity, ranks
             // and frame descriptors. A wider singleton may exceed the target, not the task pool.
             let row_bytes = length
@@ -176,15 +215,11 @@ impl RocksWindowRankStore {
                 .ranks
                 .try_reserve_exact(1)
                 .map_err(|error| DataFusionError::ResourcesExhausted(error.to_string()))?;
-            frames.rows.push(Box::<[u8]>::from(&cursor[..length]));
-            frames.ranks.push(rank as i64);
+            frames.rows.push(Box::<[u8]>::from(payload));
+            frames.ranks.push(ordinal as i64 + 1);
             frames.bytes = frames.bytes.saturating_add(row_bytes);
-            cursor = &cursor[length..];
         }
-        if !cursor.is_empty() {
-            return Err(invalid());
-        }
-        Ok(())
+        value_reader.finish()
     }
 
     fn emit_ranked_frames(

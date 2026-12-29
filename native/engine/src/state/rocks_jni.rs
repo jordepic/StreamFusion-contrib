@@ -3171,6 +3171,7 @@ pub extern "system" fn Java_tech_streamfusion_Native_createRocksDBWindowRanker<'
     aligned: jboolean,
     restored_partitions: JObjectArray<'local>,
     restored_timer_deadline: jlong,
+    stock_sort: JIntArray<'local>,
 ) -> jlong {
     crate::bridge::jni_guard(env, move |mut env| {
         let config = RocksStoreConfig {
@@ -3199,6 +3200,7 @@ pub extern "system" fn Java_tech_streamfusion_Native_createRocksDBWindowRanker<'
             Storage { config, restore },
             WindowRankOptions {
                 sort,
+                stock_sort: read_i32_array(&env, &stock_sort),
                 window_start_col,
                 window_end_col,
                 partition_columns,
