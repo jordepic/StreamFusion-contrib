@@ -1,6 +1,7 @@
 package tech.streamfusion.paimon;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -36,6 +37,8 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import tech.streamfusion.arrow.ArrowConversion;
 import tech.streamfusion.operator.NativeAllocator;
 import tech.streamfusion.operator.NativeSourceRecord;
@@ -45,6 +48,8 @@ import tech.streamfusion.operator.WatermarkExpression;
 /** Native and Java Paimon split reads under one logical-row checkpoint. */
 public final class NativePaimonSplitReader
     implements SplitReader<NativeSourceRecord, FileStoreSourceSplit> {
+  private static final Logger LOG = LoggerFactory.getLogger(NativePaimonSplitReader.class);
+
   private final FileStoreTable table;
   private final TableRead stock;
   private FileStoreSourceReaderMetrics metrics;
@@ -250,19 +255,18 @@ public final class NativePaimonSplitReader
               readMode == NativePaimonSource.ReadMode.DATA
                   ? PaimonVersion.resolveChainSplit(table, split)
                   : null;
-          if (chain != null) {
-            openNative(chain.table, chain.split, false, chain.selectWinners);
-            if (chain.useLogicalPartition && (rust != null || snapshot != null)) {
-              chainPartition = chain.split.partition();
-            }
-          }
+          if (chain != null) openChain(chain);
         } else {
           openNative(table, split, nativeOverwrites, false);
         }
       }
       blobViews =
-          rust == null ? null : PaimonVersion.blobViewProjection(table, stock, split, releasedReadType);
-      if (rust == null && snapshot == null && overwrite == null) rows = stock.createReader(split);
+          rust == null
+              ? null
+              : PaimonVersion.blobViewProjection(table, stock, split, releasedReadType);
+      if (rows == null && rust == null && snapshot == null && overwrite == null) {
+        rows = stock.createReader(split);
+      }
     }
     while (true) {
       if (remainingRows == 0 && skip == 0) return finishSplit();
@@ -439,18 +443,56 @@ public final class NativePaimonSplitReader
     final DataSplit split;
     final boolean useLogicalPartition;
     final boolean selectWinners;
+    final Split supplemental;
+    final Split retryMain;
 
     ChainInput(FileStoreTable table, DataSplit split) {
-      this(table, split, false, false);
+      this(table, split, false, false, null, null);
     }
 
     ChainInput(
-        FileStoreTable table, DataSplit split, boolean useLogicalPartition, boolean selectWinners) {
+        FileStoreTable table,
+        DataSplit split,
+        boolean useLogicalPartition,
+        boolean selectWinners,
+        Split supplemental,
+        Split retryMain) {
       this.table = table;
       this.split = split;
       this.useLogicalPartition = useLogicalPartition;
       this.selectWinners = selectWinners;
+      this.supplemental = supplemental;
+      this.retryMain = retryMain;
     }
+  }
+
+  private void openChain(ChainInput chain) throws IOException {
+    if (chain.supplemental != null) {
+      // Match the released reader's branch decision at createReader, before reading any rows.
+      try {
+        rows = stock.createReader(chain.supplemental);
+      } catch (IOException | RuntimeException failure) {
+        LOG.warn("Opening the supplemental Paimon branch failed. Trying the main branch.", failure);
+        rows = stock.createReader(chain.retryMain);
+        return;
+      }
+    }
+    try {
+      openNative(chain.table, chain.split, false, chain.selectWinners);
+    } catch (IOException | RuntimeException failure) {
+      if (rows == null
+          || failure instanceof InterruptedIOException
+          || Thread.currentThread().isInterrupted()) throw failure;
+      LOG.debug("Using the opened Paimon reader after a native split open failed.", failure);
+      return;
+    }
+    if (rust == null && snapshot == null) return;
+    if (rows != null) {
+      var opened = rows;
+      rows = null;
+      opened.close();
+    }
+    if (chain.useLogicalPartition) chainPartition = chain.split.partition();
   }
 
   private void openNative(

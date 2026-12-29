@@ -2249,14 +2249,16 @@ StreamFusion checkpoint.
 Aligned handoff also binds Paimon 2.0 chain-table scans. Eligible starting splits use the paths
 from the released snapshot and delta branches and preserve the logical partition of a chain
 merge. The native reader continues consuming filtered delta splits from the saved offset.
-Bounded scans can also decode eligible branch splits natively when fallback reads are configured
-to fail fast. The native reader applies deletion vectors directly when primary key ranges are
+Bounded scans can also decode eligible branch splits natively. When Paimon allows retrying the
+main branch, the native reader first opens the released supplemental reader. A failed open
+retries the main branch through Paimon. A successful open allows native decoding without
+changing the split cursor or retrying during row reads. The native reader applies deletion vectors directly when primary key ranges are
 disjoint. For eligible deduplicate merges with overlapping tombstones or sequence ranges, it
 reads the key, row kind and sequence columns natively. Paimon's loser tree selects the winning positions, including
 floating-point sequence values and ties, before the reader decodes the surviving payloads.
 The reader preserves the logical partition. Released Paimon requires deduplicate on the delta
 branch for streaming reads and on chain tables with deletion vectors. Incompatible branch schemas
-and bounded fallback reads that can retry on the main branch use the released reader.
+use the released reader.
 Tests restore inside the starting splits and compare the deployed vertices and
 committed results after stock and StreamFusion checkpoints.
 

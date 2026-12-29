@@ -60,6 +60,7 @@ import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.ChainGroupReadTable;
 import org.apache.paimon.table.ChainTableFileStoreTable;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FallbackReadFileStoreTable.FallbackSplit;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
@@ -405,6 +406,8 @@ final class PaimonVersion {
     var chainTable = (ChainTableFileStoreTable) table;
     var branches = (ChainGroupReadTable) chainTable.other();
     var delta = branches.other();
+    Split supplemental = null;
+    Split retryMain = null;
     if (split instanceof FallbackSplit) {
       var fallback = (FallbackSplit) split;
       split = fallback.wrapped();
@@ -416,11 +419,19 @@ final class PaimonVersion {
             ? new NativePaimonSplitReader.ChainInput(main, (DataSplit) split)
             : null;
       }
-      // The released bounded reader can retry a failed fallback read on the main branch.
-      if (!table
+      if (!chainTable
+          .wrapped()
           .coreOptions()
           .toConfiguration()
-          .get(CoreOptions.SCAN_FALLBACK_BRANCH_READ_FAIL_FAST)) return null;
+          .get(CoreOptions.SCAN_FALLBACK_BRANCH_READ_FAIL_FAST)) {
+        // FallbackDataSplit.wrapped() returns itself. The supplemental open must bypass
+        // the outer retry handler while carrying the released DataSplit metadata.
+        supplemental =
+            split instanceof FallbackSplit && split instanceof DataSplit
+                ? new SupplementalDataSplit((DataSplit) split)
+                : split;
+        retryMain = FallbackReadFileStoreTable.toFallbackSplit(split, false);
+      }
     }
     if (!sameChainSchema(table, delta)
         || requiresReleasedSplitRead(delta)
@@ -428,7 +439,8 @@ final class PaimonVersion {
 
     // Paimon hands the incremental delta-branch reader its original DataSplit.
     if (split instanceof DataSplit)
-      return new NativePaimonSplitReader.ChainInput(delta, (DataSplit) split);
+      return new NativePaimonSplitReader.ChainInput(
+          delta, (DataSplit) split, false, false, supplemental, retryMain);
     if (!(split instanceof ChainSplit)) return null;
 
     var chain = (ChainSplit) split;
@@ -473,7 +485,16 @@ final class PaimonVersion {
             .isStreaming(false)
             .rawConvertible(false);
     if (deletionFiles != null) splitImage.withDataDeletionFiles(deletionFiles);
-    return new NativePaimonSplitReader.ChainInput(delta, splitImage.build(), true, selectWinners);
+    return new NativePaimonSplitReader.ChainInput(
+        delta, splitImage.build(), true, selectWinners, supplemental, retryMain);
+  }
+
+  private static final class SupplementalDataSplit extends DataSplit {
+    private static final long serialVersionUID = 1L;
+
+    SupplementalDataSplit(DataSplit split) {
+      assign(split);
+    }
   }
 
   private static boolean chainDeletionRangesAreDisjoint(

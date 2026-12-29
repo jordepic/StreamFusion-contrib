@@ -153,7 +153,7 @@ public final class NativePaimonSource
     var chainReason =
         PaimonVersion.isChainRead(table)
             ? "Paimon uses the released split decoder for unsupported chain merges, branch schemas,"
-                + " or fallback policies"
+                + " or split layouts"
             : null;
     if (NativePaimonOverwriteReader.keepsStockOffsets(read, partitions)) return chainReason;
     var selection =

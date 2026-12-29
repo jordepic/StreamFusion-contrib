@@ -6,7 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -35,7 +37,9 @@ import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.system.AuditLogTable;
 import org.apache.paimon.table.system.BinlogTable;
 import org.apache.paimon.types.RowKind;
@@ -913,22 +917,31 @@ class PaimonAlignedCheckpointHandoffTest {
   }
 
   private static void assertNativeSplitSuffix(
-      FileStoreTable table,
-      org.apache.paimon.table.source.ReadBuilder read,
-      Split dataSplit,
-      int offset,
-      List<String> stock)
+      FileStoreTable table, ReadBuilder read, Split dataSplit, int offset, List<String> stock)
       throws Exception {
     assertNativeSplitSuffix(table, read, dataSplit, offset, stock, ReadMode.DATA);
   }
 
   private static void assertNativeSplitSuffix(
       FileStoreTable table,
-      org.apache.paimon.table.source.ReadBuilder read,
+      ReadBuilder read,
       Split dataSplit,
       int offset,
       List<String> stock,
       ReadMode mode)
+      throws Exception {
+    assertSplitSuffix(table, read, read.newRead(), dataSplit, offset, stock, mode, true);
+  }
+
+  private static void assertSplitSuffix(
+      FileStoreTable table,
+      ReadBuilder read,
+      TableRead released,
+      Split dataSplit,
+      int offset,
+      List<String> stock,
+      ReadMode mode,
+      boolean nativeExpected)
       throws Exception {
     assertTrue(offset >= 0 && offset < stock.size());
     boolean orcDeletes =
@@ -947,7 +960,7 @@ class PaimonAlignedCheckpointHandoffTest {
     var nativeRows = new SimpleCounter();
     var releasedRows = new SimpleCounter();
     try (var reader =
-        new NativePaimonSplitReader(table, read, read.newRead(), 256, -1)
+        new NativePaimonSplitReader(table, read, released, 256, -1)
             .withSystemRead(mode, mode == ReadMode.DATA)) {
       reader.withExecutionCounters(nativeRows, releasedRows);
       reader.handleSplitsChanges(new SplitsAddition<>(List.of(restored)));
@@ -976,8 +989,8 @@ class PaimonAlignedCheckpointHandoffTest {
     }
     assertEquals(stock.size() - offset, actual.size(), "restored split row count");
     assertEquals(stock.subList(offset, stock.size()), actual);
-    assertEquals(actual.size(), nativeRows.getCount());
-    assertEquals(0, releasedRows.getCount());
+    assertEquals(nativeExpected ? actual.size() : 0, nativeRows.getCount());
+    assertEquals(nativeExpected ? 0 : actual.size(), releasedRows.getCount());
   }
 
   private static String splitValue(Object value) {
@@ -1044,21 +1057,26 @@ class PaimonAlignedCheckpointHandoffTest {
           startingRows);
     }
 
-    var bounded = chain.newReadBuilder().withProjection(new int[] {0, 3});
-    var boundedSplits = bounded.newScan().plan().splits();
-    assertTrue(boundedSplits.size() >= 2);
-    var boundedRows = new ArrayList<String>();
-    for (var split : boundedSplits) {
-      var stockRows = new ArrayList<String>();
-      try (var reader = bounded.newRead().createReader(split)) {
-        reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getString(1)));
+    for (boolean failFast : List.of(true, false)) {
+      var boundedTable =
+          chain.copy(
+              java.util.Map.of("scan.fallback-branch.read-fail-fast", Boolean.toString(failFast)));
+      var bounded = boundedTable.newReadBuilder().withProjection(new int[] {0, 3});
+      var boundedSplits = bounded.newScan().plan().splits();
+      assertTrue(boundedSplits.size() >= 2);
+      var boundedRows = new ArrayList<String>();
+      for (var split : boundedSplits) {
+        var stockRows = new ArrayList<String>();
+        try (var reader = bounded.newRead().createReader(split)) {
+          reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getString(1)));
+        }
+        assertFalse(stockRows.isEmpty());
+        assertNativeSplitSuffix(boundedTable, bounded, split, stockRows.size() - 1, stockRows);
+        boundedRows.addAll(stockRows);
       }
-      assertFalse(stockRows.isEmpty());
-      assertNativeSplitSuffix(chain, bounded, split, stockRows.size() - 1, stockRows);
-      boundedRows.addAll(stockRows);
+      assertTrue(boundedRows.contains("4:20260930"));
+      assertTrue(boundedRows.contains("3:20261002"));
     }
-    assertTrue(boundedRows.contains("4:20260930"));
-    assertTrue(boundedRows.contains("3:20261002"));
 
     var output = table("output_rows");
     String query = "INSERT INTO output_rows SELECT k,SUM(v) FROM input_rows WHERE k = 1 GROUP BY k";
@@ -1112,6 +1130,64 @@ class PaimonAlignedCheckpointHandoffTest {
     } finally {
       metrics.close();
     }
+  }
+
+  @Test
+  void boundedChainRetriesMainOnlyAfterTheReleasedSupplementalOpenFails() throws Exception {
+    var batch = createChainTable("none", "parquet", "BIGINT");
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_snapshot` VALUES"
+                + " (1,1,10,'20261001'),(2,1,20,'20261001'),(3,1,30,'20261001')")
+        .await();
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_delta` VALUES (2,2,200,'20261002'),(4,2,40,'20261002')")
+        .await();
+
+    var table =
+        table("input_rows").copy(java.util.Map.of("scan.fallback-branch.read-fail-fast", "false"));
+    var read = table.newReadBuilder().withProjection(new int[] {0, 2});
+    var fallbackSplit =
+        Class.forName("org.apache.paimon.table.FallbackReadFileStoreTable$FallbackSplit");
+    var isFallback = fallbackSplit.getMethod("isFallback");
+    var split =
+        read.newScan().plan().splits().stream()
+            .filter(
+                candidate -> {
+                  var input = PaimonVersion.resolveChainSplit(table, candidate);
+                  return input != null
+                      && input.supplemental != null
+                      && input.split.dataFiles().size() == 2;
+                })
+            .findFirst()
+            .orElseThrow();
+    assertTrue((Boolean) isFallback.invoke(split));
+    var stock = read.newRead();
+    var stockRows = new ArrayList<String>();
+    try (var reader = stock.createReader(split)) {
+      reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getLong(1)));
+    }
+    assertEquals(List.of("1:10", "2:200", "3:30", "4:40"), stockRows);
+    var attempts = new ArrayList<Split>();
+    var failedOpen =
+        (TableRead)
+            Proxy.newProxyInstance(
+                TableRead.class.getClassLoader(),
+                new Class<?>[] {TableRead.class},
+                (proxy, method, args) -> {
+                  assertEquals("createReader", method.getName());
+                  var opening = (Split) args[0];
+                  attempts.add(opening);
+                  if (attempts.size() == 1) {
+                    assertFalse(fallbackSplit.isInstance(opening));
+                    throw new IOException("Injected supplemental branch open failure");
+                  }
+                  assertFalse((Boolean) isFallback.invoke(opening));
+                  return stock.createReader(opening);
+                });
+    assertSplitSuffix(table, read, failedOpen, split, 1, stockRows, ReadMode.DATA, false);
+    assertEquals(2, attempts.size());
   }
 
   private TableEnvironment createChainTable(String changelog, String format, String sequenceType)
