@@ -6,6 +6,7 @@ import org.apache.flink.table.planner.plan.abilities.source.LimitPushDownSpec;
 import org.apache.flink.table.planner.plan.schema.TableSourceTable;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.flink.LogicalTypeConversion;
 import org.apache.paimon.flink.source.DataTableSource;
 import org.apache.paimon.table.FileStoreTable;
@@ -43,7 +44,9 @@ public final class PaimonSourceAdmission {
       return "file.format requires an installed native Parquet or ORC module";
     }
     if (source.isUnbounded()
-        && !(capturedEnumerator && options.isChainTable())
+        && !(capturedEnumerator
+            && (options.isChainTable()
+                || options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE))
         && !table.primaryKeys().isEmpty()
         && options.changelogProducer() == CoreOptions.ChangelogProducer.NONE) {
       return "primary-key tailing requires a changelog producer";
@@ -115,8 +118,15 @@ public final class PaimonSourceAdmission {
         continue;
       }
       if (capturedEnumerator && key.equals("scan.bounded")) continue;
-      if (capturedEnumerator && key.equals(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key()))
+      if (capturedEnumerator
+          && (key.equals(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key())
+              || key.equals(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()))) continue;
+      if (capturedEnumerator
+          && !source.isUnbounded()
+          && (key.equals(FlinkConnectorOptions.SCAN_SPLIT_ENUMERATOR_BATCH_SIZE.key())
+              || key.equals(FlinkConnectorOptions.SCAN_SPLIT_ENUMERATOR_ASSIGN_MODE.key()))) {
         continue;
+      }
       if (capturedEnumerator
           && options.isChainTable()
           && (key.equals("scan.fallback-snapshot-branch")

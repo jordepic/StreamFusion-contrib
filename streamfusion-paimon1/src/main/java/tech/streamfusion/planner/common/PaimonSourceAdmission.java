@@ -59,6 +59,7 @@ public final class PaimonSourceAdmission {
     }
     if (streaming
         && !checkpointKafka
+        && !(capturedEnumerator && options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE)
         && !table.primaryKeys().isEmpty()
         && options.changelogProducer() == CoreOptions.ChangelogProducer.NONE) {
       return "primary-key tailing requires a changelog producer";
@@ -102,8 +103,9 @@ public final class PaimonSourceAdmission {
           .contains(key)) {
         continue;
       }
-      if (capturedEnumerator && key.equals(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key()))
-        continue;
+      if (capturedEnumerator
+          && (key.equals(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key())
+              || key.equals(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()))) continue;
       if (key.equals("orc.timestamp-ltz.legacy.type")
           && java.util.Set.of("true", "false").contains(table.options().get(key))) continue;
       if (key.startsWith("scan.")

@@ -2253,9 +2253,18 @@ data-file footers and the presence of the expected BLOB files.
 A bounded Paimon scan in a streaming job retains its consumed partition predicates.
 For a union with a continuous scan, each stock producer fuses the Arrow adapters along
 its existing edges and the downstream aggregate restores under the stock operator ID.
+The captured Paimon 2.0 bounded enumerator also retains its split assignment mode
+and assignment batch size. Both releases apply `scan.manifest.parallelism` in the
+captured scan while resuming the saved enumerator cursor.
 On Paimon 1.0 and 2.0, `scan.file-creation-time-millis` uses the released enumerator's
 startup file selection. Handoff restores its saved position and the aggregate over the
 selected rows before consuming new snapshots.
+
+The default primary-key `deduplicate` table with `changelog-producer=none` resumes from
+Paimon's saved delta cursor. The native source preserves the row kinds of those delta files.
+Flink's changelog normalization and the downstream aggregate restore their state under the
+original operator IDs. Recovery tests move a row between groups and delete a prior row through
+Parquet with an incremental checkpoint and ORC with a full checkpoint on both Paimon releases.
 
 For file-store sources with a pushed-down SQL `LIMIT`, the native reader counts rows
 already emitted from a restored split toward Paimon's per-reader limit. Flink's

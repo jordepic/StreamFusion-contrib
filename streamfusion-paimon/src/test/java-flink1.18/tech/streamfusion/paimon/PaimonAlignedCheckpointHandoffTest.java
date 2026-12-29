@@ -733,7 +733,10 @@ class PaimonAlignedCheckpointHandoffTest {
     batch.executeSql(
         "CREATE TABLE history(k BIGINT,v BIGINT,ds STRING) PARTITIONED BY(ds)"
             + " WITH ('bucket'='-1','scan.bounded'='true'"
-            + (monitorLimit ? ",'scan.dedicated-split-generation'='true','scan.parallelism'='1'" : "")
+            + (monitorLimit
+                ? ",'scan.dedicated-split-generation'='true','scan.parallelism'='1'"
+                : ",'scan.split-enumerator.batch-size'='1','scan.split-enumerator.mode'='"
+                    + (repeatTail ? "preemptive" : "fair") + "'")
             + ")");
     batch.executeSql("CREATE TABLE tail(k BIGINT,v BIGINT) WITH ('bucket'='-1')");
     batch.executeSql(
@@ -1376,6 +1379,65 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonWriteOperator");
       assertEquals(vertices, fixture.vertices(resumed));
       await(resumed, output, List.of(changelog ? "1:19" : "1:32", "2:34", "3:7"));
+      fixture.cancelAndWait(resumed);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"parquet,true", "orc,false"})
+  @Timeout(150)
+  void primaryKeyDeltaRestoresNormalizerAndAggregateAcrossHandoff(
+      String format, boolean incremental) throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(id BIGINT NOT NULL,k BIGINT NOT NULL,v BIGINT,"
+            + "PRIMARY KEY(id) NOT ENFORCED) WITH ('bucket'='1','write-only'='true',"
+            + "'changelog-producer'='none','continuous.discovery-interval'='100 ms',"
+            + "'scan.manifest.parallelism'='2',"
+            + "'file.format'='" + format + "')");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,total BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','write-only'='true')");
+    var input = table("input_rows");
+    var output = table("output_rows");
+    commit(
+        input,
+        1,
+        GenericRow.of(11L, 1L, 10L),
+        GenericRow.of(12L, 1L, 11L),
+        GenericRow.of(21L, 2L, 30L));
+    String query = "INSERT INTO output_rows SELECT k,SUM(v) FROM input_rows GROUP BY k";
+    var accelerated =
+        new String[] {
+          "NativePaimonSource",
+          "NativeColumnarChangelogNormalizeOperator",
+          "NativeColumnarGroupAggregateOperator",
+          "NativePaimonWriteOperator"
+        };
+    try (var fixture =
+        new CheckpointHandoffFixture(directory.resolve("checkpoints"), incremental)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:21", "2:30"));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      commit(
+          input,
+          2,
+          GenericRow.ofKind(RowKind.UPDATE_AFTER, 11L, 2L, 19L),
+          GenericRow.ofKind(RowKind.UPDATE_AFTER, 21L, 2L, 34L));
+      var handoff = fixture.submit(query, this::openCatalog, checkpoint, true, accelerated);
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of("1:11", "2:53"));
+      var next = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      commit(input, 3, GenericRow.ofKind(RowKind.DELETE, 12L, 1L, 11L), GenericRow.of(31L, 3L, 7L));
+      var resumed = fixture.submit(query, this::openCatalog, next, true, accelerated);
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("2:53", "3:7"));
       fixture.cancelAndWait(resumed);
     }
   }
