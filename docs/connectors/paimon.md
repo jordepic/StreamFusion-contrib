@@ -2196,6 +2196,9 @@ The handoff tests cover Parquet `min` and ORC `last_non_null_value` with overlap
 and verify the change stream after a subsequent StreamFusion checkpoint.
 Native Parquet and ORC readers also apply the deletion vectors carried by released Paimon splits
 before counting rows against the restored cursor.
+For append-only Parquet tables, native reads can resume files written before nullable columns
+were added without defaults. The reader matches the stored fields by ID and supplies nulls
+for the new columns.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this

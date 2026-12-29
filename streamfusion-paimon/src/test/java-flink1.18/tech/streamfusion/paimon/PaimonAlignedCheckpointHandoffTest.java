@@ -339,6 +339,74 @@ class PaimonAlignedCheckpointHandoffTest {
     }
   }
 
+  @Test
+  @Timeout(150)
+  void appendSnapshotResumesAcrossAnAddedNullableColumn() throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(id BIGINT NOT NULL,v BIGINT)"
+            + " WITH ('bucket'='-1','write-only'='true','continuous.discovery-interval'='100 ms')");
+    var oldInput = table("input_rows");
+    batch.executeSql("ALTER TABLE input_rows ADD (extra BIGINT)");
+    var input = table("input_rows");
+    assertTrue(input.schema().id() > oldInput.schema().id());
+    batch.executeSql(
+        "CREATE TABLE output_rows(id BIGINT,v BIGINT) WITH ('bucket'='-1','write-only'='true')");
+    var output = table("output_rows");
+    var query =
+        "INSERT INTO output_rows SELECT id,COALESCE(extra,CAST(-1 AS BIGINT)) FROM input_rows";
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    try (var fixture =
+        new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      commit(oldInput, 1, GenericRow.of(1L, 10L));
+      commit(input, 2, GenericRow.of(2L, 20L, 200L));
+      var schemaIds =
+          input.newReadBuilder().newStreamScan().plan().splits().stream()
+              .map(DataSplit.class::cast)
+              .flatMap(split -> split.dataFiles().stream())
+              .map(file -> file.schemaId())
+              .collect(java.util.stream.Collectors.toSet());
+      assertEquals(java.util.Set.of(oldInput.schema().id(), input.schema().id()), schemaIds);
+      var nativeJob =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(nativeJob));
+      await(nativeJob, output, List.of("1:-1", "2:200"));
+      assertTrue(sourceMetric(metrics, nativeJob, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, nativeJob, "paimonSourceFallbackRows"));
+      var next = fixture.checkpoint(nativeJob);
+      fixture.cancelAndWait(nativeJob);
+
+      commit(input, 3, GenericRow.of(3L, 30L, 300L));
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              next,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:-1", "2:200", "3:300"));
+      assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
+      fixture.checkpoint(resumed);
+      fixture.cancelAndWait(resumed);
+    } finally {
+      metrics.close();
+    }
+  }
+
   private static void assertNativeSystemTableOffset(
       FileStoreTable input, boolean includeSequence, boolean binlog) throws Exception {
     var audit = binlog ? new BinlogTable(input) : new AuditLogTable(input);

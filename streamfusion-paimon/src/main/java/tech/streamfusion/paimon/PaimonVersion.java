@@ -45,6 +45,7 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BlobType;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarBinaryType;
@@ -278,6 +279,10 @@ final class PaimonVersion {
         || hasBlobColumns(table)
         || hasVectorColumns(table)
         || PaimonCheckpointWriter.isPrivilegeProtected(table);
+  }
+
+  static boolean hasFieldDefault(DataField field) {
+    return field.defaultValue() != null;
   }
 
   static boolean hasBlobColumns(FileStoreTable table) {

@@ -39,6 +39,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.LongCounter;
@@ -282,6 +283,11 @@ final class PaimonVersion {
                             || (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                                 && k.endsWith(".sequence-group"))))
         || PaimonCheckpointWriter.isPrivilegeProtected(table);
+  }
+
+  static boolean hasFieldDefault(DataField field) {
+    // This release stores defaults in table options, which require the released reader.
+    return false;
   }
 
   static boolean hasBlobColumns(FileStoreTable table) {

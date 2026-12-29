@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Queue;
 import java.util.Set;
@@ -361,7 +362,7 @@ public final class NativePaimonSplitReader
       return false;
     }
     DataSplit data = (DataSplit) split.split();
-    // Historical schemas retain Java's mapping and filtering.
+    var compatibleSchemas = new HashMap<Long, Boolean>();
     boolean eligible =
         (!primaryKey
                 || data.isStreaming()
@@ -373,7 +374,12 @@ public final class NativePaimonSplitReader
             && data.dataFiles().stream()
                 .allMatch(
                     f ->
-                        f.schemaId() == table.schema().id() && PaimonRustReader.supports(table, f));
+                        PaimonRustReader.supports(table, f)
+                            && (f.schemaId() == table.schema().id()
+                                || (!primaryKey
+                                    && f.fileFormat().equals("parquet")
+                                    && compatibleSchemas.computeIfAbsent(
+                                        f.schemaId(), this::isAdditiveSchema))));
     if (!eligible) return false;
     for (DataFileMeta file : data.dataFiles()) {
       if (file.fileFormat().equals("orc")) {
@@ -383,6 +389,22 @@ public final class NativePaimonSplitReader
       }
     }
     return true;
+  }
+
+  private boolean isAdditiveSchema(long oldSchemaId) {
+    var schemas = table.schemaManager();
+    // The dynamic Flink table can carry session options absent from the stored schema.
+    var current = schemas.schema(table.schema().id());
+    var previous = schemas.schema(oldSchemaId);
+    var oldFields = previous.fields();
+    var newFields = current.fields();
+    // The native Parquet reader maps by field ID and fills new nullable fields with nulls.
+    return oldFields.size() <= newFields.size()
+        && previous.options().equals(current.options())
+        && previous.partitionKeys().equals(current.partitionKeys())
+        && oldFields.equals(newFields.subList(0, oldFields.size()))
+        && newFields.subList(oldFields.size(), newFields.size()).stream()
+            .allMatch(field -> field.type().isNullable() && !PaimonVersion.hasFieldDefault(field));
   }
 
   private NativePaimonFileReader openFile(DataFileMeta file, DataSplit split) throws IOException {
