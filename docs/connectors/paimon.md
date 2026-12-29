@@ -1707,8 +1707,10 @@ product retractions; Paimon 2.0 on Flink 1.18 keeps checked integer arithmetic, 
 2.1/Flink 2.2 adapter follows that release's per-field overflow settings. ORC timestamp
 writes reproduce 1.0's historical `java.sql.Timestamp` calendar conversion for both
 TIMESTAMP and TIMESTAMP_LTZ, while retaining timestamp-instant physical storage for LTZ.
-Field defaults retain the stock source because Paimon 1.0 applies them on reads,
-after merging and schema evolution. Partial-update sequence groups and lookup partial updates
+Aligned handoff applies Paimon 1.0 field defaults to null Arrow values after merging and schema
+evolution. The reader uses Paimon's released default parser and predicate rewrite. Ordinary
+planning and audit or binlog reads with field defaults use the released split decoder.
+Partial-update sequence groups and lookup partial updates
 with `partial-update.remove-record-on-delete=true` also retain the stock source in both modes:
 the released Rust reader validates sequence groups differently from 1.0, and lookup delete
 removal retains both the released source and writer to preserve tombstone-file compatibility.
@@ -2197,7 +2199,7 @@ The handoff tests cover Parquet `min` and ORC `last_non_null_value` with overlap
 and verify the change stream after a subsequent StreamFusion checkpoint.
 Native Parquet and ORC readers also apply the deletion vectors carried by released Paimon splits
 before counting rows against the restored cursor.
-For append-only Parquet tables, native reads can resume files written before nullable columns
+For append-only Parquet and ORC tables, native reads can resume files written before nullable columns
 were added without defaults. The reader matches the stored fields by ID and supplies nulls
 for the new columns.
 For eligible append-only and primary-key Parquet and ORC scans with data predicates, the
@@ -2280,7 +2282,8 @@ use the released reader.
 On Paimon 1.0 and 2.0, ordinary deduplicate tables also resume from historical full or thin
 Parquet and ORC files after these payload changes. Incremental reads use the historical
 file's row kinds and the original split offset. Snapshot reads still select the latest value
-per key. Paimon 1.0 uses the released reader for historical tables with field defaults.
+per key. Paimon 1.0 fills read defaults in native append and deduplicate batches after
+decoding supported historical Parquet and ORC layouts.
 Tests cover every widening between `TINYINT`, `SMALLINT`, `INT` and `BIGINT` in Parquet
 and ORC, including null and negative values, and merge a snapshot branch with narrower
 stored values into a delta branch. Full-job tests on both releases restore stock Flink 1.18
@@ -2308,8 +2311,9 @@ data files and separate ORC input changelogs in the same job. Recovery tests ver
 committed rows and native format markers after both restores.
 The partial-update lookup writer uses the released merge to remove records on delete. The ORC
 fixture observes deletes and reinserts across both restores on Paimon 1.0 and 2.0.
-On Paimon 1.0, the captured reader applies sequence groups and field defaults before producing
-Arrow. A continuation test checks default values and out-of-order updates through both restores.
+On Paimon 1.0, the released reader handles partial-update sequence groups before producing
+Arrow. Separate continuation tests check native field defaults for historical append and
+deduplicate files through both restores, including scans that filter on a defaulted column.
 
 For timestamp precision 7–9, the Arrow source uses Paimon's TableRead to preserve dates outside
 the range of an epoch-nanosecond integer. The writer uses native Parquet or ORC encoding. Append

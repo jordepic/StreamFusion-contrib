@@ -519,14 +519,18 @@ class PaimonAlignedCheckpointHandoffTest {
   }
 
   @ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  @CsvSource({"parquet,false", "parquet,true", "orc,false", "orc,true"})
   @Timeout(150)
-  void appendSnapshotResumesAcrossAnAddedNullableColumn(boolean filtered) throws Exception {
+  void appendSnapshotResumesAcrossAnAddedNullableColumn(String format, boolean filtered)
+      throws Exception {
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     batch.executeSql(
         "CREATE TABLE input_rows(id BIGINT NOT NULL,v BIGINT)"
-            + " WITH ('bucket'='-1','write-only'='true','continuous.discovery-interval'='100 ms')");
+            + " WITH ('bucket'='-1','write-only'='true','continuous.discovery-interval'='100 ms',"
+            + "'file.format'='"
+            + format
+            + "')");
     var oldInput = table("input_rows");
     batch.executeSql("ALTER TABLE input_rows ADD (extra BIGINT)");
     var input = table("input_rows");
@@ -2620,6 +2624,118 @@ class PaimonAlignedCheckpointHandoffTest {
       await(resumed, output, List.of("1:51", "2:21", "3:101"));
       fixture.cancelAndWait(resumed);
     }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "parquet,false,true", "parquet,true,true", "orc,false,true", "orc,true,true",
+    "parquet,false,false", "parquet,true,false", "orc,false,false", "orc,true,false"
+  })
+  @Timeout(150)
+  void legacyReadDefaultsStayNativeAcrossSchemaEvolution(
+      String format, boolean filtered, boolean keyed) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(!paimonOptionExists("BLOB_FIELD"));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,label STRING"
+            + (keyed ? ",PRIMARY KEY(k) NOT ENFORCED" : "")
+            + ") WITH ('bucket'='1','write-only'='true',"
+            + (keyed ? "'changelog-producer'='input'," : "'bucket-key'='k',")
+            + "'continuous.discovery-interval'='100 ms','file.format'='"
+            + format
+            + "')");
+    var historical = table("input_rows");
+    batch.executeSql("ALTER TABLE input_rows ADD (score BIGINT)");
+    batch.executeSql(
+        "ALTER TABLE input_rows SET"
+            + " ('fields.label.default-value'='missing','fields.score.default-value'='91')");
+    var input = table("input_rows");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,label STRING,score BIGINT,PRIMARY KEY(k) NOT"
+            + " ENFORCED) WITH ('bucket'='1','write-only'='true')");
+    var output = table("output_rows");
+    var query =
+        "INSERT INTO output_rows SELECT k,label,score FROM input_rows"
+            + (filtered ? " WHERE score >= 90" : "");
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    try (var fixture =
+        new CheckpointHandoffFixture(
+            directory.resolve("checkpoints"), format.equals("orc"), 250, 4, metrics)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      var vertices = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      commit(
+          historical,
+          1,
+          GenericRow.of(1L, null),
+          GenericRow.of(2L, BinaryString.fromString("old")));
+      commit(
+          input,
+          2,
+          GenericRow.of(3L, null, 5L),
+          GenericRow.of(4L, BinaryString.fromString("current"), null));
+      var expected = new ArrayList<>(List.of("1:missing:91", "2:old:91"));
+      if (!filtered) expected.add("3:missing:5");
+      expected.add("4:current:91");
+      var nativeJob =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(vertices, fixture.vertices(nativeJob));
+      await(nativeJob, output, expected, PaimonAlignedCheckpointHandoffTest::defaultRows);
+      assertTrue(sourceMetric(metrics, nativeJob, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, nativeJob, "paimonSourceFallbackRows"));
+      var next = fixture.checkpoint(nativeJob);
+      fixture.cancelAndWait(nativeJob);
+
+      commit(
+          input,
+          3,
+          GenericRow.of(5L, BinaryString.fromString("later"), null),
+          GenericRow.of(6L, null, 100L));
+      expected.add("5:later:91");
+      expected.add("6:missing:100");
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              next,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(vertices, fixture.vertices(resumed));
+      await(resumed, output, expected, PaimonAlignedCheckpointHandoffTest::defaultRows);
+      assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
+      fixture.checkpoint(resumed);
+      fixture.cancelAndWait(resumed);
+    } finally {
+      metrics.close();
+    }
+  }
+
+  private static List<String> defaultRows(FileStoreTable table) throws Exception {
+    var read = table.newReadBuilder();
+    var rows = new ArrayList<String>();
+    try (var reader = read.newRead().createReader(read.newScan().plan())) {
+      reader.forEachRemaining(
+          row ->
+              rows.add(
+                  row.getLong(0)
+                      + ":"
+                      + (row.isNullAt(1) ? "null" : row.getString(1))
+                      + ":"
+                      + (row.isNullAt(2) ? "null" : row.getLong(2))));
+    }
+    Collections.sort(rows);
+    return rows;
   }
 
   @Test

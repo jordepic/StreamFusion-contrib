@@ -375,9 +375,7 @@ final class PaimonVersion {
 
   static DataSplit bindHistoricalKeyedSchemas(FileStoreTable table, DataSplit split) {
     var historical = PaimonReadPreflight.historicalKeyedSchemas(table, split);
-    if (historical.isEmpty()
-        || historical.values().stream().anyMatch(schema -> hasLegacyDefaults(schema.options())))
-      return split;
+    if (historical.isEmpty()) return split;
     return new HistoricalDataSplit(split, historical);
   }
 
@@ -455,15 +453,59 @@ final class PaimonVersion {
     }
   }
 
-  private static boolean hasLegacyDefaults(Map<String, String> options) {
-    return options.keySet().stream()
-        .anyMatch(key -> key.startsWith("fields.") && key.endsWith(".default-value"));
+  static boolean appliesReadDefaults(FileStoreTable table) {
+    return !table.coreOptions().getFieldDefaultValues().isEmpty();
+  }
+
+  static boolean additiveOptionsMatch(TableSchema previous, TableSchema current) {
+    return optionsWithoutReadDefaults(previous).equals(optionsWithoutReadDefaults(current));
+  }
+
+  private static Map<String, String> optionsWithoutReadDefaults(TableSchema schema) {
+    var options = new java.util.HashMap<>(schema.options());
+    options.keySet().removeIf(key -> key.startsWith("fields.") && key.endsWith(".default-value"));
+    return options;
+  }
+
+  static Predicate readPredicate(FileStoreTable table, Predicate filter) {
+    return org.apache.paimon.operation.DefaultValueAssigner.create(table.schema())
+        .handlePredicate(filter);
+  }
+
+  static VectorSchemaRoot readDefaults(
+      FileStoreTable table, org.apache.flink.table.types.logical.RowType type) throws IOException {
+    var projection = (RowType) org.apache.paimon.flink.LogicalTypeConversion.toDataType(type);
+    var assigner =
+        org.apache.paimon.operation.DefaultValueAssigner.create(table.schema())
+            .handleReadRowType(projection);
+    if (!assigner.needToAssign()) return null;
+    var empty = new org.apache.paimon.data.GenericRow(type.getFieldCount());
+    var input =
+        new org.apache.paimon.utils.IteratorRecordReader<InternalRow>(
+            List.<InternalRow>of(empty).iterator());
+    try (var reader = assigner.assignFieldsDefaultValue(input)) {
+      var batch = reader.readBatch();
+      try {
+        var nullable =
+            org.apache.flink.table.types.logical.RowType.of(
+                type.getFields().stream()
+                    .map(field -> field.getType().copy(true))
+                    .toArray(org.apache.flink.table.types.logical.LogicalType[]::new),
+                type.getFieldNames().toArray(String[]::new));
+        return tech.streamfusion.operator.RowDataArrowConverter.write(
+            List.of(new org.apache.paimon.flink.FlinkRowData(batch.next())),
+            nullable,
+            tech.streamfusion.operator.NativeAllocator.SHARED,
+            false);
+      } finally {
+        batch.releaseBatch();
+      }
+    }
   }
 
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
     var options = table.coreOptions();
     return PaimonCheckpointWriter.lookupDeletes(options)
-        || hasLegacyDefaults(table.options())
         || (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
             && table.options().keySet().stream()
                 .anyMatch(k -> k.startsWith("fields.") && k.endsWith(".sequence-group")))
@@ -471,7 +513,7 @@ final class PaimonVersion {
   }
 
   static boolean hasFieldDefault(DataField field) {
-    // This release stores defaults in table options, which require the released reader.
+    // This release stores defaults in table options and applies them after reading.
     return false;
   }
 

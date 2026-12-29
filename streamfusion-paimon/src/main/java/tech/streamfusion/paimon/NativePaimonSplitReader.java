@@ -56,6 +56,9 @@ public final class NativePaimonSplitReader
   private final RowType outputType;
   private final boolean primaryKey;
   private final boolean releasedSplitRead;
+  private final boolean appliesReadDefaults;
+  private boolean loadedDefaults;
+  private VectorSchemaRoot defaults;
   private final int batchRows;
   private final int rowtimeIndex;
   private final WatermarkExpression.Evaluator watermarkExpression;
@@ -197,6 +200,7 @@ public final class NativePaimonSplitReader
     // Paimon's TableRead and the Arrow timestamp components preserve the wider Flink range.
     this.releasedSplitRead =
         PaimonVersion.requiresReleasedSplitRead(table) || hasHighPrecisionTimestamp(outputType);
+    this.appliesReadDefaults = PaimonVersion.appliesReadDefaults(table);
     this.releasedRow = PaimonVersion.releasedRowView(table, readType);
     this.batchRows = batchRows;
     this.rowtimeIndex = rowtimeIndex;
@@ -249,7 +253,8 @@ public final class NativePaimonSplitReader
       if (remainingRows != Long.MAX_VALUE) remainingRows = Math.max(0, remainingRows - skip);
       if (remainingRows == 0 && skip == 0) return finishSplit();
       var split = current.split();
-      if (!releasedSplitRead) {
+      if (!releasedSplitRead
+          && (!appliesReadDefaults || readMode == NativePaimonSource.ReadMode.DATA)) {
         if (PaimonVersion.isChainRead(table)) {
           var chain =
               readMode == NativePaimonSource.ReadMode.DATA
@@ -301,6 +306,7 @@ public final class NativePaimonSplitReader
       }
       if (remainingRows != Long.MAX_VALUE) remainingRows -= count;
       boolean decodedNatively = rust != null || snapshot != null || overwrite != null;
+      if (decodedNatively && appliesReadDefaults) root = applyReadDefaults(root);
       var decodedRows = decodedNatively ? nativeRows : fallbackRows;
       if (decodedRows != null) decodedRows.inc(root.getRowCount());
       var kinds = root.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
@@ -325,6 +331,45 @@ public final class NativePaimonSplitReader
     if (snapshot != null) return snapshot.next();
     if (rust != null) return rust.next();
     return javaBatch();
+  }
+
+  private VectorSchemaRoot applyReadDefaults(VectorSchemaRoot input) throws IOException {
+    var replacements = new ArrayList<FieldVector>();
+    try {
+      if (!loadedDefaults) {
+        defaults = PaimonVersion.readDefaults(table, nativeDecodeType);
+        loadedDefaults = true;
+      }
+      if (defaults == null) return input;
+      var vectors = new ArrayList<>(input.getFieldVectors());
+      for (int field = 0; field < defaults.getFieldVectors().size(); field++) {
+        var value = defaults.getVector(field);
+        var source = input.getVector(field);
+        if (value.isNull(0) || source.getNullCount() == 0) continue;
+        var target = source.getField().createVector(NativeAllocator.SHARED);
+        replacements.add(target);
+        target.setInitialCapacity(input.getRowCount());
+        target.allocateNew();
+        for (int row = 0; row < input.getRowCount(); row++) {
+          if (source.isNull(row)) target.copyFromSafe(0, row, value);
+          else target.copyFromSafe(row, row, source);
+        }
+        target.setValueCount(input.getRowCount());
+        vectors.set(field, target);
+      }
+      if (replacements.isEmpty()) return input;
+      for (int field = 0; field < vectors.size(); field++)
+        if (vectors.get(field) != input.getVector(field)) input.getVector(field).close();
+      return new VectorSchemaRoot(input.getSchema(), vectors, input.getRowCount());
+    } catch (IOException | RuntimeException | Error failure) {
+      try {
+        org.apache.flink.util.IOUtils.closeAll(
+            input, () -> org.apache.flink.util.IOUtils.closeAll(replacements));
+      } catch (Exception | Error cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+      throw failure;
+    }
   }
 
   private Records finishSplit() throws IOException {
@@ -625,7 +670,6 @@ public final class NativePaimonSplitReader
                             && (f.schemaId() == fileTable.schema().id()
                                 || historical.containsKey(f.schemaId())
                                 || (!primaryKey
-                                    && f.fileFormat().equals("parquet")
                                     && compatibleSchemas.computeIfAbsent(
                                         f.schemaId(), id -> isAdditiveSchema(fileTable, id)))));
     if (!eligible) return false;
@@ -646,9 +690,9 @@ public final class NativePaimonSplitReader
     var previous = schemas.schema(oldSchemaId);
     var oldFields = previous.fields();
     var newFields = current.fields();
-    // The native Parquet reader maps by field ID and fills new nullable fields with nulls.
+    // The native reader maps by field ID and fills new nullable fields with nulls.
     return oldFields.size() <= newFields.size()
-        && previous.options().equals(current.options())
+        && PaimonVersion.additiveOptionsMatch(previous, current)
         && previous.partitionKeys().equals(current.partitionKeys())
         && oldFields.equals(newFields.subList(0, oldFields.size()))
         && newFields.subList(oldFields.size(), newFields.size()).stream()
@@ -659,6 +703,10 @@ public final class NativePaimonSplitReader
       FileStoreTable fileTable, DataFileMeta file, DataSplit split) throws IOException {
     var decodeType = readMode.fileProjection(nativeDecodeType);
     var physical = PaimonVersion.historicalKeyedSchemas(split).get(file.schemaId());
+    if (physical == null && !primaryKey && file.schemaId() != fileTable.schema().id()) {
+      // Admission has already verified this additive schema. Estimate only stored columns.
+      physical = fileTable.schemaManager().schema(file.schemaId());
+    }
     if (physical != null) {
       var projection =
           (org.apache.paimon.types.RowType) LogicalTypeConversion.toDataType(decodeType);
@@ -768,7 +816,9 @@ public final class NativePaimonSplitReader
 
   @Override
   public void close() throws Exception {
-    try {
+    var assignedDefaults = defaults;
+    defaults = null;
+    try (assignedDefaults) {
       closeCurrent();
     } finally {
       if (watermarkExpression != null) {

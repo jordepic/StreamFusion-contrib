@@ -155,6 +155,8 @@ public final class NativePaimonSource
             ? "Paimon uses the released split decoder for unsupported chain merges, branch schemas,"
                 + " or split layouts"
             : null;
+    if (readMode != ReadMode.DATA && PaimonVersion.appliesReadDefaults(table))
+      return "Paimon system tables with read-time defaults use the released split decoder";
     if (NativePaimonOverwriteReader.keepsStockOffsets(read, partitions)) return chainReason;
     var selection =
         readMode == ReadMode.DATA

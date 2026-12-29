@@ -901,6 +901,23 @@ final class PaimonVersion {
         || PaimonCheckpointWriter.isPrivilegeProtected(table);
   }
 
+  static boolean appliesReadDefaults(FileStoreTable table) {
+    return false;
+  }
+
+  static boolean additiveOptionsMatch(TableSchema previous, TableSchema current) {
+    return previous.options().equals(current.options());
+  }
+
+  static Predicate readPredicate(FileStoreTable table, Predicate filter) {
+    return filter;
+  }
+
+  static VectorSchemaRoot readDefaults(
+      FileStoreTable table, org.apache.flink.table.types.logical.RowType type) throws IOException {
+    return null;
+  }
+
   static boolean hasFieldDefault(DataField field) {
     return fieldDefault(field) != null;
   }

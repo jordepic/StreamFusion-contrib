@@ -106,7 +106,9 @@ final class PaimonFileSelection {
       var filter = (Predicate) field.get(read);
       if (filter == null || hasReaderSelection(read)) return null;
       if (table.partitionKeys().containsAll(read.readType().getFieldNames())) return null;
-      return new PaimonFileSelection(table, read.readType(), PredicateBuilder.splitAnd(filter));
+      filter = PaimonVersion.readPredicate(table, filter);
+      return new PaimonFileSelection(
+          table, read.readType(), filter == null ? List.of() : PredicateBuilder.splitAnd(filter));
     } catch (ReflectiveOperationException incompatible) {
       return null;
     }
