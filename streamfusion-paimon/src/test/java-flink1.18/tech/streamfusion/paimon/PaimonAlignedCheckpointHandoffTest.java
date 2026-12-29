@@ -745,7 +745,7 @@ class PaimonAlignedCheckpointHandoffTest {
                   seqSplit.dataFiles(), PaimonVersion.keyComparator(sequenceOrdered))
               .partition();
       assertNull(
-          selection.mergedRanges(seqSplit, sections),
+          selection.mergedRanges(seqSplit, sections, false),
           "the native merge must keep stock snapshot-based sequence ordering");
     }
     var stock = new ArrayList<String>();
@@ -1004,31 +1004,7 @@ class PaimonAlignedCheckpointHandoffTest {
   @Timeout(150)
   void chainTableContinuesFromSnapshotToDeltaAcrossHandoffs(String changelog, String format)
       throws Exception {
-    org.junit.jupiter.api.Assumptions.assumeTrue(
-        java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
-            .anyMatch(field -> field.getName().equals("CHAIN_TABLE_ENABLED")));
-    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
-    openCatalog(batch);
-    batch.executeSql(
-        "CREATE TABLE input_rows(k BIGINT NOT NULL,seq BIGINT,v BIGINT,ds STRING NOT NULL,"
-            + "PRIMARY KEY(ds,k) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
-            + "'chain-table.enabled'='true','sequence.field'='seq','bucket-key'='k','bucket'='1',"
-            + "'partition.timestamp-pattern'='$ds','partition.timestamp-formatter'='yyyyMMdd',"
-            + "'scan.fallback-branch.read-fail-fast'='true','file.format'='"
-            + format
-            + "','continuous.discovery-interval'='100 ms','changelog-producer'='"
-            + changelog
-            + "')");
-    batch.executeSql("CALL sys.create_branch('default.input_rows','snapshot')").await();
-    batch.executeSql("CALL sys.create_branch('default.input_rows','delta')").await();
-    for (String name :
-        List.of("input_rows", "input_rows$branch_snapshot", "input_rows$branch_delta")) {
-      batch.executeSql(
-          "ALTER TABLE `"
-              + name
-              + "` SET ('scan.fallback-snapshot-branch'='snapshot',"
-              + "'scan.fallback-delta-branch'='delta')");
-    }
+    var batch = createChainTable(changelog, format);
     batch.executeSql(
         "CREATE TABLE output_rows(k BIGINT NOT NULL,total BIGINT,"
             + "PRIMARY KEY(k) NOT ENFORCED) WITH ('bucket'='1','write-only'='true')");
@@ -1138,8 +1114,104 @@ class PaimonAlignedCheckpointHandoffTest {
     }
   }
 
+  private TableEnvironment createChainTable(String changelog, String format) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
+            .anyMatch(field -> field.getName().equals("CHAIN_TABLE_ENABLED")));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,seq BIGINT,v BIGINT,ds STRING NOT NULL,"
+            + "PRIMARY KEY(ds,k) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
+            + "'chain-table.enabled'='true','sequence.field'='seq','bucket-key'='k','bucket'='1',"
+            + "'partition.timestamp-pattern'='$ds','partition.timestamp-formatter'='yyyyMMdd',"
+            + "'scan.fallback-branch.read-fail-fast'='true','file.format'='"
+            + format
+            + "','continuous.discovery-interval'='100 ms','changelog-producer'='"
+            + changelog
+            + "')");
+    batch.executeSql("CALL sys.create_branch('default.input_rows','snapshot')").await();
+    batch.executeSql("CALL sys.create_branch('default.input_rows','delta')").await();
+    for (String name :
+        List.of("input_rows", "input_rows$branch_snapshot", "input_rows$branch_delta")) {
+      batch.executeSql(
+          "ALTER TABLE `"
+              + name
+              + "` SET ('scan.fallback-snapshot-branch'='snapshot',"
+              + "'scan.fallback-delta-branch'='delta')");
+    }
+    return batch;
+  }
+
+  @ParameterizedTest
+  @CsvSource({"parquet,false", "orc,false", "parquet,true", "orc,true"})
+  void restoresOverlappingChainTombstonesByStockSequenceOrder(String format, boolean tied)
+      throws Exception {
+    var batch = createChainTable("none", format);
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_snapshot` VALUES"
+                + " (1,1,10,'20261001'),(2,9,200,'20261001'),"
+                + "(3,1,30,'20261001'),(4,1,40,'20261001')")
+        .await();
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_delta` VALUES"
+                + " (1,"
+                + (tied ? 1 : 6)
+                + ",60,'20261002'),(2,2,20,'20261002'),"
+                + "(4,6,46,'20261002'),(5,2,50,'20261002')")
+        .await();
+    var table =
+        table("input_rows").copy(java.util.Map.of("chain-table.streaming.merge-snapshot", "true"));
+    for (boolean filtered : List.of(false, true)) {
+      var read = table.newReadBuilder().withProjection(new int[] {0, 2});
+      if (filtered) read.withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 2L));
+      var plan = read.newStreamScan().plan();
+      assertEquals(1, plan.splits().size());
+      var split = chainWithDeletion(plan.splits().get(0), "delta", 0, 1);
+      var stockRows = new ArrayList<String>();
+      try (var reader = read.newRead().createReader(split)) {
+        reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getLong(1)));
+      }
+      var expected = List.of("2:200", "3:30", "4:46", "5:50");
+      if (tied && !filtered) {
+        assertEquals(List.of("1:10", "2:200", "3:30", "4:46", "5:50"), stockRows);
+      } else if (tied) {
+        assertEquals(
+            expected,
+            stockRows.stream()
+                .filter(row -> !row.startsWith("1:"))
+                .collect(java.util.stream.Collectors.toList()));
+      } else {
+        assertEquals(expected, stockRows);
+      }
+      assertNativeSplitSuffix(table, read, split, 0, stockRows);
+      assertNativeSplitSuffix(table, read, split, 2, stockRows);
+
+      var unmasked = plan.splits().get(0);
+      var stockUnmasked = new ArrayList<String>();
+      try (var reader = read.newRead().createReader(unmasked)) {
+        reader.forEachRemaining(row -> stockUnmasked.add(row.getLong(0) + ":" + row.getLong(1)));
+      }
+      assertNativeSplitSuffix(table, read, unmasked, 1, stockUnmasked);
+    }
+  }
+
   private void assertNativeDisjointChainDeletion(FileStoreTable table, Split split)
       throws Exception {
+    var chain = chainWithDeletion(split, "snapshot", 0);
+    var read = table.newReadBuilder().withProjection(new int[] {0, 3});
+    var stockRows = new ArrayList<String>();
+    try (var reader = read.newRead().createReader(chain)) {
+      reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getString(1)));
+    }
+    assertEquals(List.of("2:20261002", "3:20261002"), stockRows);
+    assertNativeSplitSuffix(table, read, chain, 0, stockRows);
+    assertNativeSplitSuffix(table, read, chain, 1, stockRows);
+  }
+
+  private Split chainWithDeletion(Split split, String branch, long... positions) throws Exception {
     var type = split.getClass();
     @SuppressWarnings("unchecked")
     var files =
@@ -1149,46 +1221,41 @@ class PaimonAlignedCheckpointHandoffTest {
     var branches =
         (java.util.Map<String, String>) type.getMethod("fileBranchMapping").invoke(split);
     assertEquals(2, files.size());
-    int snapshot = branches.get(files.get(0).fileName()).equals("snapshot") ? 0 : 1;
+    int target = branches.get(files.get(0).fileName()).equals(branch) ? 0 : 1;
     // The fixture file contains two distinct keys. Promote it to the layout of a sorted run.
-    if (files.get(snapshot).level() == 0) files.set(snapshot, files.get(snapshot).upgrade(1));
+    if (files.get(target).level() == 0) files.set(target, files.get(target).upgrade(1));
     var vector = new org.apache.paimon.deletionvectors.BitmapDeletionVector();
-    vector.delete(0);
-    var path = directory.resolve("snapshot-deletion-vector");
+    for (long position : positions) vector.delete(position);
+    var path = directory.resolve(branch + "-deletion-vector");
     int length;
     try (var output = new java.io.DataOutputStream(java.nio.file.Files.newOutputStream(path))) {
       length =
-          (int) vector.getClass().getMethod("serializeTo", java.io.DataOutputStream.class)
-              .invoke(vector, output);
+          (int)
+              vector
+                  .getClass()
+                  .getMethod("serializeTo", java.io.DataOutputStream.class)
+                  .invoke(vector, output);
     }
     var deletion =
-        new org.apache.paimon.table.source.DeletionFile(path.toUri().toString(), 0, length, 1L);
+        new org.apache.paimon.table.source.DeletionFile(
+            path.toUri().toString(), 0, length, (long) positions.length);
     var deletions =
         new ArrayList<org.apache.paimon.table.source.DeletionFile>(
             java.util.Collections.nCopies(files.size(), null));
-    deletions.set(snapshot, deletion);
-    var chain =
-        (Split)
-            type.getConstructor(
-                    org.apache.paimon.data.BinaryRow.class,
-                    List.class,
-                    java.util.Map.class,
-                    java.util.Map.class,
-                    List.class)
-                .newInstance(
-                    type.getMethod("logicalPartition").invoke(split),
-                    files,
-                    branches,
-                    type.getMethod("fileBucketPathMapping").invoke(split),
-                    deletions);
-    var read = table.newReadBuilder().withProjection(new int[] {0, 3});
-    var stockRows = new ArrayList<String>();
-    try (var reader = read.newRead().createReader(chain)) {
-      reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getString(1)));
-    }
-    assertEquals(List.of("2:20261002", "3:20261002"), stockRows);
-    assertNativeSplitSuffix(table, read, chain, 0, stockRows);
-    assertNativeSplitSuffix(table, read, chain, 1, stockRows);
+    deletions.set(target, deletion);
+    return (Split)
+        type.getConstructor(
+                org.apache.paimon.data.BinaryRow.class,
+                List.class,
+                java.util.Map.class,
+                java.util.Map.class,
+                List.class)
+            .newInstance(
+                type.getMethod("logicalPartition").invoke(split),
+                files,
+                branches,
+                type.getMethod("fileBucketPathMapping").invoke(split),
+                deletions);
   }
 
   @Test

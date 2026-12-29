@@ -40,6 +40,7 @@ import org.apache.paimon.io.SimpleStatsProducer;
 import org.apache.paimon.io.SingleFileWriter;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.memory.MemoryPoolFactory;
+import org.apache.paimon.mergetree.compact.IntervalPartition;
 import org.apache.paimon.mergetree.compact.aggregate.FieldAggregator;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.metrics.MetricRegistry;
@@ -434,9 +435,9 @@ final class PaimonVersion {
     var snapshot = branches.wrapped();
     var deletionFiles = chain.deletionFiles().orElse(null);
     if (requiresReleasedSplitRead(snapshot)
+        || !hasKeyValueStore(delta)
         || !sameChainSchema(snapshot, delta)
-        || !chainDeletionRangesAreDisjoint(delta, chain.dataFiles(), deletionFiles)) return null;
-
+        || (deletionFiles != null && deletionFiles.size() != chain.dataFiles().size())) return null;
     var files = new java.util.ArrayList<DataFileMeta>();
     for (var file : chain.dataFiles()) {
       var branch = chain.fileBranchMapping().get(file.fileName());
@@ -455,6 +456,12 @@ final class PaimonVersion {
               ? file
               : file.newExternalPath(new Path(bucket, file.fileName()).toString()));
     }
+    boolean selectWinners = !chainDeletionRangesAreDisjoint(delta, files, deletionFiles);
+    if (!selectWinners
+        && delta.coreOptions().mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE) {
+      var sections = new IntervalPartition(files, keyComparator(delta)).partition();
+      selectWinners = sections.stream().anyMatch(PaimonReadPreflight::overlappingSequences);
+    }
     // This image is local to decoding. Serialized split offsets still refer to the ChainSplit.
     var splitImage =
         DataSplit.builder()
@@ -466,13 +473,12 @@ final class PaimonVersion {
             .isStreaming(false)
             .rawConvertible(false);
     if (deletionFiles != null) splitImage.withDataDeletionFiles(deletionFiles);
-    return new NativePaimonSplitReader.ChainInput(delta, splitImage.build(), true);
+    return new NativePaimonSplitReader.ChainInput(delta, splitImage.build(), true, selectWinners);
   }
 
   private static boolean chainDeletionRangesAreDisjoint(
       FileStoreTable table, List<DataFileMeta> files, List<DeletionFile> deletions) {
     if (deletions == null || deletions.stream().allMatch(java.util.Objects::isNull)) return true;
-    if (files.size() != deletions.size()) return false;
     var keys = keyComparator(table);
     // The released chain merge exposes deleted positions as tombstones. Native filtering
     // can drop one only when it cannot suppress another occurrence of the same primary key.

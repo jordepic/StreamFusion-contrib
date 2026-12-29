@@ -251,13 +251,13 @@ public final class NativePaimonSplitReader
                   ? PaimonVersion.resolveChainSplit(table, split)
                   : null;
           if (chain != null) {
-            openNative(chain.table, chain.split, false);
+            openNative(chain.table, chain.split, false, chain.selectWinners);
             if (chain.useLogicalPartition && (rust != null || snapshot != null)) {
               chainPartition = chain.split.partition();
             }
           }
         } else {
-          openNative(table, split, nativeOverwrites);
+          openNative(table, split, nativeOverwrites, false);
         }
       }
       blobViews =
@@ -438,21 +438,38 @@ public final class NativePaimonSplitReader
     final FileStoreTable table;
     final DataSplit split;
     final boolean useLogicalPartition;
+    final boolean selectWinners;
 
     ChainInput(FileStoreTable table, DataSplit split) {
-      this(table, split, false);
+      this(table, split, false, false);
     }
 
-    ChainInput(FileStoreTable table, DataSplit split, boolean useLogicalPartition) {
+    ChainInput(
+        FileStoreTable table, DataSplit split, boolean useLogicalPartition, boolean selectWinners) {
       this.table = table;
       this.split = split;
       this.useLogicalPartition = useLogicalPartition;
+      this.selectWinners = selectWinners;
     }
   }
 
-  private void openNative(FileStoreTable fileTable, Split split, boolean allowOverwrite)
+  private void openNative(
+      FileStoreTable fileTable, Split split, boolean allowOverwrite, boolean selectWinners)
       throws IOException {
     var data = split instanceof DataSplit ? (DataSplit) split : null;
+    if (selectWinners) {
+      var selection =
+          nativePredicateRead
+              ? PaimonFileSelection.unfiltered(fileTable, org.apache.paimon.types.RowType.of())
+              : fileSelection == null ? null : fileSelection.withTable(fileTable);
+      if (nativeSnapshotsEnabled && selection != null) {
+        snapshot =
+            NativePaimonSnapshotReader.create(
+                fileTable, data, nativeDecodeType, batchRows, readMode, selection, true);
+        if (snapshot != null) nativeSnapshots++;
+      }
+      return;
+    }
     boolean splitWithOrcDeletes = data != null && hasOrcDeletes(data);
     var mergedEvolutionKeepsOffsets =
         !nativePredicateRead

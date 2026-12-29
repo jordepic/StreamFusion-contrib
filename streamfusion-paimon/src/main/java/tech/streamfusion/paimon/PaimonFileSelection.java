@@ -314,10 +314,11 @@ final class PaimonFileSelection {
       }
     }
     var physicalMapping = mapping;
-    return collectRanges(split, file -> physicalMapping);
+    return collectRanges(split, file -> physicalMapping, false);
   }
 
-  Selection mergedRanges(DataSplit split, List<List<SortedRun>> sections) throws IOException {
+  Selection mergedRanges(DataSplit split, List<List<SortedRun>> sections, boolean selectsRows)
+      throws IOException {
     var options = table.coreOptions();
     if (!eligibleFiles(split) || PaimonVersion.snapshotSequenceOrdering(options)) return null;
     try {
@@ -339,7 +340,7 @@ final class PaimonFileSelection {
         }
       }
       if (mappingByFile.size() != split.dataFiles().size()) return null;
-      return collectRanges(split, file -> mappingByFile.get(file.fileName()));
+      return collectRanges(split, file -> mappingByFile.get(file.fileName()), selectsRows);
     } catch (ReflectiveOperationException incompatible) {
       return null;
     }
@@ -356,14 +357,16 @@ final class PaimonFileSelection {
   }
 
   private Selection collectRanges(
-      DataSplit split, Function<DataFileMeta, FormatReaderMapping.Builder> mapping)
+      DataSplit split,
+      Function<DataFileMeta, FormatReaderMapping.Builder> mapping,
+      boolean selectsRows)
       throws IOException {
     var selection = new Selection();
     var deletes = split.deletionFiles().orElse(List.of());
     long fileOffset = 0;
     for (int index = 0; index < split.dataFiles().size(); index++) {
       var file = split.dataFiles().get(index);
-      boolean hasDeletes = index < deletes.size() && deletes.get(index) != null;
+      boolean hasDeletes = selectsRows || index < deletes.size() && deletes.get(index) != null;
       if (!appendRanges(split, file, mapping.apply(file), fileOffset, hasDeletes, selection)) {
         return null;
       }

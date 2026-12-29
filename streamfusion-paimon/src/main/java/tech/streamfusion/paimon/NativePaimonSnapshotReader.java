@@ -60,6 +60,18 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       NativePaimonSource.ReadMode readMode,
       PaimonFileSelection selection)
       throws IOException {
+    return create(table, split, outputType, batchRows, readMode, selection, false);
+  }
+
+  static NativePaimonSnapshotReader create(
+      FileStoreTable table,
+      DataSplit split,
+      org.apache.flink.table.types.logical.RowType outputType,
+      int batchRows,
+      NativePaimonSource.ReadMode readMode,
+      PaimonFileSelection selection,
+      boolean selectChainWinners)
+      throws IOException {
     CoreOptions options = table.coreOptions();
     boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
     boolean aggregate = options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
@@ -131,7 +143,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
         new IntervalPartition(split.dataFiles(), PaimonVersion.keyComparator(table)).partition();
     for (List<SortedRun> section : sections) {
       if (section.size() > Math.min(256, options.sortSpillThreshold())
-          || PaimonReadPreflight.overlappingSequences(section)) {
+          || (!selectChainWinners && PaimonReadPreflight.overlappingSequences(section))) {
         return null;
       }
     }
@@ -141,7 +153,12 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       return null;
     }
     if (selection != null) {
-      reader.selectedRows = selection.mergedRanges(split, sections);
+      reader.selectedRows = selection.mergedRanges(split, sections, selectChainWinners);
+      if (reader.selectedRows == null) return null;
+    }
+    if (selectChainWinners) {
+      reader.selectedRows =
+          PaimonChainSelection.select(table, split, sections, reader.selectedRows, batchRows);
       if (reader.selectedRows == null) return null;
     }
     return reader;

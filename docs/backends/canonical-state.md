@@ -226,6 +226,9 @@ continuous source through `UNION ALL`.
 Full and incremental checkpoints also exercise grouped COUNT over binary and nested payloads
 in eager, one-phase mini-batch and two-phase mini-batch plans. OVER COUNT covers both ROWS
 and RANGE with processing time and event time, through ordinary SQL and compiled plans.
+Full checkpoint controls also cover deduplication on ROW keys, nested payloads in window
+deduplication and temporal sort, and rank with BIGINT and DECIMAL ordering across
+append-only, updating and retracting inputs.
 
 When Flink stores heap-backed timers in a separate raw handle, the importer
 reads it through Flink's released timer reader and checks the recorded key groups before installing
