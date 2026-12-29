@@ -2199,11 +2199,15 @@ before counting rows against the restored cursor.
 For append-only Parquet tables, native reads can resume files written before nullable columns
 were added without defaults. The reader matches the stored fields by ID and supplies nulls
 for the new columns.
-For eligible append-only Parquet and ORC scans with data predicates, the released reader
-selects row groups and Parquet pages from metadata. The native decoder reads those physical
-positions into Arrow, then applies the checkpoint cursor. Filtered scans with other formats,
-incompatible schema changes, deletion vectors, file indexes, or ORC row-level filters use the
-released decoder. Partition-only predicates still select whole splits.
+For eligible append-only and primary-key Parquet and ORC scans with data predicates, the
+released reader selects row groups and Parquet pages from metadata. For primary-key
+snapshots with overlapping runs and for streaming changes, Paimon pushes only key
+predicates into the files. StreamFusion applies the same physical selection before
+decoding or merging rows in Arrow, then applies the checkpoint cursor. Filtered scans
+with incompatible schema changes, deletion vectors, file indexes, other formats, or
+ORC row-level filters use the released decoder. Primary-key merges that order updates
+by snapshot sequence also use the released decoder. Partition-only predicates still
+select whole splits.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this

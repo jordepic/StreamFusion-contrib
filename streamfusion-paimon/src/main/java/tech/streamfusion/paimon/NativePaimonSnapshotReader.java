@@ -31,6 +31,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
   private final int batchRows;
   private final NativePaimonSource.ReadMode readMode;
   private long peakBytes;
+  private List<long[]> ranges;
 
   /** Returns null before emission when the split retains Java snapshot semantics. */
   static NativePaimonSnapshotReader create(
@@ -48,6 +49,17 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       org.apache.flink.table.types.logical.RowType outputType,
       int batchRows,
       NativePaimonSource.ReadMode readMode)
+      throws IOException {
+    return create(table, split, outputType, batchRows, readMode, null);
+  }
+
+  static NativePaimonSnapshotReader create(
+      FileStoreTable table,
+      DataSplit split,
+      org.apache.flink.table.types.logical.RowType outputType,
+      int batchRows,
+      NativePaimonSource.ReadMode readMode,
+      PaimonFileSelection selection)
       throws IOException {
     CoreOptions options = table.coreOptions();
     boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
@@ -129,6 +141,10 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
     if (!reader.withinRowGroupBudget()) {
       return null;
     }
+    if (selection != null) {
+      reader.ranges = selection.mergedRanges(split, sections);
+      if (reader.ranges == null) return null;
+    }
     return reader;
   }
 
@@ -201,7 +217,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
 
   public VectorSchemaRoot next() throws IOException {
     if (reader == null)
-      reader = new PaimonRustReader(table, split, outputType, batchRows, false, readMode);
+      reader = new PaimonRustReader(table, split, outputType, batchRows, false, readMode, ranges);
     VectorSchemaRoot result = reader.next();
     peakBytes = Math.max(peakBytes, reader.reservedBytes());
     return result;

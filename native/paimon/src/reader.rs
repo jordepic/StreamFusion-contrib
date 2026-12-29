@@ -255,6 +255,16 @@ impl Reader {
                 "main",
             )
             .expect("Resolved Paimon table");
+            let mut files: Vec<_> = task.files.into_iter().map(File::metadata).collect();
+            if !task.raw && task.row_ranges.is_some() {
+                // The merge reader uses a file's base to interpret split-relative ranges.
+                // These bases exist only in the read task and are never written to Paimon.
+                let mut offset = 0;
+                for file in &mut files {
+                    file.first_row_id = Some(offset);
+                    offset += file.row_count;
+                }
+            }
             let mut split = DataSplit::builder()
                 .with_snapshot(task.snapshot)
                 .with_partition(
@@ -263,7 +273,7 @@ impl Reader {
                 // Java append tables use -1; this reader has explicit file paths, no bucket lookup.
                 .with_bucket(task.bucket.max(0))
                 .with_bucket_path(task.bucket_path)
-                .with_data_files(task.files.into_iter().map(File::metadata).collect())
+                .with_data_files(files)
                 .with_streaming(task.streaming)
                 .with_raw_convertible(task.raw);
             if let Some(files) = task.deletion_files {

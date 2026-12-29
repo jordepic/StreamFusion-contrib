@@ -233,20 +233,26 @@ public final class NativePaimonSplitReader
       if (remainingRows == 0 && skip == 0) return finishSplit();
       if (releasedSplitRead || !nativePredicateRead) {
         // Apply the released file selection before counting rows against the saved cursor.
-        List<long[]> ranges = null;
         if (!releasedSplitRead
             && readMode == NativePaimonSource.ReadMode.DATA
             && fileSelection != null
-            && canDecode(current)) {
-          ranges = fileSelection.ranges((DataSplit) current.split());
+            && current.split() instanceof DataSplit) {
+          var data = (DataSplit) current.split();
+          if (canDecode(current)) {
+            var ranges = fileSelection.ranges(data);
+            if (ranges != null) {
+              rust =
+                  new PaimonRustReader(
+                      table, data, nativeDecodeType, batchRows, true, readMode, ranges);
+            }
+          } else if (nativeSnapshotsEnabled) {
+            snapshot =
+                NativePaimonSnapshotReader.create(
+                    table, data, nativeDecodeType, batchRows, readMode, fileSelection);
+            if (snapshot != null) nativeSnapshots++;
+          }
         }
-        if (ranges == null) {
-          rows = stock.createReader(current.split());
-        } else {
-          rust =
-              new PaimonRustReader(
-                  table, (DataSplit) current.split(), nativeDecodeType, batchRows, ranges);
-        }
+        if (rust == null && snapshot == null) rows = stock.createReader(current.split());
       } else if (nativeSnapshotsEnabled
           && readMode == NativePaimonSource.ReadMode.DATA
           && nativeOverwrites

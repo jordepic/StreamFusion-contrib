@@ -144,11 +144,16 @@ public final class NativePaimonSource
     return null;
   }
 
-  public boolean checkpointUsesReleasedPredicate() {
+  public String checkpointPredicateFallback() {
     var partitions =
         readMode == ReadMode.DATA ? table.partitionKeys() : java.util.List.<String>of();
-    return !NativePaimonOverwriteReader.keepsStockOffsets(read, partitions)
-        && (readMode != ReadMode.DATA || PaimonFileSelection.capture(table, read) == null);
+    if (NativePaimonOverwriteReader.keepsStockOffsets(read, partitions)) return null;
+    if (readMode != ReadMode.DATA || PaimonFileSelection.capture(table, read) == null) {
+      return "Paimon uses the released split decoder for predicate-pruned checkpoint offsets";
+    }
+    return table.primaryKeys().isEmpty()
+        ? null
+        : "Paimon uses the released split decoder for unsupported filtered primary-key split layouts";
   }
 
   public static NativePaimonSource fromCheckpoint(

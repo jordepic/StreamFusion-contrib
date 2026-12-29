@@ -70,23 +70,26 @@ final class PaimonVersion {
       DataSplit split,
       DataFileMeta file,
       RowType projection,
-      List<Predicate> filters)
+      List<Predicate> filters,
+      FormatReaderMapping.Builder builder)
       throws java.io.IOException {
     var path = new Path(file.externalPath().orElse(split.bucketPath() + "/" + file.fileName()));
-    var options = table.coreOptions().toConfiguration();
-    options.set(CoreOptions.READ_BATCH_SIZE, 1);
     var schema = table.schema();
     var fileSchema =
         file.schemaId() == schema.id() ? schema : table.schemaManager().schema(file.schemaId());
-    var mapping =
-        new FormatReaderMapping.Builder(
-                FileFormatDiscover.of(new CoreOptions(options)),
-                projection.getFields(),
-                TableSchema::fields,
-                filters,
-                null,
-                null)
-            .build(file.fileFormat(), schema, fileSchema);
+    if (builder == null) {
+      var options = table.coreOptions().toConfiguration();
+      options.set(CoreOptions.READ_BATCH_SIZE, 1);
+      builder =
+          new FormatReaderMapping.Builder(
+              FileFormatDiscover.of(new CoreOptions(options)),
+              projection.getFields(),
+              TableSchema::fields,
+              filters,
+              null,
+              null);
+    }
+    var mapping = builder.build(file.fileFormat(), schema, fileSchema);
     return mapping
         .getReaderFactory()
         .createReader(

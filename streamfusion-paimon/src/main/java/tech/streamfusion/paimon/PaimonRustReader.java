@@ -96,13 +96,19 @@ final class PaimonRustReader implements AutoCloseable {
   PaimonRustReader(
       FileStoreTable table, DataSplit split, RowType output, int rows, boolean raw, ReadMode mode)
       throws IOException {
-    this(table, split, output, output, rows, raw, mode, null, false, null, null);
+    this(table, split, output, rows, raw, mode, null);
   }
 
   PaimonRustReader(
-      FileStoreTable table, DataSplit split, RowType output, int rows, List<long[]> ranges)
+      FileStoreTable table,
+      DataSplit split,
+      RowType output,
+      int rows,
+      boolean raw,
+      ReadMode mode,
+      List<long[]> ranges)
       throws IOException {
-    this(table, split, output, output, rows, true, ReadMode.DATA, null, false, null, ranges);
+    this(table, split, output, output, rows, raw, mode, null, false, null, ranges);
   }
 
   static PaimonRustReader appendCompaction(

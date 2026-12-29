@@ -2,6 +2,8 @@ package tech.streamfusion.paimon;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.management.ManagementFactory;
@@ -487,22 +489,32 @@ class PaimonAlignedCheckpointHandoffTest {
   }
 
   @ParameterizedTest
-  @org.junit.jupiter.params.provider.CsvSource({
-    "parquet,false",
-    "parquet,true",
-    "orc,false",
-    "orc,true"
+  @CsvSource({
+    "parquet,false,false,false",
+    "parquet,true,false,false",
+    "orc,false,false,false",
+    "orc,true,false,false",
+    "parquet,false,true,false",
+    "parquet,true,true,false",
+    "orc,false,true,false",
+    "orc,true,true,false",
+    "parquet,true,true,true",
+    "orc,true,true,true"
   })
   @Timeout(100)
   void sourceRestoresTheCheckpointOffsetAfterFilePrunesRowGroups(
-      String format, boolean multipleFiles) throws Exception {
+      String format, boolean multipleFiles, boolean primaryKey, boolean overlapping)
+      throws Exception {
     var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
     openCatalog(batch);
     batch.executeSql(
-        "CREATE TABLE input_rows(id BIGINT NOT NULL,payload STRING)"
-            + " WITH ('bucket'='1','bucket-key'='id','write-only'='true','file.format'='"
+        "CREATE TABLE input_rows(id BIGINT NOT NULL,payload STRING"
+            + (primaryKey ? ",PRIMARY KEY(id) NOT ENFORCED" : "")
+            + ") WITH ('bucket'='1','bucket-key'='id','write-only'='true','file.format'='"
             + format
-            + "')");
+            + "'"
+            + (primaryKey ? ",'changelog-producer'='input'" : "")
+            + ")");
     var table = table("input_rows");
     var data = new GenericRow[4096];
     for (int index = 0; index < data.length; index++) {
@@ -516,31 +528,78 @@ class PaimonAlignedCheckpointHandoffTest {
             format.equals("parquet")
                 ? java.util.Map.of("parquet.block.size", "4096", "parquet.page.size", "1024")
                 : java.util.Map.of("orc.row.index.stride", "1000", "orc.stripe.size", "65536"));
-    if (multipleFiles) {
+    if (overlapping) {
+      commit(writerTable, 1, data);
+      var updates = new GenericRow[data.length - 3072];
+      for (int i = 0; i < updates.length; i++) {
+        updates[i] = GenericRow.of(3072L + i, BinaryString.fromString("z-updated"));
+      }
+      commit(writerTable, 2, updates);
+    } else if (multipleFiles) {
       commit(writerTable, 1, java.util.Arrays.copyOfRange(data, 0, 3072));
       commit(writerTable, 2, java.util.Arrays.copyOfRange(data, 3072, data.length));
     } else {
       commit(writerTable, 1, data);
     }
-    var read =
-        table
-            .newReadBuilder()
-            .withProjection(new int[] {0})
-            .withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 2048L));
+    var predicates = new PredicateBuilder(table.rowType());
+    var keyFilter = predicates.greaterOrEqual(0, 2048L);
+    var filter =
+        overlapping
+            ? PredicateBuilder.and(
+                keyFilter, predicates.greaterOrEqual(1, BinaryString.fromString("z")))
+            : keyFilter;
+    var read = table.newReadBuilder().withProjection(new int[] {0, 1}).withFilter(filter);
     var splits = read.newScan().plan().splits();
     assertEquals(1, splits.size());
-    assertEquals(multipleFiles ? 2 : 1, ((DataSplit) splits.get(0)).dataFiles().size());
-    var stock = new ArrayList<Long>();
+    var dataSplit = (DataSplit) splits.get(0);
+    assertEquals(multipleFiles ? 2 : 1, dataSplit.dataFiles().size());
+    if (primaryKey) {
+      assertEquals(!multipleFiles, dataSplit.rawConvertible());
+      assertTrue(
+          dataSplit.dataFiles().stream().allMatch(file -> file.deleteRowCount().isPresent()));
+    }
+    if (overlapping && paimonOptionExists("SEQUENCE_SNAPSHOT_ORDERING")) {
+      batch.executeSql(
+          "CREATE TABLE sequence_rows(id BIGINT NOT NULL,payload STRING,"
+              + "PRIMARY KEY(id) NOT ENFORCED) WITH ('bucket'='1','write-only'='true',"
+              + "'sequence.snapshot-ordering'='true','file.format'='"
+              + format
+              + "')");
+      var sequenceOrdered = table("sequence_rows");
+      commit(sequenceOrdered, 1, GenericRow.of(3072L, BinaryString.fromString("old")));
+      commit(sequenceOrdered, 2, GenericRow.of(3072L, BinaryString.fromString("new")));
+      var sequenceRead = sequenceOrdered.newReadBuilder().withFilter(keyFilter);
+      var seqSplits = sequenceRead.newScan().plan().splits();
+      assertEquals(1, seqSplits.size());
+      var seqSplit = (DataSplit) seqSplits.get(0);
+      assertFalse(seqSplit.rawConvertible());
+      var selection = PaimonFileSelection.capture(sequenceOrdered, sequenceRead);
+      assertNotNull(selection);
+      var sections =
+          new org.apache.paimon.mergetree.compact.IntervalPartition(
+                  seqSplit.dataFiles(), PaimonVersion.keyComparator(sequenceOrdered))
+              .partition();
+      assertNull(
+          selection.mergedRanges(seqSplit, sections),
+          "the native merge must keep stock snapshot-based sequence ordering");
+    }
+    var stock = new ArrayList<String>();
     try (var rows = read.newRead().createReader(splits.get(0))) {
-      rows.forEachRemaining(row -> stock.add(row.getLong(0)));
+      rows.forEachRemaining(row -> stock.add(row.getLong(0) + ":" + row.getString(1)));
     }
     assertTrue(stock.size() < data.length, "the released decoder must prune rows");
+    if (overlapping) {
+      assertTrue(
+          stock.stream().anyMatch(row -> row.startsWith("2600:payload-")),
+          "the value filter must stay above overlapping runs");
+      assertTrue(stock.contains("3072:z-updated"), "the later version must win the merge");
+    }
     int offset = 7;
     assertTrue(stock.size() > offset);
     var serializer = new FileStoreSourceSplitSerializer();
     var split = new FileStoreSourceSplit("pruned", splits.get(0), offset);
     var restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(split));
-    var actual = new ArrayList<Long>();
+    var actual = new ArrayList<String>();
     var nativeRows = new SimpleCounter();
     var releasedRows = new SimpleCounter();
     try (var reader = new NativePaimonSplitReader(table, read, read.newRead(), 256, -1)) {
@@ -554,7 +613,8 @@ class PaimonAlignedCheckpointHandoffTest {
           var record = records.nextRecordFromSplit();
           try (var root = record.batch().root()) {
             for (int index = 0; index < root.getRowCount(); index++) {
-              actual.add((Long) root.getVector(0).getObject(index));
+              actual.add(
+                  root.getVector(0).getObject(index) + ":" + root.getVector(1).getObject(index));
             }
           }
           assertEquals(offset + actual.size(), record.nextOffset());
@@ -569,11 +629,17 @@ class PaimonAlignedCheckpointHandoffTest {
     assertEquals(0, releasedRows.getCount());
 
     batch.executeSql(
-        "CREATE TABLE output_rows(id BIGINT,v BIGINT) WITH ('bucket'='-1','write-only'='true')");
-    var query = "INSERT INTO output_rows SELECT id,id FROM input_rows WHERE id >= 2048";
+        primaryKey
+            ? "CREATE TABLE output_rows(id BIGINT NOT NULL,v BIGINT,PRIMARY KEY(id) NOT ENFORCED)"
+                + " WITH ('bucket'='1','write-only'='true')"
+            : "CREATE TABLE output_rows(id BIGINT,v BIGINT) WITH"
+                + " ('bucket'='-1','write-only'='true')");
+    var query =
+        "INSERT INTO output_rows SELECT id,id FROM input_rows WHERE id >= 2048"
+            + (overlapping ? " AND payload >= 'z'" : "");
     var output = table("output_rows");
     var expected =
-        java.util.stream.LongStream.range(2048, data.length)
+        java.util.stream.LongStream.range(overlapping ? 3072 : 2048, data.length)
             .mapToObj(id -> id + ":" + id)
             .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
     Collections.sort(expected);
@@ -590,7 +656,7 @@ class PaimonAlignedCheckpointHandoffTest {
           writerTable,
           multipleFiles ? 3 : 2,
           GenericRow.of(42L, BinaryString.fromString("filtered")),
-          GenericRow.of(5000L, BinaryString.fromString("kept")));
+          GenericRow.of(5000L, BinaryString.fromString("z-kept")));
       expected.add("5000:5000");
       Collections.sort(expected);
       var job =
@@ -604,6 +670,12 @@ class PaimonAlignedCheckpointHandoffTest {
                         "Paimon uses the released split decoder for predicate-pruned checkpoint"
                             + " offsets"),
                     explain);
+                if (primaryKey) {
+                  assertTrue(
+                      explain.contains(
+                          "for unsupported filtered primary-key split layouts"),
+                      explain);
+                }
               },
               checkpoint,
               true,

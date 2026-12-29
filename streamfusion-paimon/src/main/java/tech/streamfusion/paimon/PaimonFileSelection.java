@@ -2,9 +2,18 @@ package tech.streamfusion.paimon;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Function;
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.KeyValueFileReaderFactory;
+import org.apache.paimon.mergetree.SortedRun;
+import org.apache.paimon.operation.MergeFileSplitRead;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.FileRecordReader;
@@ -19,6 +28,7 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ReadBuilderImpl;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.FormatReaderMapping;
 
 /** Uses the released file reader's metadata selection before native payload decoding. */
 final class PaimonFileSelection {
@@ -34,7 +44,7 @@ final class PaimonFileSelection {
 
   static PaimonFileSelection capture(FileStoreTable table, ReadBuilder read) {
     if (read.getClass() != ReadBuilderImpl.class
-        || !table.primaryKeys().isEmpty()
+        || (!table.primaryKeys().isEmpty() && !supportsKeyedSelection(table))
         || !supportedFormat(table.coreOptions().fileFormatString())
         || PaimonVersion.requiresReleasedSplitRead(table)
         || read.readType().getFields().stream().anyMatch(f -> !isFlat(f.type()))
@@ -54,6 +64,13 @@ final class PaimonFileSelection {
     } catch (ReflectiveOperationException incompatible) {
       return null;
     }
+  }
+
+  private static boolean supportsKeyedSelection(FileStoreTable table) {
+    var options = table.coreOptions();
+    return PaimonVersion.hasKeyValueStore(table)
+        && !PaimonVersion.hasPrimaryKeyIndexes(options)
+        && table.rowType().getFields().stream().noneMatch(PaimonVersion::hasFieldDefault);
   }
 
   private static boolean supportedFormat(String format) {
@@ -93,27 +110,120 @@ final class PaimonFileSelection {
   }
 
   List<long[]> ranges(DataSplit split) throws IOException {
-    if (split.deletionFiles().isPresent()
-        || split.dataFiles().stream()
-            .anyMatch(
-                file ->
-                    !supportedFormat(file.fileFormat())
-                        || file.embeddedIndex() != null
-                        || !file.extraFiles().isEmpty())) return null;
+    if (!eligibleFiles(split)) return null;
 
+    FormatReaderMapping.Builder mapping = null;
+    if (!table.primaryKeys().isEmpty()) {
+      if (split.isStreaming()) {
+        try {
+          mapping = keyedMapping(split, keyedRead(), true);
+        } catch (ReflectiveOperationException incompatible) {
+          return null;
+        }
+      } else if (!rawKeyedSnapshot(split)) {
+        return null;
+      }
+    }
+    var physicalMapping = mapping;
+    return collectRanges(split, file -> physicalMapping);
+  }
+
+  List<long[]> mergedRanges(DataSplit split, List<List<SortedRun>> sections) throws IOException {
+    var options = table.coreOptions();
+    if (!eligibleFiles(split)
+        || options.deletionVectorsEnabled()
+        || PaimonVersion.snapshotSequenceOrdering(options)) return null;
+    try {
+      var read = keyedRead();
+      var mappingBySection = new HashMap<Boolean, FormatReaderMapping.Builder>();
+      var mappingByFile = new HashMap<String, FormatReaderMapping.Builder>();
+      for (var section : sections) {
+        // With overlapping runs, filtering a value before merging can hide a newer version.
+        boolean overlapping = section.size() > 1;
+        var mapping = mappingBySection.get(overlapping);
+        if (mapping == null) {
+          mapping = keyedMapping(split, read, overlapping);
+          mappingBySection.put(overlapping, mapping);
+        }
+        for (var run : section) {
+          for (var file : run.files()) {
+            mappingByFile.put(file.fileName(), mapping);
+          }
+        }
+      }
+      if (mappingByFile.size() != split.dataFiles().size()) return null;
+      return collectRanges(split, file -> mappingByFile.get(file.fileName()));
+    } catch (ReflectiveOperationException incompatible) {
+      return null;
+    }
+  }
+
+  private static boolean eligibleFiles(DataSplit split) {
+    return split.deletionFiles().isEmpty()
+        && split.dataFiles().stream()
+            .allMatch(
+                file ->
+                    supportedFormat(file.fileFormat())
+                        && file.embeddedIndex() == null
+                        && file.extraFiles().isEmpty());
+  }
+
+  private List<long[]> collectRanges(
+      DataSplit split, Function<DataFileMeta, FormatReaderMapping.Builder> mapping)
+      throws IOException {
     var selection = new ArrayList<long[]>();
     long fileOffset = 0;
     for (var file : split.dataFiles()) {
-      if (!appendRanges(split, file, fileOffset, selection)) return null;
+      if (!appendRanges(split, file, mapping.apply(file), fileOffset, selection)) return null;
       fileOffset += file.rowCount();
     }
     return selection;
   }
 
+  private boolean rawKeyedSnapshot(DataSplit split) {
+    var options = table.coreOptions();
+    return split.rawConvertible()
+        && !options.deletionVectorsEnabled()
+        && (options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE
+            || options.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW)
+        && split.dataFiles().stream().allMatch(file -> file.deleteRowCount().isPresent());
+  }
+
+  private MergeFileSplitRead keyedRead() {
+    var metadataTable = table.copy(Map.of(CoreOptions.READ_BATCH_SIZE.key(), "1"));
+    return ((KeyValueFileStore) metadataTable.store())
+        .newRead()
+        .withFilter(PredicateBuilder.and(filters))
+        .withReadType(projection);
+  }
+
+  private static FormatReaderMapping.Builder keyedMapping(
+      DataSplit split, MergeFileSplitRead read, boolean keysOnly)
+      throws ReflectiveOperationException {
+    // Reuse the released reader's key, system-column and predicate mapping.
+    var builder =
+        (KeyValueFileReaderFactory.Builder)
+            field(MergeFileSplitRead.class, read, "readerFactoryBuilder");
+    @SuppressWarnings("unchecked")
+    var predicates =
+        (List<Predicate>)
+            field(MergeFileSplitRead.class, read, keysOnly ? "filtersForKeys" : "filtersForAll");
+    var factory =
+        builder.build(
+            split.partition(), split.bucket(), ignored -> Optional.empty(), true, predicates);
+    return (FormatReaderMapping.Builder)
+        field(KeyValueFileReaderFactory.class, factory, "formatReaderMappingBuilder");
+  }
+
   private boolean appendRanges(
-      DataSplit split, DataFileMeta file, long fileOffset, List<long[]> selection)
+      DataSplit split,
+      DataFileMeta file,
+      FormatReaderMapping.Builder mapping,
+      long fileOffset,
+      List<long[]> selection)
       throws IOException {
-    try (var rows = PaimonVersion.metadataReader(table, split, file, projection, filters)) {
+    try (var rows =
+        PaimonVersion.metadataReader(table, split, file, projection, filters, mapping)) {
       return file.fileFormat().equals("orc")
           ? appendOrcRanges(rows, file.rowCount(), fileOffset, selection)
           : appendParquetRanges(rows, file.rowCount(), fileOffset, selection);

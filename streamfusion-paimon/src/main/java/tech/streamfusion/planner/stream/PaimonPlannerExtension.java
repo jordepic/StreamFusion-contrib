@@ -34,9 +34,9 @@ import tech.streamfusion.planner.common.StreamRule;
 
 /** Bounded and streaming Paimon rewrites contributed by the optional Paimon module. */
 public class PaimonPlannerExtension implements NativePlannerExtension {
-  private static final Logger LOG = LoggerFactory.getLogger(PaimonPlannerExtension.class);
   private static final String RELEASED_PREDICATE_DECODER =
       "Paimon uses the released split decoder for predicate-pruned checkpoint offsets";
+  private static final Logger LOG = LoggerFactory.getLogger(PaimonPlannerExtension.class);
 
   @Override
   public BatchSource planBatchSource(BatchPhysicalTableSourceScan scan, ReadableConfig config) {
@@ -162,9 +162,9 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
       fallback.accept("the released Paimon source factory, projection or limit is unsupported");
       return null;
     }
-    if (source instanceof NativePaimonSource
-        && ((NativePaimonSource) source).checkpointUsesReleasedPredicate()) {
-      fallback.accept(RELEASED_PREDICATE_DECODER);
+    if (source instanceof NativePaimonSource) {
+      var predicateReason = ((NativePaimonSource) source).checkpointPredicateFallback();
+      if (predicateReason != null) fallback.accept(predicateReason);
     }
     return node.withCheckpointSource(source);
   }
