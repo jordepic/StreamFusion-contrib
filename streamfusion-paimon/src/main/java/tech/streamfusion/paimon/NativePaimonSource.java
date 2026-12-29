@@ -147,7 +147,12 @@ public final class NativePaimonSource
   public String checkpointPredicateFallback() {
     var partitions =
         readMode == ReadMode.DATA ? table.partitionKeys() : java.util.List.<String>of();
-    if (NativePaimonOverwriteReader.keepsStockOffsets(read, partitions)) return null;
+    var chainReason =
+        PaimonVersion.isChainRead(table)
+            ? "Paimon uses the released split decoder for unsupported chain merges, branch schemas,"
+                + " or fallback policies"
+            : null;
+    if (NativePaimonOverwriteReader.keepsStockOffsets(read, partitions)) return chainReason;
     var selection =
         readMode == ReadMode.DATA
             ? PaimonFileSelection.capture(table, read)
@@ -155,6 +160,7 @@ public final class NativePaimonSource
     if (selection == null) {
       return "Paimon uses the released split decoder for predicate-pruned checkpoint offsets";
     }
+    if (chainReason != null) return chainReason;
     return table.primaryKeys().isEmpty()
         ? null
         : "Paimon uses the released split decoder for unsupported filtered primary-key split"

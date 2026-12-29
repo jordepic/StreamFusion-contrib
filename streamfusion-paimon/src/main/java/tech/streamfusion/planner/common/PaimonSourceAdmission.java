@@ -149,7 +149,8 @@ public final class PaimonSourceAdmission {
       if (capturedEnumerator
           && options.isChainTable()
           && (key.equals("scan.fallback-snapshot-branch")
-              || key.equals("scan.fallback-delta-branch"))) continue;
+              || key.equals("scan.fallback-delta-branch")
+              || key.equals(CoreOptions.SCAN_FALLBACK_BRANCH_READ_FAIL_FAST.key()))) continue;
       if (key.equals("orc.timestamp-ltz.legacy.type")
           && java.util.Set.of("true", "false").contains(table.options().get(key))) continue;
       if (key.startsWith("scan.")

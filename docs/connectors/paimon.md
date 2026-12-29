@@ -2246,10 +2246,13 @@ checks both log-only and snapshot-plus-log jobs with and without an input change
 It compares committed upserts against stock Flink across a Flink checkpoint and a subsequent
 StreamFusion checkpoint.
 
-Aligned handoff also binds Paimon 2.0 chain-table scans. The released TableRead resolves
-branch-specific splits and schemas before Arrow batches are emitted. Checkpoint coverage seeds
-both the snapshot and delta branches, then checks the deployed vertices and committed results
-after stock and StreamFusion checkpoints.
+Aligned handoff also binds Paimon 2.0 chain-table scans. Eligible starting splits use the paths
+from the released snapshot and delta branches and preserve the logical partition of a chain
+merge. The native reader continues consuming filtered delta splits from the saved offset.
+Bounded scans can also decode eligible branch splits natively when fallback reads are configured
+to fail fast. The released reader handles chain tombstones, incompatible branch schemas, and
+bounded fallback reads that can retry on the main branch. Tests restore inside the starting splits and compare the deployed vertices and
+committed results after stock and StreamFusion checkpoints.
 
 For privilege-protected primary-key tables and indexed files, the writer uses Paimon's
 released row-write lifecycle with StreamFusion file encoding. Paimon checks privileges and

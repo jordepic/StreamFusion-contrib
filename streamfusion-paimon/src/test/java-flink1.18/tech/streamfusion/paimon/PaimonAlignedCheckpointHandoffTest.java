@@ -35,6 +35,7 @@ import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.system.AuditLogTable;
 import org.apache.paimon.table.system.BinlogTable;
 import org.apache.paimon.types.RowKind;
@@ -892,7 +893,7 @@ class PaimonAlignedCheckpointHandoffTest {
   private static void assertNativeSplitSuffix(
       FileStoreTable table,
       org.apache.paimon.table.source.ReadBuilder read,
-      DataSplit dataSplit,
+      Split dataSplit,
       int offset,
       List<String> stock)
       throws Exception {
@@ -902,7 +903,7 @@ class PaimonAlignedCheckpointHandoffTest {
   private static void assertNativeSplitSuffix(
       FileStoreTable table,
       org.apache.paimon.table.source.ReadBuilder read,
-      DataSplit dataSplit,
+      Split dataSplit,
       int offset,
       List<String> stock,
       ReadMode mode)
@@ -910,10 +911,13 @@ class PaimonAlignedCheckpointHandoffTest {
     assertTrue(offset >= 0 && offset < stock.size());
     boolean orcDeletes =
         table.coreOptions().fileFormatString().equals("orc")
-            && dataSplit.deletionFiles().stream()
-                .flatMap(List::stream)
-                .anyMatch(
-                    file -> file != null && file.cardinality() != null && file.cardinality() > 0);
+            && dataSplit instanceof DataSplit
+            && ((DataSplit) dataSplit)
+                .deletionFiles().stream()
+                    .flatMap(List::stream)
+                    .anyMatch(
+                        file ->
+                            file != null && file.cardinality() != null && file.cardinality() > 0);
     var serializer = new FileStoreSourceSplitSerializer();
     var split = new FileStoreSourceSplit("pruned", dataSplit, offset);
     var restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(split));
@@ -953,9 +957,10 @@ class PaimonAlignedCheckpointHandoffTest {
   }
 
   @ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(strings = {"input", "none"})
+  @CsvSource({"input,parquet", "input,orc", "none,parquet", "none,orc"})
   @Timeout(150)
-  void chainTableContinuesFromSnapshotToDeltaAcrossHandoffs(String changelog) throws Exception {
+  void chainTableContinuesFromSnapshotToDeltaAcrossHandoffs(String changelog, String format)
+      throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(
         java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
             .anyMatch(field -> field.getName().equals("CHAIN_TABLE_ENABLED")));
@@ -966,7 +971,9 @@ class PaimonAlignedCheckpointHandoffTest {
             + "PRIMARY KEY(ds,k) NOT ENFORCED) PARTITIONED BY(ds) WITH ("
             + "'chain-table.enabled'='true','sequence.field'='seq','bucket-key'='k','bucket'='1',"
             + "'partition.timestamp-pattern'='$ds','partition.timestamp-formatter'='yyyyMMdd',"
-            + "'continuous.discovery-interval'='100 ms','changelog-producer'='"
+            + "'scan.fallback-branch.read-fail-fast'='true','file.format'='"
+            + format
+            + "','continuous.discovery-interval'='100 ms','changelog-producer'='"
             + changelog
             + "')");
     batch.executeSql("CALL sys.create_branch('default.input_rows','snapshot')").await();
@@ -982,14 +989,64 @@ class PaimonAlignedCheckpointHandoffTest {
     batch.executeSql(
         "CREATE TABLE output_rows(k BIGINT NOT NULL,total BIGINT,"
             + "PRIMARY KEY(k) NOT ENFORCED) WITH ('bucket'='1','write-only'='true')");
-    batch.executeSql("INSERT INTO `input_rows$branch_snapshot` VALUES (1,1,10,'20261001')").await();
-    batch.executeSql("INSERT INTO `input_rows$branch_delta` VALUES (1,2,20,'20261002')").await();
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_snapshot` VALUES"
+                + " (1,1,10,'20261001'),(2,1,7,'20261001')")
+        .await();
+    batch.executeSql("INSERT INTO `input_rows$branch_delta` VALUES (3,2,20,'20261002')").await();
+
+    batch.executeSql("INSERT INTO input_rows VALUES (4,1,40,'20260930')").await();
+
+    var chain = table("input_rows");
+    for (boolean merge : List.of(false, true)) {
+      var scan =
+          chain.copy(
+              java.util.Map.of("chain-table.streaming.merge-snapshot", Boolean.toString(merge)));
+      var read = scan.newReadBuilder().withProjection(new int[] {0, 3});
+      var splits = read.newStreamScan().plan().splits();
+      assertEquals(merge ? 1 : 2, splits.size());
+      var startingRows = new ArrayList<String>();
+      for (var split : splits) {
+        var stockRows = new ArrayList<String>();
+        try (var reader = read.newRead().createReader(split)) {
+          reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getString(1)));
+        }
+        assertFalse(stockRows.isEmpty());
+        assertNativeSplitSuffix(scan, read, split, stockRows.size() - 1, stockRows);
+        startingRows.addAll(stockRows);
+      }
+      Collections.sort(startingRows);
+      assertEquals(
+          merge
+              ? List.of("1:20261002", "2:20261002", "3:20261002")
+              : List.of("1:20261001", "2:20261001", "3:20261002"),
+          startingRows);
+    }
+
+    var bounded = chain.newReadBuilder().withProjection(new int[] {0, 3});
+    var boundedSplits = bounded.newScan().plan().splits();
+    assertTrue(boundedSplits.size() >= 2);
+    var boundedRows = new ArrayList<String>();
+    for (var split : boundedSplits) {
+      var stockRows = new ArrayList<String>();
+      try (var reader = bounded.newRead().createReader(split)) {
+        reader.forEachRemaining(row -> stockRows.add(row.getLong(0) + ":" + row.getString(1)));
+      }
+      assertFalse(stockRows.isEmpty());
+      assertNativeSplitSuffix(chain, bounded, split, stockRows.size() - 1, stockRows);
+      boundedRows.addAll(stockRows);
+    }
+    assertTrue(boundedRows.contains("4:20260930"));
+    assertTrue(boundedRows.contains("3:20261002"));
 
     var output = table("output_rows");
-    String query = "INSERT INTO output_rows SELECT k,SUM(v) FROM input_rows GROUP BY k";
-    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+    String query = "INSERT INTO output_rows SELECT k,SUM(v) FROM input_rows WHERE k = 1 GROUP BY k";
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    try (var fixture =
+        new CheckpointHandoffFixture(directory.resolve("checkpoints"), true, 250, 4, metrics)) {
       var stock = fixture.submit(query, this::openCatalog, null, false);
-      await(stock, output, List.of("1:30"));
+      await(stock, output, List.of("1:10"));
       var graph = fixture.vertices(stock);
       var stockCheckpoint = fixture.checkpoint(stock);
       fixture.cancelAndWait(stock);
@@ -998,13 +1055,23 @@ class PaimonAlignedCheckpointHandoffTest {
       var handoff =
           fixture.submit(
               query,
-              this::openCatalog,
+              tables -> {
+                openCatalog(tables);
+                var explain = tables.explainSql(query);
+                assertTrue(explain.contains("NativePaimonSource"), explain);
+                assertTrue(
+                    explain.contains(
+                        "Paimon uses the released split decoder for unsupported chain"),
+                    explain);
+              },
               stockCheckpoint,
               true,
               "NativePaimonSource",
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(handoff));
-      await(handoff, output, List.of("1:60"));
+      await(handoff, output, List.of("1:40"));
+      assertTrue(sourceMetric(metrics, handoff, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, handoff, "paimonSourceFallbackRows"));
       var checkpoint = fixture.checkpoint(handoff);
       fixture.cancelAndWait(handoff);
 
@@ -1018,8 +1085,12 @@ class PaimonAlignedCheckpointHandoffTest {
               "NativePaimonSource",
               "NativePaimonWriteOperator");
       assertEquals(graph, fixture.vertices(resumed));
-      await(resumed, output, List.of("1:100"));
+      await(resumed, output, List.of("1:80"));
+      assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
       fixture.cancelAndWait(resumed);
+    } finally {
+      metrics.close();
     }
   }
 

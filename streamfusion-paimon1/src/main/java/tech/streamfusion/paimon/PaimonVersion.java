@@ -347,6 +347,18 @@ final class PaimonVersion {
     return false;
   }
 
+  static boolean isChainRead(FileStoreTable table) {
+    return false;
+  }
+
+  static FileStoreTable fileSelectionTable(FileStoreTable table) {
+    return table;
+  }
+
+  static NativePaimonSplitReader.ChainInput resolveChainSplit(FileStoreTable table, Split split) {
+    return null;
+  }
+
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
     var options = table.coreOptions();
     return PaimonCheckpointWriter.lookupDeletes(options)

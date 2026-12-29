@@ -47,8 +47,12 @@ import org.apache.paimon.shade.org.apache.orc.impl.RecordReaderImpl;
 import org.apache.paimon.statistics.NoneSimpleColStatsCollector;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.table.ChainGroupReadTable;
+import org.apache.paimon.table.ChainTableFileStoreTable;
+import org.apache.paimon.table.FallbackReadFileStoreTable.FallbackSplit;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
+import org.apache.paimon.table.source.ChainSplit;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.Split;
@@ -374,10 +378,90 @@ final class PaimonVersion {
     return options.snapshotSequenceOrdering();
   }
 
+  static boolean isChainRead(FileStoreTable table) {
+    return table instanceof ChainTableFileStoreTable;
+  }
+
+  static FileStoreTable fileSelectionTable(FileStoreTable table) {
+    if (!isChainRead(table)) return table;
+    var branches = (ChainGroupReadTable) ((ChainTableFileStoreTable) table).other();
+    return branches.other();
+  }
+
+  static NativePaimonSplitReader.ChainInput resolveChainSplit(FileStoreTable table, Split split) {
+    var chainTable = (ChainTableFileStoreTable) table;
+    var branches = (ChainGroupReadTable) chainTable.other();
+    var delta = branches.other();
+    if (split instanceof FallbackSplit) {
+      var fallback = (FallbackSplit) split;
+      split = fallback.wrapped();
+      if (!fallback.isFallback()) {
+        var main = chainTable.wrapped();
+        return split instanceof DataSplit
+                && !requiresReleasedSplitRead(main)
+                && !snapshotSequenceOrdering(main.coreOptions())
+            ? new NativePaimonSplitReader.ChainInput(main, (DataSplit) split)
+            : null;
+      }
+      // The released bounded reader can retry a failed fallback read on the main branch.
+      if (!table
+          .coreOptions()
+          .toConfiguration()
+          .get(CoreOptions.SCAN_FALLBACK_BRANCH_READ_FAIL_FAST)) return null;
+    }
+    if (!sameChainSchema(table, delta)
+        || requiresReleasedSplitRead(delta)
+        || snapshotSequenceOrdering(delta.coreOptions())) return null;
+
+    // Paimon hands the incremental delta-branch reader its original DataSplit.
+    if (split instanceof DataSplit)
+      return new NativePaimonSplitReader.ChainInput(delta, (DataSplit) split);
+    if (!(split instanceof ChainSplit)) return null;
+
+    var chain = (ChainSplit) split;
+    var snapshot = branches.wrapped();
+    // The chain reader exposes deletion vectors as tombstones before merging. An ordinary
+    // data split would instead remove those rows from the merge input.
+    if (requiresReleasedSplitRead(snapshot)
+        || !sameChainSchema(snapshot, delta)
+        || chain.deletionFiles().stream()
+            .flatMap(List::stream)
+            .anyMatch(java.util.Objects::nonNull)) return null;
+
+    var files = new java.util.ArrayList<DataFileMeta>();
+    for (var file : chain.dataFiles()) {
+      var branch = chain.fileBranchMapping().get(file.fileName());
+      var origin =
+          delta.coreOptions().branch().equalsIgnoreCase(branch)
+              ? delta
+              : snapshot.coreOptions().branch().equalsIgnoreCase(branch) ? snapshot : null;
+      if (origin == null
+          || file.schemaId() != origin.schema().id()
+          || file.schemaId() != delta.schema().id()) return null;
+
+      var bucket = chain.fileBucketPathMapping().get(file.fileName());
+      if (bucket == null && file.externalPath().isEmpty()) return null;
+      files.add(
+          file.externalPath().isPresent()
+              ? file
+              : file.newExternalPath(new Path(bucket, file.fileName()).toString()));
+    }
+    // This image is local to decoding. Serialized split offsets still refer to the ChainSplit.
+    var splitImage =
+        NativePaimonOverwriteReader.image(
+            1, chain.logicalPartition(), 0, delta.location().toString(), files);
+    return new NativePaimonSplitReader.ChainInput(delta, splitImage);
+  }
+
+  private static boolean sameChainSchema(FileStoreTable first, FileStoreTable second) {
+    return first.rowType().equals(second.rowType())
+        && first.partitionKeys().equals(second.partitionKeys())
+        && first.primaryKeys().equals(second.primaryKeys());
+  }
+
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
     var options = table.coreOptions();
     return options.queryAuthEnabled()
-        || options.isChainTable()
         || hasBlobColumns(table)
         || hasVectorColumns(table)
         || PaimonCheckpointWriter.isPrivilegeProtected(table);

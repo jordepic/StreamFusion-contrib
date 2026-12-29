@@ -69,6 +69,13 @@ final class PaimonFileSelection {
     }
   }
 
+  PaimonFileSelection withTable(FileStoreTable fileTable) {
+    if (fileTable == table) return this;
+    return supports(fileTable, projection)
+        ? new PaimonFileSelection(fileTable, projection, filters)
+        : null;
+  }
+
   static PaimonFileSelection unfiltered(FileStoreTable table, RowType projection) {
     return supports(table, projection)
         ? new PaimonFileSelection(table, projection, List.of())
@@ -76,7 +83,10 @@ final class PaimonFileSelection {
   }
 
   static PaimonFileSelection capture(FileStoreTable table, ReadBuilder read) {
-    if (read.getClass() != ReadBuilderImpl.class || !supports(table, read.readType())) return null;
+    if (read.getClass() != ReadBuilderImpl.class || PaimonVersion.requiresReleasedSplitRead(table))
+      return null;
+    table = PaimonVersion.fileSelectionTable(table);
+    if (!supports(table, read.readType())) return null;
 
     try {
       // Keep the captured predicate and projection, including Flink's source abilities.
