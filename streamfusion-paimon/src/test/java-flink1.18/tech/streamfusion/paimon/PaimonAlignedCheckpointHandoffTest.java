@@ -3,6 +3,7 @@ package tech.streamfusion.paimon;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.management.ManagementFactory;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -20,6 +21,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.flink.source.FileStoreSourceSplit;
 import org.apache.paimon.flink.source.FileStoreSourceSplitSerializer;
+import org.apache.paimon.flink.source.align.AlignedContinuousFileSplitEnumerator;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
@@ -1242,8 +1244,7 @@ class PaimonAlignedCheckpointHandoffTest {
     try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
       var stock = fixture.submit(query, this::openCatalog, null, false);
       if (checkpointAlign) {
-        // Make the first snapshot arrive while the aligned enumerator is taking a checkpoint.
-        fixture.awaitCheckpointStarted(stock);
+        awaitAlignedEnumeratorSnapshot();
         commit(table("input_rows"), 1, GenericRow.of(1L, 10L), GenericRow.of(2L, 20L));
       }
       await(stock, output, List.of("1:11", second));
@@ -1295,6 +1296,26 @@ class PaimonAlignedCheckpointHandoffTest {
       }
       fixture.cancelAndWait(resumed);
     }
+  }
+
+  private static void awaitAlignedEnumeratorSnapshot() throws Exception {
+    var threads = ManagementFactory.getThreadMXBean();
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+    do {
+      // The released coordinator must be waiting for the first manifest before it is published.
+      // A checkpoint counted by Flink can still be queued before reaching the coordinator.
+      boolean waiting =
+          java.util.Arrays.stream(threads.dumpAllThreads(false, false))
+              .filter(thread -> thread.getThreadState() == Thread.State.TIMED_WAITING)
+              .flatMap(thread -> java.util.Arrays.stream(thread.getStackTrace()))
+              .anyMatch(
+                  frame ->
+                      frame.getClassName().equals(AlignedContinuousFileSplitEnumerator.class.getName())
+                          && frame.getMethodName().equals("snapshotState"));
+      if (waiting) return;
+      Thread.sleep(20);
+    } while (System.nanoTime() < deadline);
+    throw new AssertionError("Paimon source coordinator did not start waiting for the manifest");
   }
 
   @ParameterizedTest

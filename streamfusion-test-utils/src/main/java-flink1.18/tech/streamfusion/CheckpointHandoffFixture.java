@@ -122,16 +122,6 @@ public final class CheckpointHandoffFixture implements AutoCloseable {
     return completed.getExternalPath();
   }
 
-  public void awaitCheckpointStarted(JobClient job) throws Exception {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-    do {
-      if (deployment(job).getCheckpointStatsSnapshot().getCounts().getTotalNumberOfCheckpoints()
-          > 0) return;
-      Thread.sleep(25);
-    } while (System.nanoTime() < deadline);
-    throw new AssertionError("Flink did not start a checkpoint for " + job.getJobID());
-  }
-
   public void cancelAndWait(JobClient job) throws Exception {
     job.cancel().get(30, TimeUnit.SECONDS);
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
