@@ -2190,6 +2190,10 @@ file order. For `$binlog`, it packs each before/after update pair into one row w
 payloads, even across batch boundaries. The checkpoint cursor counts those packed rows.
 Filtered system table reads and layouts that require Paimon's released split decoding keep
 using that decoder.
+Eligible primary-key snapshots using Paimon's aggregation merge engine also decode natively.
+The reader uses the same function and overflow compatibility checks as native compaction.
+The handoff tests cover Parquet `min` and ORC `last_non_null_value` with overlapping data files
+and verify the change stream after a subsequent StreamFusion checkpoint.
 On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
 stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this

@@ -157,7 +157,7 @@ final class NativePaimonCompactRewriter implements CompactRewriter {
         || engine == CoreOptions.MergeEngine.AGGREGATE;
   }
 
-  private String unsupportedMergeReason() {
+  static String unsupportedMergeReason(FileStoreTable table) {
     var options = table.coreOptions();
     if (!supportsMergeEngine(options.mergeEngine())) return "merge-engine";
     if (options.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW
@@ -213,7 +213,7 @@ final class NativePaimonCompactRewriter implements CompactRewriter {
     if (table.primaryKeys().isEmpty()) return "append-table";
     if (table.bucketMode() != BucketMode.HASH_FIXED
         && table.bucketMode() != BucketMode.HASH_DYNAMIC) return "bucket-mode";
-    String mergeReason = unsupportedMergeReason();
+    String mergeReason = unsupportedMergeReason(table);
     if (mergeReason != null) return mergeReason;
     if (options.changelogProducer() != CoreOptions.ChangelogProducer.NONE
         && options.changelogProducer() != CoreOptions.ChangelogProducer.INPUT)

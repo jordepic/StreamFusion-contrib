@@ -51,8 +51,16 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       throws IOException {
     CoreOptions options = table.coreOptions();
     boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
+    boolean aggregate = options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
     boolean removeOnDelete =
         options.toConfiguration().get(CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE);
+    if (aggregate
+        && (NativePaimonCompactRewriter.unsupportedMergeReason(table) != null
+            || !options.sequenceField().isEmpty()
+            || options.ignoreDelete()
+            || PaimonVersion.snapshotSequenceOrdering(options))) {
+      return null;
+    }
     if (partial) {
       if (options.toConfiguration().toMap().keySet().stream()
           .anyMatch(k -> k.endsWith("sequence-group") || k.contains("aggregate-function")))
@@ -69,7 +77,8 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
             && table.bucketMode() != BucketMode.HASH_DYNAMIC)
         || (options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE
             && options.mergeEngine() != CoreOptions.MergeEngine.FIRST_ROW
-            && !partial)
+            && !partial
+            && !aggregate)
         || options.sortEngine() != CoreOptions.SortEngine.LOSER_TREE
         || split.deletionFiles().isPresent()
         || split.dataFiles().stream()
@@ -80,6 +89,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
                         || f.minSequenceNumber() < 0
                         || f.maxSequenceNumber() < f.minSequenceNumber()
                         || f.rowCount() - 1 > f.maxSequenceNumber() - f.minSequenceNumber()
+                        || (aggregate && f.deleteRowCount().orElse(1L) != 0)
                         || (partial
                             && (options.ignoreDelete()
                                 || (removeOnDelete

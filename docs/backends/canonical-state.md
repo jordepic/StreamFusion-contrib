@@ -178,6 +178,9 @@ checkpoint. Stock operators in mixed plans retain their key
 selectors, state serializers and task boundaries. EXPLAIN lists the installed native operators
 and reports why an operator or job runs on Flink. Paimon and MaxCompute report connector
 admission reasons when the captured reader or writer stays on Flink.
+When byte-backed strings require the Flink sink upsert materializer, EXPLAIN identifies the
+materializer. It reports the connector writer according to the implementation installed on the
+original vertex.
 When graph lowering retains the complete Flink plan, EXPLAIN reports the reason for that decision
 and checkpoint restore uses Flink's state owners.
 

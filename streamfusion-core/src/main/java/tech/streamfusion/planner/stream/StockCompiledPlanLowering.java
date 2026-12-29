@@ -1077,8 +1077,16 @@ final class StockCompiledPlanLowering {
                         : hasNestedByteStrings(edge.getSource()))) {
       // The existing Arrow-to-row edge is lossless. An unverified native consumer must
       // neither bypass that edge nor repartition the byte-backed fields as Utf8.
-      if (keepStockConnectors)
-        recordFallback(node.getDescription() + ": its byte-backed string input needs Flink rows");
+      if (keepStockConnectors) {
+        if (node instanceof StreamExecSink) {
+          // Physical graph fusion binds the connector writer independently of the materializer.
+          var materializer = sinkMaterializer((StreamExecSink) node);
+          if (materializer != null)
+            recordFallback(materializer.getName() + " keeps Flink's byte-backed string handling");
+        } else {
+          recordFallback(node.getDescription() + ": its byte-backed string input needs Flink rows");
+        }
+      }
       lowered.put(node, node);
       return node;
     }

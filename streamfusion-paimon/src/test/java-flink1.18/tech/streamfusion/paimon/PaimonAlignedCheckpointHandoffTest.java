@@ -1,6 +1,7 @@
 package tech.streamfusion.paimon;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.management.ManagementFactory;
@@ -133,7 +134,19 @@ class PaimonAlignedCheckpointHandoffTest {
       var handoff =
           fixture.submit(
               query,
-              this::openCatalog,
+              tables -> {
+                openCatalog(tables);
+                if (!binlog && !includeSequence && keyed) {
+                  tables.getConfig().set("streamfusion.operator.paimonSource.enabled", "false");
+                  String explain = tables.explainSql(query);
+                  assertTrue(
+                      explain.contains("native Paimon source execution is disabled"), explain);
+                  assertTrue(explain.contains("NativePaimonWriteOperator"), explain);
+                  assertFalse(
+                      explain.contains("its byte-backed string input needs Flink rows"), explain);
+                  tables.getConfig().set("streamfusion.operator.paimonSource.enabled", "true");
+                }
+              },
               checkpoint,
               true,
               "NativePaimonSource",
@@ -207,6 +220,77 @@ class PaimonAlignedCheckpointHandoffTest {
         .distinct()
         .mapToLong(metric -> ((Counter) metric).getCount())
         .sum();
+  }
+
+  @ParameterizedTest
+  @CsvSource({"parquet,min,true,7", "orc,last_non_null_value,false,9"})
+  @Timeout(150)
+  void aggregationMergeResumesFromAnEmptyStockCheckpoint(
+      String format, String function, boolean incremental, long merged) throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(id BIGINT NOT NULL,v BIGINT,PRIMARY KEY(id) NOT ENFORCED)"
+            + " WITH ('bucket'='1','write-only'='true','merge-engine'='aggregation',"
+            + "'changelog-producer'='input','fields.v.aggregate-function'='"
+            + function
+            + "',"
+            + "'continuous.discovery-interval'='100 ms','file.format'='"
+            + format
+            + "')");
+    batch.executeSql(
+        "CREATE TABLE output_rows(id BIGINT NOT NULL,v BIGINT,PRIMARY KEY(id) NOT ENFORCED)"
+            + " WITH ('bucket'='1','write-only'='true')");
+    var input = table("input_rows");
+    var output = table("output_rows");
+    var query = "INSERT INTO output_rows SELECT id,v FROM input_rows";
+    var metrics = InMemoryReporter.createWithRetainedMetrics();
+    try (var fixture =
+        new CheckpointHandoffFixture(
+            directory.resolve("checkpoints"), incremental, 250, 4, metrics)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      commit(input, 1, GenericRow.of(1L, 7L), GenericRow.of(2L, 20L));
+      commit(input, 2, GenericRow.of(1L, 9L));
+      var splits = input.newReadBuilder().newStreamScan().plan().splits();
+      assertTrue(splits.stream().anyMatch(split -> !((DataSplit) split).rawConvertible()));
+      assertEquals(List.of("1:" + merged, "2:20"), rows(input));
+      var nativeJob =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(nativeJob));
+      await(nativeJob, output, List.of("1:" + merged, "2:20"));
+      assertTrue(sourceMetric(metrics, nativeJob, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, nativeJob, "paimonSourceFallbackRows"));
+      var next = fixture.checkpoint(nativeJob);
+      fixture.cancelAndWait(nativeJob);
+
+      commit(input, 3, GenericRow.of(1L, 3L), GenericRow.of(3L, 30L));
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              next,
+              true,
+              "NativePaimonSource",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:3", "2:20", "3:30"));
+      assertTrue(sourceMetric(metrics, resumed, "nativePaimonSourceRows") > 0);
+      assertEquals(0, sourceMetric(metrics, resumed, "paimonSourceFallbackRows"));
+      fixture.checkpoint(resumed);
+      fixture.cancelAndWait(resumed);
+    } finally {
+      metrics.close();
+    }
   }
 
   private static void assertNativeSystemTableOffset(
