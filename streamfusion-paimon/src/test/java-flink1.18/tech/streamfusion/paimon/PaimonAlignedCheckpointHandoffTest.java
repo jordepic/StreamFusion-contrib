@@ -943,6 +943,20 @@ class PaimonAlignedCheckpointHandoffTest {
       ReadMode mode,
       boolean nativeExpected)
       throws Exception {
+    assertSplitSuffix(table, read, released, dataSplit, offset, stock, mode, nativeExpected, null);
+  }
+
+  private static void assertSplitSuffix(
+      FileStoreTable table,
+      ReadBuilder read,
+      TableRead released,
+      Split dataSplit,
+      int offset,
+      List<String> stock,
+      ReadMode mode,
+      boolean nativeExpected,
+      List<RowKind> stockKinds)
+      throws Exception {
     assertTrue(offset >= 0 && offset < stock.size());
     boolean orcDeletes =
         table.coreOptions().fileFormatString().equals("orc")
@@ -975,6 +989,13 @@ class PaimonAlignedCheckpointHandoffTest {
               assertTrue(root.getRowCount() <= 256, "the source keeps its original batch size");
             }
             for (int index = 0; index < root.getRowCount(); index++) {
+              if (stockKinds != null) {
+                var kind =
+                    root.getVector(
+                        tech.streamfusion.operator.RowDataArrowConverter.ROW_KIND_COLUMN);
+                assertEquals(
+                    stockKinds.get(offset + actual.size()).toByteValue(), kind.getObject(index));
+              }
               actual.add(
                   root.getVector(0).getObject(index)
                       + ":"
@@ -1232,6 +1253,172 @@ class PaimonAlignedCheckpointHandoffTest {
     }
     assertEquals(List.of("1:10", "2:200", "3:30", "4:40", "5:50"), stockRows);
     assertNativeSplitSuffix(table, read, split, 1, stockRows);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "parquet,true,false",
+    "parquet,false,false",
+    "orc,true,false",
+    "orc,false,false",
+    "parquet,true,true",
+    "orc,true,true"
+  })
+  void restoresMergedChainAfterValueColumnEvolution(
+      String format, boolean evolveSnapshot, boolean collidingIds) throws Exception {
+    var batch = createChainTable("none", format, "BIGINT");
+    batch.executeSql(
+        "ALTER TABLE `input_rows$branch_snapshot` SET ('snapshot.num-retained.min'='3')");
+    batch.executeSql("ALTER TABLE `input_rows$branch_delta` RENAME v TO score");
+    if (!collidingIds)
+      batch.executeSql(
+          "ALTER TABLE `input_rows$branch_delta` SET ('snapshot.num-retained.min'='5')");
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_snapshot` VALUES"
+                + " (1,1,10,'20261001'),(2,1,20,'20261001'),(3,1,30,'20261001')")
+        .await();
+    batch.executeSql("INSERT INTO `input_rows$branch_delta` VALUES (4,2,40,'20261002')").await();
+    batch.executeSql("ALTER TABLE input_rows RENAME v TO score");
+    batch.executeSql("ALTER TABLE input_rows ADD (extra BIGINT)");
+    batch.executeSql("ALTER TABLE `input_rows$branch_delta` ADD (extra BIGINT)");
+    if (evolveSnapshot) {
+      batch.executeSql("ALTER TABLE `input_rows$branch_snapshot` RENAME v TO score");
+      batch.executeSql("ALTER TABLE `input_rows$branch_snapshot` ADD (extra BIGINT)");
+    }
+    batch
+        .executeSql(
+            "INSERT INTO `input_rows$branch_delta` VALUES"
+                + " (2,3,200,'20261002',21),(5,3,50,'20261002',51)")
+        .await();
+
+    var table =
+        table("input_rows").copy(java.util.Map.of("chain-table.streaming.merge-snapshot", "true"));
+    for (var column : List.of("score", "extra")) {
+      for (boolean filtered : List.of(false, true)) {
+        var read =
+            table
+                .newReadBuilder()
+                .withProjection(new int[] {0, table.rowType().getFieldIndex(column)});
+        if (filtered) read.withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 2L));
+        var splits = read.newStreamScan().plan().splits();
+        assertEquals(1, splits.size());
+        var split = splits.get(0);
+        @SuppressWarnings("unchecked")
+        var files =
+            (List<org.apache.paimon.io.DataFileMeta>)
+                split.getClass().getMethod("dataFiles").invoke(split);
+        assertEquals(3, files.size());
+        assertEquals(
+            collidingIds ? 2 : 3,
+            files.stream()
+                .mapToLong(org.apache.paimon.io.DataFileMeta::schemaId)
+                .distinct()
+                .count());
+        var stockRows = new ArrayList<String>();
+        try (var reader = read.newRead().createReader(split)) {
+          reader.forEachRemaining(
+              row ->
+                  stockRows.add(
+                      row.getLong(0) + ":" + (row.isNullAt(1) ? "null" : row.getLong(1))));
+        }
+        if (!filtered)
+          assertEquals(
+              column.equals("score")
+                  ? List.of("1:10", "2:200", "3:30", collidingIds ? "4:null" : "4:40", "5:50")
+                  : List.of("1:null", "2:21", "3:null", "4:null", "5:51"),
+              stockRows);
+        assertSplitSuffix(
+            table, read, read.newRead(), split, 1, stockRows, ReadMode.DATA, !collidingIds);
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"parquet,false", "orc,false", "parquet,true", "orc,true"})
+  void resumesHistoricalKeyedSnapshotAndDeltaAfterValueColumnEvolution(String format, boolean thin)
+      throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        java.util.Arrays.stream(org.apache.paimon.CoreOptions.class.getFields())
+            .anyMatch(field -> field.getName().equals("CHAIN_TABLE_ENABLED")));
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT NOT NULL,v BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','changelog-producer'='input','file.format'='"
+            + format
+            + "','data-file.thin-mode'='"
+            + thin
+            + "')");
+    batch.executeSql("INSERT INTO input_rows VALUES (0,0)").await();
+    var input = table("input_rows");
+    commit(
+        input,
+        2,
+        GenericRow.ofKind(RowKind.UPDATE_BEFORE, 0L, 0L),
+        GenericRow.ofKind(RowKind.UPDATE_AFTER, 0L, 7L),
+        GenericRow.of(1L, 10L),
+        GenericRow.of(2L, 20L),
+        GenericRow.of(3L, 30L));
+    var tail = input.newReadBuilder().newStreamScan();
+    tail.restore(input.snapshotManager().latestSnapshotId());
+    var pending = tail.plan().splits();
+    assertEquals(1, pending.size());
+    assertTrue(((DataSplit) pending.get(0)).isStreaming());
+
+    batch.executeSql("ALTER TABLE input_rows RENAME v TO score");
+    batch.executeSql("ALTER TABLE input_rows ADD (extra BIGINT)");
+    batch.executeSql("INSERT INTO input_rows VALUES (2,200,21),(4,40,41)").await();
+    var evolved = table("input_rows");
+    for (var column : List.of("score", "extra")) {
+      var read =
+          evolved
+              .newReadBuilder()
+              .withProjection(new int[] {0, evolved.rowType().getFieldIndex(column)});
+      var snapshotSplits = read.newScan().plan().splits();
+      assertEquals(1, snapshotSplits.size());
+      for (var split : List.of(pending.get(0), snapshotSplits.get(0))) {
+        var stockRows = new ArrayList<String>();
+        var stockKinds = new ArrayList<RowKind>();
+        try (var reader = read.newRead().createReader(split)) {
+          reader.forEachRemaining(
+              row -> {
+                stockKinds.add(row.getRowKind());
+                stockRows.add(row.getLong(0) + ":" + (row.isNullAt(1) ? "null" : row.getLong(1)));
+              });
+        }
+        boolean streaming = ((DataSplit) split).isStreaming();
+        assertEquals(
+            streaming
+                ? column.equals("score")
+                    ? List.of("0:0", "0:7", "1:10", "2:20", "3:30")
+                    : List.of("0:null", "0:null", "1:null", "2:null", "3:null")
+                : column.equals("score")
+                    ? List.of("0:7", "1:10", "2:200", "3:30", "4:40")
+                    : List.of("0:null", "1:null", "2:21", "3:null", "4:41"),
+            stockRows);
+        if (streaming) {
+          assertEquals(
+              List.of(
+                  RowKind.UPDATE_BEFORE,
+                  RowKind.UPDATE_AFTER,
+                  RowKind.INSERT,
+                  RowKind.INSERT,
+                  RowKind.INSERT),
+              stockKinds);
+        }
+        assertSplitSuffix(
+            evolved,
+            read,
+            read.newRead(),
+            split,
+            1,
+            stockRows,
+            ReadMode.DATA,
+            true,
+            streaming ? stockKinds : null);
+      }
+    }
   }
 
   private TableEnvironment createChainTable(String changelog, String format, String sequenceType)

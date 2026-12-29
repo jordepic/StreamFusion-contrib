@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -98,8 +99,10 @@ final class PaimonVersion {
       throws java.io.IOException {
     var path = new Path(file.externalPath().orElse(split.bucketPath() + "/" + file.fileName()));
     var schema = table.schema();
-    var fileSchema =
-        file.schemaId() == schema.id() ? schema : table.schemaManager().schema(file.schemaId());
+    var fileSchema = historicalKeyedSchemas(split).get(file.schemaId());
+    if (fileSchema == null)
+      fileSchema =
+          file.schemaId() == schema.id() ? schema : table.schemaManager().schema(file.schemaId());
     boolean rawRead = builder == null;
     if (rawRead) {
       var options = table.coreOptions().toConfiguration();
@@ -451,12 +454,15 @@ final class PaimonVersion {
     var deletionFiles = chain.deletionFiles().orElse(null);
     if (requiresReleasedSplitRead(snapshot)
         || !hasKeyValueStore(delta)
-        || !sameChainSchema(snapshot, delta)
+        || (!sameChainSchema(snapshot, delta) && !compatibleKeyedSchema(snapshot.schema(), delta))
         || (deletionFiles != null && deletionFiles.size() != chain.dataFiles().size())) return null;
     var files = new java.util.ArrayList<DataFileMeta>();
     var snapshotSchemas = new HashMap<Long, TableSchema>();
     var deltaSchemas = new HashMap<Long, TableSchema>();
     var fileSerializer = new DataFileMetaSerializer();
+    var layouts = new HashMap<Long, TableSchema>();
+    var schemaMappingsByFormat = new HashMap<String, Map<Long, TableSchema>>();
+    var aliases = new HashMap<TableSchema, Long>();
     for (var file : chain.dataFiles()) {
       var branch = chain.fileBranchMapping().get(file.fileName());
       var origin =
@@ -472,11 +478,19 @@ final class PaimonVersion {
         } catch (RuntimeException unavailable) {
           return null;
         }
-        if (!sameChainSchema(physicalSchema, delta.schema())) return null;
       }
-      if (file.fileFormat().equals("orc")
-          && legacyOrcTimestamp(Options.fromMap(physicalSchema.options()))
-              != legacyOrcTimestamp(delta.coreOptions().toConfiguration())) return null;
+      // Paimon's keyed reader can cache mappings by schema ID and format,
+      // including across chain branches. Keep the released read for collisions
+      // where resolving each branch independently can produce different rows.
+      var previous =
+          schemaMappingsByFormat
+              .computeIfAbsent(file.fileFormat(), ignored -> new HashMap<>())
+              .putIfAbsent(file.schemaId(), physicalSchema);
+      if (previous != null && !sameChainSchema(previous, physicalSchema)) return null;
+
+      boolean identicalLayout = sameChainSchema(physicalSchema, delta.schema());
+      if (!identicalLayout && !compatibleKeyedSchema(physicalSchema, delta)) return null;
+      if (!matchesOrcTimestamps(delta, file, physicalSchema)) return null;
 
       var bucket = chain.fileBucketPathMapping().get(file.fileName());
       if (bucket == null && file.externalPath().isEmpty()) return null;
@@ -484,12 +498,18 @@ final class PaimonVersion {
           file.externalPath().isPresent()
               ? file
               : file.newExternalPath(new Path(bucket, file.fileName()).toString());
-      if (image.schemaId() != delta.schema().id()) {
-        // Schema ids are branch-local. The file has the delta row layout, so its
-        // decoder metadata can use the delta id without resolving it in the wrong branch.
+      // Reuse the delta ID only when the physical layout is identical. Otherwise
+      // reserve an ID in the decoder image and keep the resolved branch schema.
+      long schemaId = delta.schema().id();
+      if (!identicalLayout) {
+        schemaId =
+            aliases.computeIfAbsent(
+                physicalSchema,
+                physical -> registerChainSchema(layouts, delta.schema().id(), physical));
+      }
+      if (image.schemaId() != schemaId) {
         var meta = (GenericRow) fileSerializer.toRow(image);
-        meta.setField(
-            DataFileMeta.SCHEMA.getFieldIndex(DataFileMeta.SCHEMA_ID), delta.schema().id());
+        meta.setField(DataFileMeta.SCHEMA.getFieldIndex(DataFileMeta.SCHEMA_ID), schemaId);
         image = fileSerializer.fromRow(meta);
       }
       files.add(image);
@@ -511,8 +531,99 @@ final class PaimonVersion {
             .isStreaming(false)
             .rawConvertible(false);
     if (deletionFiles != null) splitImage.withDataDeletionFiles(deletionFiles);
+    var image = splitImage.build();
+    if (!layouts.isEmpty()) image = new SchemaDataSplit(image, layouts);
     return new NativePaimonSplitReader.ChainInput(
-        delta, splitImage.build(), true, selectWinners, supplemental, retryMain);
+        delta, image, true, selectWinners, supplemental, retryMain);
+  }
+
+  static DataSplit bindHistoricalKeyedSchemas(FileStoreTable table, DataSplit split) {
+    if (!historicalKeyedSchemas(split).isEmpty()
+        || table.coreOptions().mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE) return split;
+    var current = table.schema();
+    var historical = new HashMap<Long, TableSchema>();
+    for (var file : split.dataFiles()) {
+      if (file.schemaId() == current.id()) continue;
+      TableSchema physical;
+      try {
+        physical = historical.computeIfAbsent(file.schemaId(), table.schemaManager()::schema);
+      } catch (RuntimeException unavailable) {
+        return split;
+      }
+      if (!compatibleKeyedSchema(physical, table) || !matchesOrcTimestamps(table, file, physical)) {
+        return split;
+      }
+    }
+    return historical.isEmpty() ? split : new SchemaDataSplit(split, historical);
+  }
+
+  static Map<Long, TableSchema> historicalKeyedSchemas(DataSplit split) {
+    return split instanceof SchemaDataSplit ? ((SchemaDataSplit) split).schemas : Map.of();
+  }
+
+  /** The file schema IDs in this split are local to the decoder. */
+  private static final class SchemaDataSplit extends DataSplit {
+    private static final long serialVersionUID = 1L;
+    private final Map<Long, TableSchema> schemas;
+
+    SchemaDataSplit(DataSplit split, Map<Long, TableSchema> schemas) {
+      assign(split);
+      this.schemas = Map.copyOf(schemas);
+    }
+  }
+
+  private static boolean matchesOrcTimestamps(
+      FileStoreTable table, DataFileMeta file, TableSchema physical) {
+    return !file.fileFormat().equals("orc")
+        || legacyOrcTimestamp(Options.fromMap(physical.options()))
+            == legacyOrcTimestamp(table.coreOptions().toConfiguration());
+  }
+
+  private static long registerChainSchema(
+      Map<Long, TableSchema> layouts, long deltaId, TableSchema schema) {
+    long alias = Long.MAX_VALUE - layouts.size();
+    if (alias <= deltaId) alias--;
+    layouts.put(
+        alias,
+        new TableSchema(
+            schema.version(),
+            alias,
+            schema.fields(),
+            schema.highestFieldId(),
+            schema.partitionKeys(),
+            schema.primaryKeys(),
+            schema.options(),
+            schema.comment(),
+            schema.timeMillis()));
+    return alias;
+  }
+
+  private static boolean compatibleKeyedSchema(TableSchema physical, FileStoreTable delta) {
+    var logical = delta.schema();
+    if (delta.coreOptions().mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE
+        || !physical.primaryKeys().equals(logical.primaryKeys())
+        || !physical.partitionKeys().equals(logical.partitionKeys())) return false;
+    var routingFields = new java.util.HashSet<>(logical.primaryKeys());
+    routingFields.addAll(logical.partitionKeys());
+    routingFields.addAll(delta.coreOptions().sequenceField());
+    var storedFields = physical.idToFieldMap();
+    for (var expected : logical.fields()) {
+      var stored = storedFields.get(expected.id());
+      if (routingFields.contains(expected.name())) {
+        if (stored == null
+            || !stored.name().equals(expected.name())
+            || !stored.type().equals(expected.type())
+            || !java.util.Objects.equals(stored.defaultValue(), expected.defaultValue()))
+          return false;
+      } else if (stored == null) {
+        if (!expected.type().isNullable() || hasFieldDefault(expected)) return false;
+      } else if (!stored.type().equals(expected.type())
+          || hasFieldDefault(stored)
+          || hasFieldDefault(expected)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static final class SupplementalDataSplit extends DataSplit {

@@ -230,6 +230,8 @@ Paimon source combined with a continuous source through `UNION ALL`.
 Full and incremental checkpoints also exercise grouped COUNT over binary and nested payloads
 in eager, one-phase mini-batch and two-phase mini-batch plans. OVER COUNT covers both ROWS
 and RANGE with processing time and event time, through ordinary SQL and compiled plans.
+Incremental controls also cover ROW-key OVER with string and DISTINCT accumulators, event-time
+OVER with wide decimal values, and event-time RANGE MIN/MAX across numeric and string types.
 Full checkpoint controls also cover deduplication on ROW keys, nested payloads in window
 deduplication and temporal sort, and rank with BIGINT and DECIMAL ordering across
 append-only, updating and retracting inputs.

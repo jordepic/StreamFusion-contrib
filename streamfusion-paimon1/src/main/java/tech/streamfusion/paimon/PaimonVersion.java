@@ -1,10 +1,11 @@
 package tech.streamfusion.paimon;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
-import java.io.IOException;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -362,6 +363,14 @@ final class PaimonVersion {
 
   static NativePaimonSplitReader.ChainInput resolveChainSplit(FileStoreTable table, Split split) {
     return null;
+  }
+
+  static DataSplit bindHistoricalKeyedSchemas(FileStoreTable table, DataSplit split) {
+    return split;
+  }
+
+  static Map<Long, TableSchema> historicalKeyedSchemas(DataSplit split) {
+    return Map.of();
   }
 
   static boolean requiresReleasedSplitRead(FileStoreTable table) {

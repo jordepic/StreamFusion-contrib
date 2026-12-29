@@ -499,6 +499,13 @@ public final class NativePaimonSplitReader
       FileStoreTable fileTable, Split split, boolean allowOverwrite, boolean selectWinners)
       throws IOException {
     var data = split instanceof DataSplit ? (DataSplit) split : null;
+    if (data != null
+        && primaryKey
+        && readMode == NativePaimonSource.ReadMode.DATA
+        && PaimonVersion.hasKeyValueStore(fileTable)
+        && !PaimonVersion.snapshotSequenceOrdering(fileTable.coreOptions())) {
+      data = PaimonVersion.bindHistoricalKeyedSchemas(fileTable, data);
+    }
     if (selectWinners) {
       var selection =
           nativePredicateRead
@@ -571,6 +578,7 @@ public final class NativePaimonSplitReader
 
   private boolean canDecode(FileStoreTable fileTable, DataSplit data) throws IOException {
     var compatibleSchemas = new HashMap<Long, Boolean>();
+    var historical = PaimonVersion.historicalKeyedSchemas(data);
     boolean eligible =
         (!primaryKey
                 || data.isStreaming()
@@ -582,8 +590,9 @@ public final class NativePaimonSplitReader
             && data.dataFiles().stream()
                 .allMatch(
                     f ->
-                        PaimonRustReader.supports(fileTable, f)
+                        PaimonRustReader.supports(fileTable, data, f)
                             && (f.schemaId() == fileTable.schema().id()
+                                || historical.containsKey(f.schemaId())
                                 || (!primaryKey
                                     && f.fileFormat().equals("parquet")
                                     && compatibleSchemas.computeIfAbsent(
@@ -617,12 +626,23 @@ public final class NativePaimonSplitReader
 
   private NativePaimonFileReader openFile(
       FileStoreTable fileTable, DataFileMeta file, DataSplit split) throws IOException {
+    var decodeType = readMode.fileProjection(nativeDecodeType);
+    var physical = PaimonVersion.historicalKeyedSchemas(split).get(file.schemaId());
+    if (physical != null) {
+      var projection =
+          (org.apache.paimon.types.RowType) LogicalTypeConversion.toDataType(decodeType);
+      decodeType =
+          (RowType)
+              LogicalTypeConversion.toLogicalType(
+                  PaimonReadPreflight.physicalProjection(fileTable.schema(), physical, projection));
+    }
     List<Field> fields =
         new ArrayList<>(
-            tech.streamfusion.arrow.ArrowFileBatch.schema(
-                    ArrowConversion.toArrowSchema(readMode.fileProjection(nativeDecodeType)))
+            tech.streamfusion.arrow.ArrowFileBatch.schema(ArrowConversion.toArrowSchema(decodeType))
                 .getFields());
-    List<String> names = new ArrayList<>(nativeDecodeType.getFieldNames());
+    List<String> names =
+        new ArrayList<>(
+            physical == null ? nativeDecodeType.getFieldNames() : decodeType.getFieldNames());
     if (readMode != NativePaimonSource.ReadMode.DATA) {
       int kind = names.indexOf("rowkind");
       if (kind >= 0) {

@@ -1,16 +1,35 @@
 package tech.streamfusion.paimon;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.mergetree.SortedRun;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.RowType;
 
 /** Footer estimates shared by source and compaction admission policies. */
 final class PaimonReadPreflight {
   private PaimonReadPreflight() {}
+
+  static RowType physicalProjection(TableSchema logical, TableSchema physical, RowType readType) {
+    var logicalFields =
+        logical.fields().stream().collect(Collectors.toMap(DataField::name, DataField::id));
+    var storedFields =
+        physical.fields().stream().collect(Collectors.toMap(DataField::id, field -> field));
+    var projection = new ArrayList<DataField>();
+    for (var name : readType.getFieldNames()) {
+      var stored = storedFields.get(logicalFields.get(name));
+      if (stored != null) projection.add(stored);
+    }
+    return new RowType(projection);
+  }
 
   static boolean overlappingSequences(List<SortedRun> section) {
     var files =
@@ -105,13 +124,38 @@ final class PaimonReadPreflight {
       String bucketPath,
       int batchRows)
       throws IOException {
+    return withinBudget(table, sections, input, names, bucketPath, batchRows, Map.of());
+  }
+
+  static boolean withinBudget(
+      FileStoreTable table,
+      List<List<SortedRun>> sections,
+      Schema input,
+      String[] names,
+      String bucketPath,
+      int batchRows,
+      Map<Long, Schema> historicalInputs)
+      throws IOException {
     long budget = table.coreOptions().sortSpillBufferSize();
     for (List<SortedRun> section : sections) {
       long total = 0;
       for (SortedRun run : section) {
         long maximum = 0;
         for (var file : run.files()) {
-          maximum = Math.max(maximum, fileMemory(table, file, input, names, bucketPath, batchRows));
+          var physical = historicalInputs.get(file.schemaId());
+          long estimate =
+              physical == null
+                  ? fileMemory(table, file, input, names, bucketPath, batchRows)
+                  : fileMemory(
+                      table,
+                      file,
+                      physical,
+                      physical.getFields().stream()
+                          .map(field -> field.getName())
+                          .toArray(String[]::new),
+                      bucketPath,
+                      batchRows);
+          maximum = Math.max(maximum, estimate);
         }
         if (maximum > budget / 2 - total) return false;
         total += maximum;

@@ -4,6 +4,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,7 +23,9 @@ import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.utils.LogicalTypeChecks;
+import org.apache.paimon.KeyValue;
 import org.apache.paimon.flink.LogicalTypeConversion;
+import org.apache.paimon.fs.ByteArraySeekableStream;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
@@ -45,16 +48,27 @@ final class PaimonRustReader implements AutoCloseable {
   private long handle;
 
   static boolean supports(FileStoreTable table, DataFileMeta file) {
+    return supports(table, file, table.rowType());
+  }
+
+  static boolean supports(FileStoreTable table, DataSplit split, DataFileMeta file) {
+    var physical = PaimonVersion.historicalKeyedSchemas(split).get(file.schemaId());
+    return supports(table, file, physical == null ? table.rowType() : physical.logicalRowType());
+  }
+
+  private static boolean supports(
+      FileStoreTable table, DataFileMeta file, org.apache.paimon.types.RowType physicalType) {
     return (PaimonCodecs.available(file.fileFormat())
             || ("blob".equals(file.fileFormat()) && PaimonVersion.readsBlobFilesNatively(table)))
         && file.externalPath().map(path -> path.endsWith("." + file.fileFormat())).orElse(true)
         && (!file.fileFormat().equals("orc")
-            || (!hasChar(LogicalTypeConversion.toLogicalType(table.rowType()))
-                && timestampsInRange(table, file)));
+            || (!hasChar(LogicalTypeConversion.toLogicalType(physicalType))
+                && timestampsInRange(physicalType, file)));
   }
 
-  private static boolean timestampsInRange(FileStoreTable table, DataFileMeta file) {
-    var fields = table.rowType().getFields();
+  private static boolean timestampsInRange(
+      org.apache.paimon.types.RowType physicalType, DataFileMeta file) {
+    var fields = physicalType.getFields();
     var stats = file.valueStats();
     var names = file.valueStatsCols();
     for (int field = 0; field < fields.size(); field++) {
@@ -153,8 +167,8 @@ final class PaimonRustReader implements AutoCloseable {
       PaimonCompactMemory memory,
       PaimonFileSelection.Selection selection)
       throws IOException {
-    io = new Input(table.fileIO(), memory);
     boolean kinds = mode == ReadMode.DATA && !table.primaryKeys().isEmpty();
+    io = new Input(table.fileIO(), memory, schemaImages(table, split, raw && kinds));
     List<Field> fields =
         new ArrayList<>(ArrowFileBatch.schema(ArrowConversion.toArrowSchema(output)).getFields());
     if (kinds && physicalKeys == null)
@@ -298,10 +312,36 @@ final class PaimonRustReader implements AutoCloseable {
     }
   }
 
+  private static Map<String, byte[]> schemaImages(
+      FileStoreTable table, DataSplit split, boolean rawKeyed) {
+    var schemas = PaimonVersion.historicalKeyedSchemas(split);
+    if (schemas.isEmpty()) return Map.of();
+    var images = new java.util.HashMap<String, byte[]>();
+    var location = table.location().toString().replaceFirst("/+$", "");
+    // Reuse paimon-rust's schema lookup through the reader's FileIO. These images
+    // are kept in memory and are never written to the table or checkpoint.
+    schemas.forEach(
+        (id, schema) -> {
+          String json = schema.toString();
+          if (rawKeyed) {
+            // The raw decoder resolves row kind against the historical file schema.
+            Map<String, Object> image = JsonSerdeUtil.fromJson(json, Map.class);
+            image.put(
+                "fields",
+                KeyValue.schema(org.apache.paimon.types.RowType.of(), schema.logicalRowType())
+                    .getFields());
+            json = JsonSerdeUtil.toJson(image);
+          }
+          images.put(location + "/schema/schema-" + id, json.getBytes(StandardCharsets.UTF_8));
+        });
+    return images;
+  }
+
   static final class Input implements AutoCloseable {
     private final FileIO io;
     private final byte[] chunk;
     private final PaimonCompactMemory memory;
+    private final Map<String, byte[]> schemaImages;
     private final AtomicLong ids = new AtomicLong();
     private final Map<Long, OpenFile> files = new ConcurrentHashMap<>();
     private final Set<String> opened = ConcurrentHashMap.newKeySet();
@@ -311,21 +351,33 @@ final class PaimonRustReader implements AutoCloseable {
     }
 
     Input(FileIO io, PaimonCompactMemory memory) {
+      this(io, memory, Map.of());
+    }
+
+    Input(FileIO io, PaimonCompactMemory memory, Map<String, byte[]> schemaImages) {
       this.io = io;
       this.memory = memory;
+      this.schemaImages = Map.copyOf(schemaImages);
       this.chunk = memory == null ? new byte[64 * 1024] : null;
     }
 
     public long length(String path) throws IOException {
-      return io.getFileStatus(new Path(path)).getLen();
+      var image = schemaImages.get(path);
+      return image == null ? io.getFileStatus(new Path(path)).getLen() : image.length;
     }
 
     public long openFile(String path) throws IOException {
       if (Thread.currentThread().isInterrupted())
         throw new InterruptedIOException("Paimon read cancelled");
       long id = ids.incrementAndGet();
-      files.put(id, new OpenFile(io.newInputStream(new Path(path))));
-      opened.add(path);
+      var image = schemaImages.get(path);
+      files.put(
+          id,
+          new OpenFile(
+              image == null
+                  ? io.newInputStream(new Path(path))
+                  : new ByteArraySeekableStream(image)));
+      if (image == null) opened.add(path);
       return id;
     }
 

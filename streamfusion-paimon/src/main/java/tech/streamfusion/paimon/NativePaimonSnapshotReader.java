@@ -2,7 +2,9 @@ package tech.streamfusion.paimon;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.paimon.CoreOptions;
@@ -24,6 +26,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
   private final DataSplit split;
   private final List<List<SortedRun>> sections;
   private final Schema input;
+  private final Map<Long, Schema> historicalInputs;
   private final org.apache.flink.table.types.logical.RowType outputType;
   private PaimonRustReader reader;
   private final String[] names;
@@ -92,6 +95,7 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       PartialUpdateMergeFunction.factory(
           options.toConfiguration(), table.rowType(), table.primaryKeys());
     }
+    var layouts = PaimonVersion.historicalKeyedSchemas(split);
     if (!PaimonVersion.hasKeyValueStore(table)
         || PaimonVersion.hasBeforeFiles(split)
         || split.isStreaming()
@@ -106,8 +110,8 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
         || split.dataFiles().stream()
             .anyMatch(
                 f ->
-                    f.schemaId() != table.schema().id()
-                        || !PaimonRustReader.supports(table, f)
+                    (f.schemaId() != table.schema().id() && !layouts.containsKey(f.schemaId()))
+                        || !PaimonRustReader.supports(table, split, f)
                         || f.minSequenceNumber() < 0
                         || f.maxSequenceNumber() < f.minSequenceNumber()
                         || f.rowCount() - 1 > f.maxSequenceNumber() - f.minSequenceNumber()
@@ -220,16 +224,29 @@ public final class NativePaimonSnapshotReader implements AutoCloseable {
       }
     }
     // The Rust merge projects keys from the value layout, which also exists in thin files.
-    RowType internal = KeyValue.schema(RowType.of(), new RowType(valueFields));
-    input =
-        tech.streamfusion.arrow.ArrowFileBatch.schema(
-            ArrowConversion.toArrowSchema(LogicalTypeConversion.toLogicalType(internal)));
-    names = internal.getFieldNames().toArray(String[]::new);
+    RowType readType = new RowType(valueFields);
+    input = physicalInput(readType);
+    names = input.getFields().stream().map(field -> field.getName()).toArray(String[]::new);
+    historicalInputs = new HashMap<>();
+    PaimonVersion.historicalKeyedSchemas(split)
+        .forEach(
+            (id, physical) ->
+                historicalInputs.put(
+                    id,
+                    physicalInput(
+                        PaimonReadPreflight.physicalProjection(
+                            table.schema(), physical, readType))));
+  }
+
+  private static Schema physicalInput(RowType values) {
+    RowType internal = KeyValue.schema(RowType.of(), values);
+    return tech.streamfusion.arrow.ArrowFileBatch.schema(
+        ArrowConversion.toArrowSchema(LogicalTypeConversion.toLogicalType(internal)));
   }
 
   private boolean withinRowGroupBudget() throws IOException {
     return PaimonReadPreflight.withinBudget(
-        table, sections, input, names, split.bucketPath(), batchRows);
+        table, sections, input, names, split.bucketPath(), batchRows, historicalInputs);
   }
 
   public VectorSchemaRoot next() throws IOException {
