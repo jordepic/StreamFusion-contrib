@@ -504,14 +504,22 @@ final class PaimonVersion {
   }
 
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
+    return releasedSplitReadReason(table) != null;
+  }
+
+  static String releasedSplitReadReason(FileStoreTable table) {
     var options = table.coreOptions();
-    return (PaimonCheckpointWriter.lookupDeletes(options)
-            && (!options.fileFormatString().equals("orc")
-                || options.fileFormatPerLevel().values().stream()
-                    .anyMatch(format -> !format.equals("orc"))))
-        || (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
-            && PaimonReadPreflight.partialUpdateSequenceFields(table) == null)
-        || PaimonCheckpointWriter.isPrivilegeProtected(table);
+    if (PaimonCheckpointWriter.lookupDeletes(options)
+        && (!options.fileFormatString().equals("orc")
+            || options.fileFormatPerLevel().values().stream()
+                .anyMatch(format -> !format.equals("orc"))))
+      return "Paimon 1.0 lookup deletes outside ORC use the released split decoder";
+    if (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
+        && PaimonReadPreflight.partialUpdateSequenceFields(table) == null)
+      return "Paimon 1.0 partial-update sequence columns or groups require the released decoder";
+    return PaimonCheckpointWriter.isPrivilegeProtected(table)
+        ? "Paimon file-store privileges are enforced by the released split decoder"
+        : null;
   }
 
   static boolean hasFieldDefault(DataField field) {

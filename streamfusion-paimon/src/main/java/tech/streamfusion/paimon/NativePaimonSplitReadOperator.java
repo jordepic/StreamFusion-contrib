@@ -102,6 +102,11 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
     return field.get(receiver);
   }
 
+  public String checkpointDecoderFallback() {
+    return NativePaimonSplitReader.releasedDecoderReason(
+        table, LogicalTypeConversion.toLogicalType(physicalType));
+  }
+
   @Override
   public void open() throws Exception {
     super.open();

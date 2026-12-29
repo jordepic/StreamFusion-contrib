@@ -132,7 +132,9 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
           tech.streamfusion.paimon.NativePaimonSplitReadOperator.fromCheckpoint(
               original, table, output, readMode, nativePredicateRead);
       if (splitReader != null && (splitInput != released || watermark == null)) {
-        if (!nativePredicateRead) fallback.accept(RELEASED_PREDICATE_DECODER);
+        var decoderReason = splitReader.checkpointDecoderFallback();
+        if (decoderReason != null) fallback.accept(decoderReason);
+        else if (!nativePredicateRead) fallback.accept(RELEASED_PREDICATE_DECODER);
         node.withCheckpointSplitReader(original, splitReader);
         if (splitInput != released) {
           return node.withCheckpointWatermarks(
@@ -163,8 +165,8 @@ public class PaimonPlannerExtension implements NativePlannerExtension {
       return null;
     }
     if (source instanceof NativePaimonSource) {
-      var predicateReason = ((NativePaimonSource) source).checkpointPredicateFallback();
-      if (predicateReason != null) fallback.accept(predicateReason);
+      var decoderReason = ((NativePaimonSource) source).checkpointPredicateFallback();
+      if (decoderReason != null) fallback.accept(decoderReason);
     }
     return node.withCheckpointSource(source);
   }

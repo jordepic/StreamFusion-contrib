@@ -895,10 +895,17 @@ final class PaimonVersion {
   }
 
   static boolean requiresReleasedSplitRead(FileStoreTable table) {
-    var options = table.coreOptions();
-    return options.queryAuthEnabled()
-        || (hasBlobColumns(table) && !readsBlobFilesNatively(table))
-        || PaimonCheckpointWriter.isPrivilegeProtected(table);
+    return releasedSplitReadReason(table) != null;
+  }
+
+  static String releasedSplitReadReason(FileStoreTable table) {
+    if (table.coreOptions().queryAuthEnabled())
+      return "Paimon query authorization uses the released split decoder for filters and masks";
+    if (hasBlobColumns(table) && !readsBlobFilesNatively(table))
+      return "Paimon uses the released BLOB decoder outside append Data Evolution tables";
+    return PaimonCheckpointWriter.isPrivilegeProtected(table)
+        ? "Paimon file-store privileges are enforced by the released split decoder"
+        : null;
   }
 
   static boolean appliesReadDefaults(FileStoreTable table) {

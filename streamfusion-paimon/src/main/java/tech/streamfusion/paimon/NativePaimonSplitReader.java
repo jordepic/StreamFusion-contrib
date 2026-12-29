@@ -198,14 +198,21 @@ public final class NativePaimonSplitReader
     this.primaryKey = !table.primaryKeys().isEmpty();
     // Paimon's Rust reader represents precision 7–9 as epoch nanoseconds in an i64.
     // Paimon's TableRead and the Arrow timestamp components preserve the wider Flink range.
-    this.releasedSplitRead =
-        PaimonVersion.requiresReleasedSplitRead(table) || hasHighPrecisionTimestamp(outputType);
+    this.releasedSplitRead = releasedDecoderReason(table, outputType) != null;
     this.appliesReadDefaults = PaimonVersion.appliesReadDefaults(table);
     this.releasedRow = PaimonVersion.releasedRowView(table, readType);
     this.batchRows = batchRows;
     this.rowtimeIndex = rowtimeIndex;
     this.copy = new RowDataSerializer(outputType);
     this.watermarkExpression = watermarkExpression == null ? null : watermarkExpression.open();
+  }
+
+  static String releasedDecoderReason(FileStoreTable table, LogicalType readType) {
+    var reason = PaimonVersion.releasedSplitReadReason(table);
+    if (reason != null) return reason;
+    return hasHighPrecisionTimestamp(readType)
+        ? "Paimon timestamps with precision greater than six use the released split decoder"
+        : null;
   }
 
   private static boolean hasHighPrecisionTimestamp(LogicalType type) {

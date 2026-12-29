@@ -2316,7 +2316,8 @@ The partial-update lookup writer uses the released merge to remove records on de
 tests check native changelog rows, deletes, reinserts and native file encoding across both
 restores on Paimon 1.0 with ORC and on Paimon 2.0 with ORC and Parquet. The Paimon 1.0 Parquet
 fixture failed during released writer compaction after a delete, before reaching checkpoint
-handoff. That format and release combination remains unqualified.
+handoff. A batch-only stock Flink and Paimon run reproduced the same Parquet read error with
+an insert, a delete, and another insert. That format and release combination remains unqualified.
 The native partial-update snapshot reader restores eligible sequence groups from Parquet and ORC.
 The cursor test projects away both sequence columns and resumes after the resulting merged rows.
 Separate continuation tests check native field defaults for historical append and deduplicate
@@ -2325,7 +2326,8 @@ files through both restores, including scans that filter on a defaulted column.
 For timestamp precision 7–9, the Arrow source uses Paimon's TableRead to preserve dates outside
 the range of an epoch-nanosecond integer. The writer uses native Parquet or ORC encoding. Append
 and primary-key recovery tests verify nanosecond fractions and dates as late as year 9999 across
-both restores.
+both restores. EXPLAIN identifies the released decoder when a captured schema or table read
+policy requires it, including wide timestamps, file-store privileges and query authorization.
 
 For append BLOB tables, the native Data Evolution reader aligns Parquet or ORC data files
 with external scalar, array, and map BLOB payloads. It also reads inline descriptors.

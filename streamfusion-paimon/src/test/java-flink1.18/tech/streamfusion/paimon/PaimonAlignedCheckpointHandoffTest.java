@@ -2492,7 +2492,13 @@ class PaimonAlignedCheckpointHandoffTest {
       var handoff =
           fixture.submit(
               query,
-              this::openCatalog,
+              tables -> {
+                openCatalog(tables);
+                var explain = tables.explainSql(query);
+                assertTrue(
+                    explain.contains("timestamps with precision greater than six use the released"),
+                    explain);
+              },
               checkpoint,
               true,
               "NativePaimonSource",

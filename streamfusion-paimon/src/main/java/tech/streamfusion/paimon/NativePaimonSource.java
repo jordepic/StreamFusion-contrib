@@ -145,9 +145,10 @@ public final class NativePaimonSource
   }
 
   public String checkpointPredicateFallback() {
-    if (PaimonVersion.hasBlobColumns(table) && !PaimonVersion.readsBlobFilesNatively(table)) {
-      return "Paimon uses the released BLOB decoder outside append Data Evolution tables";
-    }
+    var releasedReason =
+        NativePaimonSplitReader.releasedDecoderReason(
+            table, LogicalTypeConversion.toLogicalType(read.readType()));
+    if (releasedReason != null) return releasedReason;
     var partitions =
         readMode == ReadMode.DATA ? table.partitionKeys() : java.util.List.<String>of();
     var chainReason =
