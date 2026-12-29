@@ -37,6 +37,7 @@ public final class NativePaimonSource
   private final WatermarkExpression watermarkExpression;
   private int[][] projectionPaths;
   private RowType projectedType;
+  private Long limit;
 
   public NativePaimonSource(
       FileStoreTable table, int[] projection, int batchRows, int rowtimeIndex) {
@@ -111,13 +112,13 @@ public final class NativePaimonSource
       readField.setAccessible(true);
       projectionField.setAccessible(true);
       limitField.setAccessible(true);
-      if (limitField.get(released) != null) return null;
       var read = (ReadBuilder) readField.get(released);
       var readType = (RowType) LogicalTypeConversion.toLogicalType(read.readType());
       var projection = (NestedProjectedRowData) projectionField.get(released);
       var source =
           new NativePaimonSource(
               table, read, batchRows, rowtimeIndex, watermarkExpression, (FlinkSource) released);
+      source.limit = (Long) limitField.get(released);
       if (projection == null) {
         return readType.getFieldNames().equals(output.getFieldNames())
                 && matchesProjection(readType, output, null)
@@ -229,7 +230,8 @@ public final class NativePaimonSource
           watermarkExpression,
           !boundedBatch,
           projectionPaths,
-          projectedType);
+          projectedType,
+          limit);
     }
     return new NativePaimonSourceReader(
         table,
@@ -240,7 +242,8 @@ public final class NativePaimonSource
         watermarkExpression,
         !boundedBatch,
         projectionPaths,
-        projectedType);
+        projectedType,
+        limit);
   }
 
   @Override

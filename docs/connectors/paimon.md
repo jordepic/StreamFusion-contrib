@@ -2183,6 +2183,8 @@ projections to Arrow batches, including the validity of nullable parent rows. Fo
 consumer retention, the original monitor retains its snapshot cursor, the native reader decodes
 its assigned splits, and the released watermark operator supplies event-time progress when
 configured. The checkpoint-aligned source uses the released enumerator's checkpoint events.
+On Paimon 1.0, an idle source configured with `source.checkpoint-align.enabled` can stall a
+stock Flink checkpoint until it times out. Handoff requires a completed checkpoint.
 The writer uses the released bucket assignments, state and commit protocol. On Paimon 2.0 this
 includes bucket-unaware append with either a downstream committer or a JobManager coordinator.
 For primary keys that move across partitions, the handoff preserves Paimon's global bucket
@@ -2251,6 +2253,15 @@ data-file footers and the presence of the expected BLOB files.
 A bounded Paimon scan in a streaming job retains its consumed partition predicates.
 For a union with a continuous scan, each stock producer fuses the Arrow adapters along
 its existing edges and the downstream aggregate restores under the stock operator ID.
+On Paimon 1.0 and 2.0, `scan.file-creation-time-millis` uses the released enumerator's
+startup file selection. Handoff restores its saved position and the aggregate over the
+selected rows before consuming new snapshots.
+
+For file-store sources with a pushed-down SQL `LIMIT`, the native reader counts rows
+already emitted from a restored split toward Paimon's per-reader limit. Flink's
+downstream limit restores its separate global count. Tests cover both limits and the
+unchanged job graph across the stock checkpoint and a subsequent StreamFusion checkpoint.
+Paimon 2.0 also supports the pushed limit with bounded dedicated split generation.
 
 The released bounded postpone merge-on-read operator buffers its merge input in a
 transient sorter and writes no buffer state to Flink checkpoints. A checkpoint taken

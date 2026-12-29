@@ -11,15 +11,19 @@ import java.util.Collections;
 import java.util.List;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
+import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.util.function.FunctionWithException;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.flink.source.FileStoreSourceSplit;
+import org.apache.paimon.flink.source.FileStoreSourceSplitSerializer;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -716,9 +720,10 @@ class PaimonAlignedCheckpointHandoffTest {
   }
 
   @ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  @CsvSource({"false,false", "true,false", "false,true"})
   @Timeout(150)
-  void boundedSourceKeepsItsConsumedPartitionFilterAcrossHandoff(boolean repeatTail)
+  void boundedSourceKeepsItsConsumedPartitionFilterAcrossHandoff(
+      boolean repeatTail, boolean monitorLimit)
       throws Exception {
     org.junit.jupiter.api.Assumptions.assumeTrue(
         java.util.Arrays.stream(org.apache.paimon.flink.FlinkConnectorOptions.class.getFields())
@@ -727,16 +732,25 @@ class PaimonAlignedCheckpointHandoffTest {
     openCatalog(batch);
     batch.executeSql(
         "CREATE TABLE history(k BIGINT,v BIGINT,ds STRING) PARTITIONED BY(ds)"
-            + " WITH ('bucket'='-1','scan.bounded'='true')");
+            + " WITH ('bucket'='-1','scan.bounded'='true'"
+            + (monitorLimit ? ",'scan.dedicated-split-generation'='true','scan.parallelism'='1'" : "")
+            + ")");
     batch.executeSql("CREATE TABLE tail(k BIGINT,v BIGINT) WITH ('bucket'='-1')");
     batch.executeSql(
         "CREATE TABLE output_rows(k BIGINT NOT NULL,total BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
             + " WITH ('bucket'='1','write-only'='true')");
-    batch.executeSql("INSERT INTO history VALUES (1,10,'west'),(1,1000,'east')").await();
+    batch
+        .executeSql(
+            "INSERT INTO history VALUES (1,10,'west'),(1,1000,'east')"
+                + (monitorLimit ? ",(1,10,'west')" : ""))
+        .await();
     batch.executeSql("INSERT INTO tail VALUES (1,20)").await();
     String query =
-        "INSERT INTO output_rows SELECT k,SUM(v) FROM (SELECT k,v FROM history"
-            + " WHERE ds='west' UNION ALL SELECT k,v FROM tail"
+        "INSERT INTO output_rows SELECT k,SUM(v) FROM ("
+            + (monitorLimit
+                ? "SELECT k,v FROM (SELECT k,v FROM history WHERE ds='west' LIMIT 1)"
+                : "SELECT k,v FROM history WHERE ds='west'")
+            + " UNION ALL SELECT k,v FROM tail"
             + (repeatTail ? " UNION ALL SELECT k,v FROM tail" : "")
             + ") GROUP BY k";
     int tailCopies = repeatTail ? 2 : 1;
@@ -761,6 +775,10 @@ class PaimonAlignedCheckpointHandoffTest {
                         .filter(line -> line.startsWith("Accelerated operators:"))
                         .findFirst()
                         .orElseThrow(() -> new AssertionError(plan));
+                if (monitorLimit) {
+                  assertTrue(plan.contains("limit=[1]"), plan);
+                  assertTrue(accelerated.contains("(NativePaimonSplitReadOperator)"), plan);
+                }
                 assertEquals(
                     2,
                     java.util.regex.Pattern.compile("NativePaimon(?:Source|SplitReadOperator)")
@@ -783,6 +801,158 @@ class PaimonAlignedCheckpointHandoffTest {
       assertEquals(graph, fixture.vertices(resumed));
       await(resumed, output, List.of("1:" + (10 + tailCopies * 90)));
       fixture.cancelAndWait(resumed);
+    }
+  }
+
+  @Test
+  @Timeout(150)
+  void fileCreationTimeStartupScanSurvivesCheckpointHandoff() throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT,v BIGINT) WITH ('bucket'='-1','write-only'='true')");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT NOT NULL,total BIGINT,PRIMARY KEY(k) NOT ENFORCED)"
+            + " WITH ('bucket'='1','write-only'='true')");
+    var input = table("input_rows");
+    var output = table("output_rows");
+    commit(input, 1, GenericRow.of(1L, 1_000L));
+    long cutoff =
+        input.newReadBuilder().newScan().plan().splits().stream()
+                .map(DataSplit.class::cast)
+                .flatMap(split -> split.dataFiles().stream())
+                .mapToLong(file -> file.creationTimeEpochMillis())
+                .max()
+                .orElseThrow()
+            + 1;
+    while (System.currentTimeMillis() < cutoff) Thread.sleep(1);
+    commit(input, 2, GenericRow.of(1L, 10L));
+    batch.executeSql(
+        "ALTER TABLE input_rows SET ('scan.file-creation-time-millis'='" + cutoff + "')");
+
+    String query = "INSERT INTO output_rows SELECT k,SUM(v) FROM input_rows GROUP BY k";
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:10"));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      commit(input, 3, GenericRow.of(1L, 20L));
+      var handoff =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              checkpoint,
+              true,
+              "NativePaimonSource",
+              "NativeColumnarGroupAggregateOperator",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of("1:30"));
+      var next = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      commit(input, 4, GenericRow.of(1L, 30L));
+      var resumed =
+          fixture.submit(
+              query,
+              this::openCatalog,
+              next,
+              true,
+              "NativePaimonSource",
+              "NativeColumnarGroupAggregateOperator",
+              "NativePaimonWriteOperator");
+      assertEquals(graph, fixture.vertices(resumed));
+      await(resumed, output, List.of("1:60"));
+      fixture.cancelAndWait(resumed);
+    }
+  }
+
+  @Test
+  @Timeout(150)
+  void pushedSourceLimitSurvivesCheckpointHandoff() throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT,v BIGINT)"
+            + " WITH ('bucket'='-1','write-only'='true','scan.parallelism'='1')");
+    batch.executeSql(
+        "CREATE TABLE output_rows(k BIGINT,v BIGINT) WITH ('bucket'='-1','write-only'='true')");
+    var input = table("input_rows");
+    var output = table("output_rows");
+    String query = "INSERT INTO output_rows SELECT k,v FROM input_rows LIMIT 5";
+    try (var fixture = new CheckpointHandoffFixture(directory.resolve("checkpoints"), true)) {
+      commit(input, 1, GenericRow.of(1L, 10L), GenericRow.of(2L, 20L));
+      var stock = fixture.submit(query, this::openCatalog, null, false);
+      await(stock, output, List.of("1:10", "2:20"));
+      var graph = fixture.vertices(stock);
+      var checkpoint = fixture.checkpoint(stock);
+      fixture.cancelAndWait(stock);
+
+      commit(input, 2, GenericRow.of(3L, 30L), GenericRow.of(4L, 40L));
+      var accelerated =
+          new String[] {
+            "NativePaimonSource", "NativeColumnarTopNOperator", "NativePaimonWriteOperator"
+          };
+      var handoff = fixture.submit(query, this::openCatalog, checkpoint, true, accelerated);
+      assertEquals(graph, fixture.vertices(handoff));
+      await(handoff, output, List.of("1:10", "2:20", "3:30", "4:40"));
+      var next = fixture.checkpoint(handoff);
+      fixture.cancelAndWait(handoff);
+
+      var tail = new GenericRow[8];
+      java.util.Arrays.setAll(tail, i -> GenericRow.of(5L, 50L));
+      commit(input, 3, tail);
+      var resumed = fixture.submit(query, this::openCatalog, next, true, accelerated);
+      assertEquals(graph, fixture.vertices(resumed));
+      var expected = List.of("1:10", "2:20", "3:30", "4:40", "5:50");
+      await(resumed, output, expected);
+      fixture.checkpoint(resumed);
+      assertEquals(expected, rows(output));
+      fixture.cancelAndWait(resumed);
+    }
+  }
+
+  @Test
+  void pushedLimitCountsTheStockCheckpointOffset() throws Exception {
+    var batch = TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
+    openCatalog(batch);
+    batch.executeSql(
+        "CREATE TABLE input_rows(k BIGINT,v BIGINT) WITH ('bucket'='-1','write-only'='true')");
+    var input = table("input_rows");
+    commit(
+        input,
+        1,
+        GenericRow.of(1L, 10L),
+        GenericRow.of(2L, 20L),
+        GenericRow.of(3L, 30L),
+        GenericRow.of(4L, 40L));
+    var read = input.newReadBuilder();
+    var split = read.newScan().plan().splits().get(0);
+    var serializer = new FileStoreSourceSplitSerializer();
+    var checkpoint =
+        serializer.deserialize(
+            serializer.getVersion(),
+            serializer.serialize(new FileStoreSourceSplit("resumed", split, 2)));
+    try (var reader = new NativePaimonSplitReader(input, read, read.newRead(), 16, -1).withLimit(3L)) {
+      reader.handleSplitsChanges(
+          new SplitsAddition<>(List.of(checkpoint, new FileStoreSourceSplit("pending", split))));
+      var records = reader.fetch();
+      try {
+        assertEquals("resumed", records.nextSplit());
+        var record = records.nextRecordFromSplit();
+        assertEquals(3, record.nextOffset());
+        try (var root = record.batch().root()) {
+          assertEquals(1, root.getRowCount());
+          assertEquals(3L, root.getVector("k").getObject(0));
+        }
+      } finally {
+        records.recycle();
+      }
+      assertEquals(java.util.Set.of("resumed"), reader.fetch().finishedSplits());
+      assertEquals(java.util.Set.of("pending"), reader.fetch().finishedSplits());
+      assertTrue(reader.nativeFilesRead() > 0);
     }
   }
 

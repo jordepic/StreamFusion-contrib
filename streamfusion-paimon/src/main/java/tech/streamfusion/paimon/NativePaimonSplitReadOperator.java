@@ -32,6 +32,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
   private final org.apache.paimon.types.RowType physicalType;
   private final RowType outputType;
   private final int[][] paths;
+  private final Long limit;
   private transient IOManager io;
   private transient NativePaimonSplitReader reader;
 
@@ -40,12 +41,14 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
       SerializableSupplier<TableRead> read,
       org.apache.paimon.types.RowType physicalType,
       RowType outputType,
-      int[][] paths) {
+      int[][] paths,
+      Long limit) {
     this.table = table;
     this.read = read;
     this.physicalType = physicalType;
     this.outputType = outputType;
     this.paths = paths;
+    this.limit = limit;
   }
 
   @SuppressWarnings("unchecked")
@@ -57,6 +60,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
     try {
       SerializableSupplier<TableRead> supplier;
       org.apache.paimon.types.RowType readType;
+      Long limit = null;
       var legacy =
           java.util.Arrays.stream(ReadOperator.class.getDeclaredFields())
               .anyMatch(field -> field.getName().equals("readBuilder"));
@@ -65,7 +69,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
         supplier = builder::newRead;
         readType = builder.readType();
       } else {
-        if (field(stock, "limit") != null) return null;
+        limit = (Long) field(stock, "limit");
         supplier = (SerializableSupplier<TableRead>) field(stock, "readSupplier");
         readType = (org.apache.paimon.types.RowType) field(stock, "readType");
       }
@@ -74,7 +78,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
       var paths = projection == null ? null : projection.getProjectedFields();
       var physical = (RowType) LogicalTypeConversion.toLogicalType(readType);
       if (!NativePaimonSource.matchesProjection(physical, output, paths)) return null;
-      return new NativePaimonSplitReadOperator(table, supplier, readType, output, paths);
+      return new NativePaimonSplitReadOperator(table, supplier, readType, output, paths, limit);
     } catch (ReflectiveOperationException incompatible) {
       throw new IllegalArgumentException(
           "Cannot bind the released Paimon split reader", incompatible);
@@ -98,6 +102,7 @@ public final class NativePaimonSplitReadOperator extends FlinkStreamOperator<Arr
         new NativePaimonSplitReader(
                 table, physicalType, read.get().withIOManager(io), 4096, -1, null)
             .withProjection(paths, outputType)
+            .withLimit(limit)
             .withMetrics(new FileStoreSourceReaderMetrics(getMetricGroup()))
             .withExecutionCounters(
                 getMetricGroup().counter("nativePaimonSourceRows"),

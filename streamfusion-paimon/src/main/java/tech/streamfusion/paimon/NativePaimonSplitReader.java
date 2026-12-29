@@ -58,6 +58,7 @@ public final class NativePaimonSplitReader
   private FileStoreSourceSplit current;
   private long position;
   private long skip;
+  private long remainingRows = Long.MAX_VALUE;
   private RecordReader<InternalRow> rows;
   private RecordReader.RecordIterator<InternalRow> rowBatch;
   private NativePaimonSnapshotReader snapshot;
@@ -89,6 +90,11 @@ public final class NativePaimonSplitReader
 
   NativePaimonSplitReader withRowKinds(boolean enabled) {
     carryRowKinds = enabled;
+    return this;
+  }
+
+  NativePaimonSplitReader withLimit(Long limit) {
+    if (limit != null) remainingRows = limit;
     return this;
   }
 
@@ -201,6 +207,10 @@ public final class NativePaimonSplitReader
       }
       position = current.recordsToSkip();
       skip = position;
+      // The released limiter starts fresh on restore and charges the saved offset when
+      // starting a split which already emitted rows.
+      if (remainingRows != Long.MAX_VALUE) remainingRows = Math.max(0, remainingRows - skip);
+      if (remainingRows == 0 && skip == 0) return finishSplit();
       if (releasedSplitRead) {
         // The captured TableRead owns authorization, schema resolution and wide timestamp decoding.
         rows = stock.createReader(current.split());
@@ -222,6 +232,7 @@ public final class NativePaimonSplitReader
       }
     }
     while (true) {
+      if (remainingRows == 0 && skip == 0) return finishSplit();
       VectorSchemaRoot root =
           rust != null ? rust.next() : snapshot != null ? snapshot.next() : javaBatch();
       if (root == null) {
@@ -229,34 +240,29 @@ public final class NativePaimonSplitReader
           throw new IOException(
               "Paimon checkpoint skips beyond the end of split " + current.splitId());
         }
-        String id = current.splitId();
-        closeCurrent();
-        return new Records(id, null, true);
+        return finishSplit();
       }
       if (skip >= root.getRowCount()) {
         skip -= root.getRowCount();
         root.close();
         continue;
       }
-      if (skip > 0) {
+      int count = (int) Math.min(remainingRows, root.getRowCount() - skip);
+      if (count == 0) {
+        root.close();
+        return finishSplit();
+      }
+      if (skip > 0 || count < root.getRowCount()) {
         // A restart may land inside a different batch size; offsets count logical rows, not
         // batches.
-        VectorSchemaRoot sliced =
-            new VectorSchemaRoot(
-                root.getFieldVectors().stream()
-                    .map(
-                        vector -> {
-                          var transfer = vector.getTransferPair(NativeAllocator.SHARED);
-                          transfer.splitAndTransfer(
-                              (int) skip, vector.getValueCount() - (int) skip);
-                          return (FieldVector) transfer.getTo();
-                        })
-                    .collect(Collectors.toList()));
-        sliced.setRowCount(root.getRowCount() - (int) skip);
-        root.close();
+        VectorSchemaRoot sliced;
+        try (var original = root) {
+          sliced = original.slice((int) skip, count);
+        }
         root = sliced;
         skip = 0;
       }
+      if (remainingRows != Long.MAX_VALUE) remainingRows -= count;
       var decodedRows = rust != null || snapshot != null ? nativeRows : fallbackRows;
       if (decodedRows != null) decodedRows.inc(root.getRowCount());
       var kinds = root.getVector(RowDataArrowConverter.ROW_KIND_COLUMN);
@@ -274,6 +280,12 @@ public final class NativePaimonSplitReader
           NativeSourceRecord.fromRoot(root, position, rowtimeIndex, watermarkExpression),
           false);
     }
+  }
+
+  private Records finishSplit() throws IOException {
+    String id = current.splitId();
+    closeCurrent();
+    return new Records(id, null, true);
   }
 
   private VectorSchemaRoot project(VectorSchemaRoot input, int[][] paths) {

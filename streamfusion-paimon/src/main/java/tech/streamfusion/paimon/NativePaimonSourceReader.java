@@ -34,7 +34,8 @@ class NativePaimonSourceReader extends PaimonSourceReaderCompat {
       WatermarkExpression watermarkExpression,
       boolean carryRowKinds,
       int[][] projectionPaths,
-      RowType projectedType) {
+      RowType projectedType,
+      Long limit) {
     this(
         table,
         read,
@@ -45,6 +46,7 @@ class NativePaimonSourceReader extends PaimonSourceReaderCompat {
         carryRowKinds,
         projectionPaths,
         projectedType,
+        limit,
         IOManager.create(
             ConfigurationUtils.splitPaths(context.getConfiguration().get(CoreOptions.TMP_DIRS))),
         new FileStoreSourceReaderMetrics(context.metricGroup()),
@@ -62,6 +64,7 @@ class NativePaimonSourceReader extends PaimonSourceReaderCompat {
       boolean carryRowKinds,
       int[][] projectionPaths,
       RowType projectedType,
+      Long limit,
       IOManager io,
       FileStoreSourceReaderMetrics metrics,
       org.apache.flink.metrics.Counter nativeRows,
@@ -80,6 +83,7 @@ class NativePaimonSourceReader extends PaimonSourceReaderCompat {
                 .withMetrics(metrics)
                 .withRowKinds(carryRowKinds)
                 .withProjection(projectionPaths, projectedType)
+                .withLimit(limit)
                 .withExecutionCounters(nativeRows, fallbackRows),
         (record, output, state) -> {
           context

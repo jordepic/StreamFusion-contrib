@@ -2,6 +2,7 @@ package tech.streamfusion.planner.common;
 
 import java.util.Set;
 import org.apache.flink.table.planner.plan.abilities.source.FilterPushDownSpec;
+import org.apache.flink.table.planner.plan.abilities.source.LimitPushDownSpec;
 import org.apache.flink.table.planner.plan.schema.TableSourceTable;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.paimon.CoreOptions;
@@ -101,6 +102,8 @@ public final class PaimonSourceAdmission {
           .contains(key)) {
         continue;
       }
+      if (capturedEnumerator && key.equals(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key()))
+        continue;
       if (key.equals("orc.timestamp-ltz.legacy.type")
           && java.util.Set.of("true", "false").contains(table.options().get(key))) continue;
       if (key.startsWith("scan.")
@@ -117,6 +120,9 @@ public final class PaimonSourceAdmission {
       return "dedicated split generation is not supported";
     }
     for (var ability : resolved.abilitySpecs()) {
+      if (capturedEnumerator
+          && ability instanceof LimitPushDownSpec
+          && "none".equals(table.options().getOrDefault("log.system", "none"))) continue;
       if (capturedEnumerator
           && ability instanceof FilterPushDownSpec
           && !((FilterPushDownSpec) ability).isAllPredicatesRetained()) {

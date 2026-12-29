@@ -27,7 +27,8 @@ final class NativePaimonAlignedSourceReader extends NativePaimonSourceReader
       WatermarkExpression watermarkExpression,
       boolean carryRowKinds,
       int[][] projectionPaths,
-      RowType projectedType) {
+      RowType projectedType,
+      Long limit) {
     super(
         table,
         read,
@@ -37,7 +38,8 @@ final class NativePaimonAlignedSourceReader extends NativePaimonSourceReader
         watermarkExpression,
         carryRowKinds,
         projectionPaths,
-        projectedType);
+        projectedType,
+        limit);
   }
 
   @Override
